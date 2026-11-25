@@ -1,0 +1,116 @@
+import AppKit
+import SwiftUI
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared, showSettings: false)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared, showSettings: false)
+        }
+        return true
+    }
+}
+
+struct MenuPopoverView: View {
+    @ObservedObject var client: DaemonClient
+
+    var body: some View {
+        let state = client.effectiveState
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                HStack(spacing: 8) {
+                    StatusDot(
+                        color: state.dotColor,
+                        size: 7,
+                        activeHalo: state == .connected || state == .connecting
+                    )
+                    Text(state.label)
+                        .font(FreeDNSTheme.suitSemiBold(14.5))
+                        .foregroundColor(FreeDNSTheme.textPrimary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { client.desiredEnabled },
+                    set: { client.toggle($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(FreeDNSTheme.accent)
+                .disabled(!client.reachable)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+
+            HairlineDivider()
+
+            VStack(spacing: 8) {
+                HStack {
+                    Text("Aside")
+                        .font(FreeDNSTheme.suitRegular(12.5))
+                        .foregroundColor(FreeDNSTheme.textSecondary)
+                    Spacer()
+                    Text(client.metrics.ext_connected ? "연결됨" : "대기")
+                        .font(FreeDNSTheme.suitMedium(12.5))
+                        .foregroundColor(FreeDNSTheme.textPrimary)
+                }
+
+                HStack {
+                    Text("오늘 복구")
+                        .font(FreeDNSTheme.suitRegular(12.5))
+                        .foregroundColor(FreeDNSTheme.textSecondary)
+                    Spacer()
+                    Text("\(client.todayRecoveryCount)건")
+                        .font(FreeDNSTheme.suitMedium(12.5).monospacedDigit())
+                        .foregroundColor(FreeDNSTheme.textSecondary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            HairlineDivider()
+
+            VStack(spacing: 2) {
+                HoverMenuRow(title: "FreeDNS 창 열기", icon: "macwindow", shortcut: "⌘O") {
+                    WindowCoordinator.shared.showMainWindow(client: client, showSettings: false)
+                }
+                .keyboardShortcut("o", modifiers: .command)
+
+                HoverMenuRow(title: "설정...", icon: "gearshape", shortcut: "⌘,") {
+                    WindowCoordinator.shared.showSettings(client: client)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+
+                HoverMenuRow(title: "종료", icon: "power", shortcut: "⌘Q") {
+                    client.quitAll()
+                }
+                .keyboardShortcut("q", modifiers: .command)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+        }
+        .frame(width: 268)
+        .background(.ultraThinMaterial)
+    }
+}
+
+@main
+struct FreeDNSApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @ObservedObject private var client = DaemonClient.shared
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuPopoverView(client: client)
+        } label: {
+            let state = client.effectiveState
+            let filled = (state == .connected || state == .connecting)
+            let badgeDot = (state == .error || state == .extensionDisconnected || state == .connecting)
+            Image(nsImage: FreeDNSTheme.menuBarTemplateIcon(filled: filled, badgeDot: badgeDot))
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
