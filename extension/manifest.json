@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "FreeDNS Connector",
+  "version": "0.1.0",
+  "description": "FreeDNS browser connector for Aside",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvIyIa8AmupgR3dG0GXtSpQk6hOvn0pvsIXdQ8RNzb+opwJXcw9WbW4FxuwH+eqnPLifj7wo3jIjyGhp6ejZiFioqZKaIjagAe29wAIQAh8izyLA6n6Mo7GCDnp8G7gOqdwj+T6YCIxTUnOQok99UlifdQi1UgB8rs96S/Q0f3pGeHWCX1Ryt+8WQY807lWN2bMaavw7c+RHRlioIFd5c9IHFm5zHYt8HM8oasjH9UO7wEEWFvQNgUbPad5sFuQJy18Hxat2uTFx3bEtYbQjgl7cDO+qBBaX00XYpHQO70nKObnaWfTgx0vWkVTpMjJa/BH5UmKf7QrANcgjOEwBhywIDAQAB",
+  "permissions": [
+    "proxy",
+    "alarms",
+    "webRequest",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}
