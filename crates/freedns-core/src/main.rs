@@ -1,0 +1,653 @@
+mod config;
+mod doh;
+mod egress;
+mod guard;
+mod ipc;
+mod metrics;
+mod netwatch;
+mod nm;
+mod proxy;
+mod session451;
+mod status;
+mod tls;
+mod watchdog;
+
+use crate::config::{default_config_path, load_config, save_config};
+use crate::doh::{DohClient, NegativeDnsCache};
+use crate::egress::test_external_proxy;
+use crate::ipc::{
+    bind_secure_socket, ensure_secure_run_dir, self_cdhash_and_app_bundle, send_ctl_command,
+    send_ctl_raw, verify_peer, IpcRequest, IpcResponse, SocketRole,
+};
+use crate::metrics::SessionMetrics;
+use crate::netwatch::{refresh_network_state, spawn_netwatch};
+use crate::nm::{run_nm_host, should_run_as_nm_host};
+use crate::proxy::{bind_ephemeral_listener, spawn_accept_loop, ProxyConfig, ProxyState};
+use crate::session451::Session451Table;
+use crate::status::{bind_status_listener, spawn_status_server};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::{watch, Mutex};
+
+fn default_run_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
+    PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("FreeDNS")
+        .join("run")
+}
+
+struct DaemonController {
+    state_tx: watch::Sender<ProxyState>,
+    listener_task: Option<tokio::task::JoinHandle<()>>,
+    quit_tx: watch::Sender<bool>,
+    proxy_config: Arc<ProxyConfig>,
+    config_path: PathBuf,
+    extra_split_suffixes: Arc<RwLock<Vec<String>>>,
+    split_suffixes: Arc<RwLock<Vec<String>>>,
+}
+
+impl DaemonController {
+    async fn enable(&mut self) -> io::Result<ProxyState> {
+        let cur = *self.state_tx.borrow();
+        if cur.enabled {
+            return Ok(cur);
+        }
+        if let Some(h) = self.listener_task.take() {
+            h.abort();
+        }
+        let (listener, port) = bind_ephemeral_listener().await?;
+        let next = ProxyState {
+            enabled: true,
+            proxy_port: port,
+            generation: cur.generation + 1,
+        };
+        let _ = self.state_tx.send(next);
+        self.listener_task = Some(spawn_accept_loop(
+            listener,
+            next.generation,
+            self.state_tx.subscribe(),
+            self.proxy_config.clone(),
+        ));
+        Ok(next)
+    }
+
+    fn disable(&mut self) -> ProxyState {
+        let cur = *self.state_tx.borrow();
+        if !cur.enabled {
+            return cur;
+        }
+        let next = ProxyState {
+            enabled: false,
+            proxy_port: 0,
+            generation: cur.generation + 1,
+        };
+        let _ = self.state_tx.send(next);
+        if let Some(h) = self.listener_task.take() {
+            h.abort();
+        }
+        next
+    }
+
+    fn status(&self) -> ProxyState {
+        *self.state_tx.borrow()
+    }
+
+    fn quit(&mut self) -> ProxyState {
+        let st = self.disable();
+        self.proxy_config.session451.clear_all();
+        let _ = self.quit_tx.send(true);
+        st
+    }
+}
+
+fn spawn_ipc_listener(
+    listener: UnixListener,
+    role: SocketRole,
+    self_cdhash: Vec<u8>,
+    app_bundle: Option<PathBuf>,
+    ctrl: Arc<Mutex<DaemonController>>,
+    metrics: Arc<SessionMetrics>,
+    state_rx: watch::Receiver<ProxyState>,
+    split_suffixes: Arc<RwLock<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let self_cdhash = self_cdhash.clone();
+            let app_bundle = app_bundle.clone();
+            let ctrl = ctrl.clone();
+            let metrics = metrics.clone();
+            let mut sub_rx = state_rx.clone();
+            let sub_suffixes = split_suffixes.clone();
+            tokio::spawn(async move {
+                if let Err(err) = verify_peer(&stream, role, &self_cdhash, app_bundle.as_deref()) {
+                    eprintln!("[ipc:{role:?}] rejected peer: {err}");
+                    return;
+                }
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if role == SocketRole::Nm {
+                        if let Ok(req) = serde_json::from_str::<IpcRequest>(trimmed) {
+                            if req.cmd == "subscribe" {
+                                loop {
+                                    let st = *sub_rx.borrow();
+                                    let suffixes = sub_suffixes.read().unwrap().clone();
+                                    let ev = serde_json::json!({
+                                        "event": "state",
+                                        "enabled": st.enabled,
+                                        "proxy_port": if st.enabled { st.proxy_port } else { 0 },
+                                        "generation": st.generation,
+                                        "bypass_suffixes": suffixes,
+                                    });
+                                    let line_out = format!("{ev}\n");
+                                    if write_half.write_all(line_out.as_bytes()).await.is_err()
+                                        || write_half.flush().await.is_err()
+                                    {
+                                        return;
+                                    }
+                                    if sub_rx.changed().await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let resp = handle_ipc_line(trimmed, role, &ctrl, &metrics).await;
+                    if let Ok(json) = serde_json::to_string(&resp) {
+                        let _ = write_half.write_all(json.as_bytes()).await;
+                        let _ = write_half.write_all(b"\n").await;
+                        let _ = write_half.flush().await;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    })
+}
+
+fn simple_resp(st: ProxyState, ok: bool, error: Option<String>) -> IpcResponse {
+    IpcResponse {
+        ok,
+        enabled: st.enabled,
+        proxy_port: st.proxy_port,
+        generation: st.generation,
+        metrics: None,
+        config: None,
+        message: None,
+        error,
+    }
+}
+
+async fn handle_ipc_line(
+    raw: &str,
+    role: SocketRole,
+    ctrl: &Arc<Mutex<DaemonController>>,
+    metrics: &Arc<SessionMetrics>,
+) -> IpcResponse {
+    let Ok(req) = serde_json::from_str::<IpcRequest>(raw) else {
+        let st = ctrl.lock().await.status();
+        return simple_resp(st, false, Some("invalid json request".into()));
+    };
+
+    if role == SocketRole::Nm {
+        let allowed = matches!(
+            req.cmd.as_str(),
+            "status" | "ext_ping" | "register_451" | "unregister_451" | "subscribe"
+        );
+        if !allowed {
+            let st = ctrl.lock().await.status();
+            return simple_resp(st, false, Some("command not permitted on nm.sock".into()));
+        }
+    }
+
+    match req.cmd.as_str() {
+        "status" => {
+            let st = ctrl.lock().await.status();
+            simple_resp(st, true, None)
+        }
+        "ext_ping" => {
+            metrics.mark_ext_seen();
+            let st = ctrl.lock().await.status();
+            simple_resp(st, true, None)
+        }
+        "register_451" => {
+            metrics.mark_ext_seen();
+            let guard = ctrl.lock().await;
+            let st = guard.status();
+            let Some(host) = req.host.as_deref() else {
+                return simple_resp(st, false, Some("missing host".into()));
+            };
+            guard.proxy_config.session451.register(host, req.ttl_secs);
+            simple_resp(st, true, None)
+        }
+        "unregister_451" => {
+            metrics.mark_ext_seen();
+            let guard = ctrl.lock().await;
+            let st = guard.status();
+            let Some(host) = req.host.as_deref() else {
+                return simple_resp(st, false, Some("missing host".into()));
+            };
+            guard.proxy_config.session451.unregister(host);
+            simple_resp(st, true, None)
+        }
+        "metrics" => {
+            let st = ctrl.lock().await.status();
+            let mut r = simple_resp(st, true, None);
+            r.metrics = Some(metrics.snapshot());
+            r
+        }
+        "get_config" => {
+            let guard = ctrl.lock().await;
+            let st = guard.status();
+            let cfg = guard.proxy_config.app_config.read().unwrap().clone();
+            let mut r = simple_resp(st, true, None);
+            r.config = Some(cfg);
+            r
+        }
+        "set_config" => {
+            let guard = ctrl.lock().await;
+            let st = guard.status();
+            let Some(new_cfg) = req.config else {
+                return simple_resp(st, false, Some("missing config".into()));
+            };
+            if let Err(err) = new_cfg.parse_external_proxy(guard.proxy_config.allow_test_loopback) {
+                return simple_resp(st, false, Some(err));
+            }
+            if let Err(err) = save_config(&guard.config_path, &new_cfg) {
+                return simple_resp(st, false, Some(err.to_string()));
+            }
+            *guard.extra_split_suffixes.write().unwrap() = new_cfg.extra_split_suffixes.clone();
+            *guard.proxy_config.app_config.write().unwrap() = new_cfg.clone();
+            refresh_network_state(
+                &guard.split_suffixes,
+                &guard.extra_split_suffixes,
+                &guard.proxy_config.negative_cache,
+                &guard.proxy_config.session451,
+                metrics,
+                &guard.state_tx,
+                true,
+            );
+            let mut r = simple_resp(st, true, None);
+            r.config = Some(new_cfg);
+            r
+        }
+        "test_proxy" => {
+            let (st, parsed, allow_lb) = {
+                let guard = ctrl.lock().await;
+                let st = guard.status();
+                let allow_lb = guard.proxy_config.allow_test_loopback;
+                let parsed = guard
+                    .proxy_config
+                    .app_config
+                    .read()
+                    .unwrap()
+                    .parse_external_proxy(allow_lb);
+                (st, parsed, allow_lb)
+            };
+            let _ = allow_lb;
+            match parsed {
+                Ok(Some(proxy)) => match test_external_proxy(&proxy, metrics).await {
+                    Ok(msg) => {
+                        let mut r = simple_resp(st, true, None);
+                        r.message = Some(msg);
+                        r
+                    }
+                    Err(err) => simple_resp(st, false, Some(err)),
+                },
+                Ok(None) => simple_resp(st, false, Some("외부 프록시가 설정되지 않았습니다".into())),
+                Err(err) => simple_resp(st, false, Some(err)),
+            }
+        }
+        "reset_session" => {
+            let guard = ctrl.lock().await;
+            let st = guard.status();
+            guard.proxy_config.negative_cache.flush_all();
+            guard.proxy_config.session451.clear_all();
+            metrics.reset_counters();
+            simple_resp(st, true, None)
+        }
+        "enable" => {
+            let mut guard = ctrl.lock().await;
+            match guard.enable().await {
+                Ok(st) => simple_resp(st, true, None),
+                Err(e) => simple_resp(guard.status(), false, Some(e.to_string())),
+            }
+        }
+        "disable" => {
+            let mut guard = ctrl.lock().await;
+            simple_resp(guard.disable(), true, None)
+        }
+        "quit" => {
+            let mut guard = ctrl.lock().await;
+            simple_resp(guard.quit(), true, None)
+        }
+        other => {
+            let st = ctrl.lock().await.status();
+            simple_resp(st, false, Some(format!("unknown cmd: {other}")))
+        }
+    }
+}
+
+fn write_runtime_file(path: &Path, content: &str) -> io::Result<()> {
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+struct DaemonOptions {
+    run_dir: PathBuf,
+    config_path: PathBuf,
+    preferred_status_port: Option<u16>,
+    start_disabled: bool,
+    sinkhole_ips: Vec<IpAddr>,
+    extra_split_suffixes: Vec<String>,
+    test_resolve: HashMap<String, Vec<IpAddr>>,
+    test_doh_resolve: HashMap<String, Vec<IpAddr>>,
+    allow_test_loopback: bool,
+}
+
+async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
+    ensure_secure_run_dir(&opts.run_dir)?;
+    let (self_cdhash, app_bundle) = self_cdhash_and_app_bundle()?;
+
+    let mut cfg = load_config(&opts.config_path);
+    for s in &opts.extra_split_suffixes {
+        if !cfg.extra_split_suffixes.contains(s) {
+            cfg.extra_split_suffixes.push(s.clone());
+        }
+    }
+    let extra_split_suffixes = Arc::new(RwLock::new(cfg.extra_split_suffixes.clone()));
+    let app_config = Arc::new(RwLock::new(cfg));
+
+    let (status_listener, status_port) = bind_status_listener(opts.preferred_status_port).await?;
+    let ui_sock_path = opts.run_dir.join("ui.sock");
+    let nm_sock_path = opts.run_dir.join("nm.sock");
+    let pid_file = opts.run_dir.join("daemon.pid");
+    let port_file = opts.run_dir.join("status.port");
+
+    let ui_listener = bind_secure_socket(&ui_sock_path)?;
+    let nm_listener = bind_secure_socket(&nm_sock_path)?;
+
+    let (state_tx, state_rx) = watch::channel(ProxyState {
+        enabled: false,
+        proxy_port: 0,
+        generation: 0,
+    });
+    let (quit_tx, mut quit_rx) = watch::channel(false);
+
+    let split_suffixes = Arc::new(RwLock::new(Vec::new()));
+    let negative_cache = Arc::new(NegativeDnsCache::new());
+    let session451 = Session451Table::new();
+    let _reaper = session451.spawn_reaper();
+    let metrics = Arc::new(SessionMetrics::default());
+    let doh = Arc::new(DohClient::new(opts.allow_test_loopback, opts.test_doh_resolve));
+
+    spawn_netwatch(
+        split_suffixes.clone(),
+        extra_split_suffixes.clone(),
+        negative_cache.clone(),
+        session451.clone(),
+        metrics.clone(),
+        state_tx.clone(),
+    );
+
+    let proxy_config = Arc::new(ProxyConfig {
+        doh,
+        negative_cache,
+        session451: session451.clone(),
+        metrics: metrics.clone(),
+        split_suffixes: split_suffixes.clone(),
+        app_config,
+        cli_sinkhole_ips: opts.sinkhole_ips,
+        test_resolve: opts.test_resolve,
+        allow_test_loopback: opts.allow_test_loopback,
+    });
+
+    let mut controller = DaemonController {
+        state_tx,
+        listener_task: None,
+        quit_tx,
+        proxy_config,
+        config_path: opts.config_path,
+        extra_split_suffixes,
+        split_suffixes: split_suffixes.clone(),
+    };
+    if !opts.start_disabled {
+        controller.enable().await?;
+    }
+    let st = controller.status();
+    let ctrl = Arc::new(Mutex::new(controller));
+
+    write_runtime_file(&pid_file, &std::process::id().to_string())?;
+    write_runtime_file(&port_file, &status_port.to_string())?;
+
+    let status_task = spawn_status_server(
+        status_listener,
+        status_port,
+        state_rx.clone(),
+        split_suffixes.clone(),
+    );
+    let ui_task = spawn_ipc_listener(
+        ui_listener,
+        SocketRole::Ui,
+        self_cdhash.clone(),
+        app_bundle.clone(),
+        ctrl.clone(),
+        metrics.clone(),
+        state_rx.clone(),
+        split_suffixes.clone(),
+    );
+    let nm_task = spawn_ipc_listener(
+        nm_listener,
+        SocketRole::Nm,
+        self_cdhash,
+        app_bundle,
+        ctrl.clone(),
+        metrics,
+        state_rx,
+        split_suffixes,
+    );
+
+    println!(
+        "freednsd ready: pid={} status_port={} proxy_port={} enabled={}",
+        std::process::id(),
+        status_port,
+        st.proxy_port,
+        st.enabled
+    );
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+        _ = async {
+            while !*quit_rx.borrow() {
+                if quit_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    ctrl.lock().await.disable();
+    session451.clear_all();
+    status_task.abort();
+    ui_task.abort();
+    nm_task.abort();
+    let _ = fs::remove_file(&ui_sock_path);
+    let _ = fs::remove_file(&nm_sock_path);
+    let _ = fs::remove_file(&pid_file);
+    let _ = fs::remove_file(&port_file);
+    Ok(())
+}
+
+fn parse_host_ip_map(
+    spec: &str,
+    out: &mut HashMap<String, Vec<IpAddr>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some((host, ips_str)) = spec.split_once('=') {
+        let mut parsed = Vec::new();
+        for tok in ips_str.split(',') {
+            let t = tok.trim();
+            if !t.is_empty() {
+                parsed.push(t.parse::<IpAddr>()?);
+            }
+        }
+        if !parsed.is_empty() {
+            out.insert(host.trim().trim_end_matches('.').to_ascii_lowercase(), parsed);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut run_dir = default_run_dir();
+    let mut config_path = default_config_path();
+
+    let is_nm = should_run_as_nm_host(&args);
+    let sub = if is_nm {
+        "nm"
+    } else {
+        args.first().map(String::as_str).unwrap_or("daemon")
+    };
+
+    let mut i = if is_nm && args.first().is_some_and(|s| s == "nm") {
+        1
+    } else if is_nm {
+        0
+    } else {
+        1
+    };
+    let mut status_port: Option<u16> = None;
+    let mut start_disabled = false;
+    let mut sinkhole_ips: Vec<IpAddr> = Vec::new();
+    let mut extra_split_suffixes: Vec<String> = Vec::new();
+    let mut test_resolve: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    let mut test_doh_resolve: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    let mut allow_test_loopback = false;
+    let mut interval_ms = 2000u64;
+    let mut timeout_ms = 2000u64;
+    let mut max_failures = 2u32;
+    let mut ctl_json: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" if i + 1 < args.len() => {
+                ctl_json = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--run-dir" if i + 1 < args.len() => {
+                run_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--config" if i + 1 < args.len() => {
+                config_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--status-port" if i + 1 < args.len() => {
+                status_port = Some(args[i + 1].parse()?);
+                i += 2;
+            }
+            "--start-disabled" => {
+                start_disabled = true;
+                i += 1;
+            }
+            "--sinkhole-ip" if i + 1 < args.len() => {
+                sinkhole_ips.push(args[i + 1].parse()?);
+                i += 2;
+            }
+            "--split-dns" if i + 1 < args.len() => {
+                extra_split_suffixes.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--test-resolve" if i + 1 < args.len() => {
+                parse_host_ip_map(&args[i + 1], &mut test_resolve)?;
+                i += 2;
+            }
+            "--test-doh-resolve" if i + 1 < args.len() => {
+                parse_host_ip_map(&args[i + 1], &mut test_doh_resolve)?;
+                i += 2;
+            }
+            "--test-allow-loopback-dest" => {
+                allow_test_loopback = true;
+                i += 1;
+            }
+            "--interval-ms" if i + 1 < args.len() => {
+                interval_ms = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--timeout-ms" if i + 1 < args.len() => {
+                timeout_ms = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--max-failures" if i + 1 < args.len() => {
+                max_failures = args[i + 1].parse()?;
+                i += 2;
+            }
+            val => {
+                positional.push(val.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    match sub {
+        "nm" => run_nm_host(&run_dir).await?,
+        "daemon" => {
+            run_daemon(DaemonOptions {
+                run_dir,
+                config_path,
+                preferred_status_port: status_port,
+                start_disabled,
+                sinkhole_ips,
+                extra_split_suffixes,
+                test_resolve,
+                test_doh_resolve,
+                allow_test_loopback,
+            })
+            .await?
+        }
+        "watchdog" => watchdog::run_watchdog(&run_dir, interval_ms, timeout_ms, max_failures).await?,
+        "ctl" => {
+            let resp = if let Some(raw_json) = ctl_json {
+                send_ctl_raw(&run_dir.join("ui.sock"), &raw_json).await?
+            } else {
+                let cmd = positional.first().map(String::as_str).unwrap_or("status");
+                send_ctl_command(&run_dir.join("ui.sock"), cmd).await?
+            };
+            println!("{}", serde_json::to_string(&resp)?);
+            if !resp.ok {
+                std::process::exit(1);
+            }
+        }
+        other => {
+            eprintln!("usage: freednsd <daemon|watchdog|ctl|nm> [options]");
+            eprintln!("unknown subcommand: {other}");
+            std::process::exit(2);
+        }
+    }
+
+    Ok(())
+}
