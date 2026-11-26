@@ -56,15 +56,32 @@ struct DaemonController {
 }
 
 impl DaemonController {
-    async fn enable(&mut self) -> io::Result<ProxyState> {
+    fn save_enabled_preference(&self, enabled: bool) -> io::Result<()> {
+        let mut cfg = self.proxy_config.app_config.write().unwrap();
+        if cfg.enabled_on_startup != enabled {
+            let mut next = cfg.clone();
+            next.enabled_on_startup = enabled;
+            save_config(&self.config_path, &next)?;
+            *cfg = next;
+        }
+        Ok(())
+    }
+
+    async fn enable(&mut self, persist: bool) -> io::Result<ProxyState> {
         let cur = *self.state_tx.borrow();
         if cur.enabled {
+            if persist {
+                self.save_enabled_preference(true)?;
+            }
             return Ok(cur);
         }
         if let Some(h) = self.listener_task.take() {
             h.abort();
         }
         let (listener, port) = bind_ephemeral_listener().await?;
+        if persist {
+            self.save_enabled_preference(true)?;
+        }
         let next = ProxyState {
             enabled: true,
             proxy_port: port,
@@ -147,7 +164,7 @@ fn spawn_ipc_listener(
                         if let Ok(req) = serde_json::from_str::<IpcRequest>(trimmed) {
                             if req.cmd == "subscribe" {
                                 loop {
-                                    let st = *sub_rx.borrow();
+                                    let st = *sub_rx.borrow_and_update();
                                     let suffixes = sub_suffixes.read().unwrap().clone();
                                     let ev = serde_json::json!({
                                         "event": "state",
@@ -265,9 +282,12 @@ async fn handle_ipc_line(
         "set_config" => {
             let guard = ctrl.lock().await;
             let st = guard.status();
-            let Some(new_cfg) = req.config else {
+            let Some(mut new_cfg) = req.config else {
                 return simple_resp(st, false, Some("missing config".into()));
             };
+            // Only the enable/disable commands own the startup preference.
+            new_cfg.enabled_on_startup =
+                guard.proxy_config.app_config.read().unwrap().enabled_on_startup;
             if let Err(err) = new_cfg.parse_external_proxy(guard.proxy_config.allow_test_loopback) {
                 return simple_resp(st, false, Some(err));
             }
@@ -326,13 +346,16 @@ async fn handle_ipc_line(
         }
         "enable" => {
             let mut guard = ctrl.lock().await;
-            match guard.enable().await {
+            match guard.enable(true).await {
                 Ok(st) => simple_resp(st, true, None),
                 Err(e) => simple_resp(guard.status(), false, Some(e.to_string())),
             }
         }
         "disable" => {
             let mut guard = ctrl.lock().await;
+            if let Err(e) = guard.save_enabled_preference(false) {
+                return simple_resp(guard.status(), false, Some(e.to_string()));
+            }
             simple_resp(guard.disable(), true, None)
         }
         "quit" => {
@@ -368,6 +391,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let (self_cdhash, app_bundle) = self_cdhash_and_app_bundle()?;
 
     let mut cfg = load_config(&opts.config_path);
+    let start_enabled = cfg.enabled_on_startup && !opts.start_disabled;
     for s in &opts.extra_split_suffixes {
         if !cfg.extra_split_suffixes.contains(s) {
             cfg.extra_split_suffixes.push(s.clone());
@@ -429,8 +453,8 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         extra_split_suffixes,
         split_suffixes: split_suffixes.clone(),
     };
-    if !opts.start_disabled {
-        controller.enable().await?;
+    if start_enabled {
+        controller.enable(false).await?;
     }
     let st = controller.status();
     let ctrl = Arc::new(Mutex::new(controller));

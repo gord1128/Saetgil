@@ -1,14 +1,15 @@
 use crate::guard::{ends_with_domain, is_tailnet_ip};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub enabled_on_startup: bool,
     pub auto_recover: bool,
     pub external_proxy_enabled: bool,
     pub external_proxy_url: String,
@@ -22,6 +23,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            enabled_on_startup: true,
             auto_recover: true,
             external_proxy_enabled: false,
             external_proxy_url: String::new(),
@@ -68,9 +70,20 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> io::Result<()> {
     }
     let json = serde_json::to_vec_pretty(cfg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(path, json)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = file
+        .write_all(&json)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 impl AppConfig {

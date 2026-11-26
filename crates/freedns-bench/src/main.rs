@@ -234,6 +234,8 @@ fn spawn_daemon(bin: &Path, run_dir: &Path, status_port: u16, test_resolve: Opti
     cmd.arg("daemon")
         .arg("--run-dir")
         .arg(run_dir)
+        .arg("--config")
+        .arg(run_dir.join("config.json"))
         .arg("--status-port")
         .arg(status_port.to_string());
     if let Some(tr) = test_resolve {
@@ -258,6 +260,31 @@ fn spawn_watchdog(bin: &Path, run_dir: &Path) -> io::Result<Child> {
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_daemon_uses_a_scratch_config() {
+        let dir = std::env::temp_dir().join(format!("fd-bench-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("capture-args");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = spawn_daemon(&helper, &dir, 0, None).unwrap().wait().unwrap();
+        let args = fs::read_to_string(dir.join("args")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success());
+        assert!(args.lines().collect::<Vec<_>>().windows(2).any(|pair| {
+            pair[0] == "--config" && Path::new(pair[1]) == dir.join("config.json")
+        }));
+    }
 }
 
 fn run_ctl(bin: &Path, run_dir: &Path, cmd: &str) -> io::Result<CtlReply> {

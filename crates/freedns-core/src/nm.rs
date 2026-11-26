@@ -76,6 +76,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
     let sub_sock = sock_path.clone();
     let sub_out = stdout.clone();
     let sub_task = tokio::spawn(async move {
+        let mut reported_offline = false;
         loop {
             if let Ok(mut stream) = UnixStream::connect(&sub_sock).await {
                 if stream.write_all(b"{\"cmd\":\"subscribe\"}\n").await.is_ok()
@@ -88,12 +89,21 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
                             break;
                         }
                         let trimmed = line.trim();
-                        if !trimmed.is_empty() && write_framed_locked(&sub_out, trimmed.as_bytes()).is_err() {
-                            return;
+                        if !trimmed.is_empty() {
+                            if write_framed_locked(&sub_out, trimmed.as_bytes()).is_err() {
+                                return;
+                            }
+                            reported_offline = false;
                         }
                         line.clear();
                     }
                 }
+            }
+            if !reported_offline {
+                if write_framed_locked(&sub_out, b"{\"event\":\"offline\"}").is_err() {
+                    return;
+                }
+                reported_offline = true;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
