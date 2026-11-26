@@ -1,13 +1,16 @@
+import AppKit
 import SwiftUI
 
 struct MainWindowView: View {
+    // Figma 4:66: all four home variants share this canvas.
+    static let windowSize = CGSize(width: 408, height: 390)
     @ObservedObject var client: DaemonClient
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack(alignment: .top) {
-            LuminousGlassBackground(isOn: client.desiredEnabled)
-
             if client.showingSettings {
+                LuminousGlassBackground(isOn: client.desiredEnabled)
                 settingsScreen
                     .transition(.opacity.combined(with: .move(edge: .trailing)))
             } else {
@@ -15,41 +18,61 @@ struct MainWindowView: View {
                     .transition(.opacity)
             }
         }
-        .frame(width: 320, height: 440)
+        .frame(width: Self.windowSize.width, height: Self.windowSize.height)
         .foregroundColor(FreeDNSTheme.textPrimary)
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: client.showingSettings)
     }
 
-    // MARK: - 홈 화면 (3-Tier Apple Glassmorphism)
+    // MARK: - 홈 화면 (Figma Refracted Glass)
 
     private var homeScreen: some View {
         let state = client.effectiveState
+        let dark = colorScheme == .dark
+        let art = RefractedGlassArt(dark: dark, isOn: client.reachable && client.desiredEnabled)
+        let ink = dark ? Color(red: 240.0 / 255, green: 244.0 / 255, blue: 250.0 / 255)
+            : Color(red: 29.0 / 255, green: 39.0 / 255, blue: 55.0 / 255)
 
-        return VStack(spacing: 0) {
-            HStack {
-                Spacer()
-                FloatingGlassIconButton(systemName: "gearshape") {
-                    client.showingSettings = true
-                }
+        return ZStack(alignment: .topLeading) {
+            art.background
+                .frame(width: Self.windowSize.width, height: Self.windowSize.height)
+
+            Text("FreeDNS")
+                .font(.system(size: 14, weight: .semibold))
+                .position(x: 204, y: 24.5)
+                .allowsHitTesting(false)
+
+            Button {
+                client.showingSettings = true
+            } label: {
+                LucideIcon(kind: .settings2, size: 18, strokeWidth: 1.85)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
             }
-            .padding(.top, 11)
-            .padding(.trailing, 14)
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("설정"))
+            .help("설정")
+            .position(x: 378, y: 26)
 
-            Spacer()
-
-            FrostedGlassOrbControl(
+            ConnectionLensButton(
                 state: state,
                 isOn: client.desiredEnabled,
-                disabled: !client.reachable
+                disabled: !client.reachable,
+                art: art
             ) {
                 client.toggle(!client.desiredEnabled)
             }
+            .position(x: 204, y: 181)
 
-            Spacer()
+            Text(state == .off ? "연결 안 됨" : state.label)
+                .font(.system(size: 21, weight: .semibold))
+                .position(x: 204, y: 294.5)
+                .allowsHitTesting(false)
 
+            // Keep the app's reconnect and extension actions below the Figma status area.
             bottomGlassCapsule(state: state)
-                .padding(.bottom, 22)
+                .position(x: 204, y: 357)
         }
+        .foregroundStyle(ink)
     }
 
     private func bottomGlassCapsule(state: EffectiveConnectionState) -> some View {
@@ -330,7 +353,7 @@ struct MainWindowView: View {
     }
 }
 
-// MARK: - Elevated Translucent Frosted Glass Sphere + Luminous Rim
+// MARK: - Controls
 
 private struct FloatingGlassIconButton: View {
     let systemName: String
@@ -373,200 +396,76 @@ private struct FloatingGlassIconButton: View {
     }
 }
 
-private struct FrostedGlassOrbControl: View {
+// These transparent lens overlays and their matching fixed backdrops are Figma
+// layer exports, not flattened screens; the button, text and icons remain native.
+private struct RefractedGlassArt {
+    let dark: Bool
+    let isOn: Bool
+
+    private var name: String { "\(dark ? "dark" : "light")-\(isOn ? "on" : "off")" }
+    private static let images: [String: NSImage] = {
+        let names = ["light-off", "light-on", "dark-off", "dark-on"]
+        return Dictionary(uniqueKeysWithValues: names.flatMap { name in
+            ["bg", "lens"].compactMap { layer -> (String, NSImage)? in
+                let key = "\(name)-\(layer)"
+                guard let url = Bundle.main.url(forResource: key, withExtension: "png", subdirectory: "RefractedGlass"),
+                      let image = NSImage(contentsOf: url) else { return nil }
+                return (key, image)
+            }
+        })
+    }()
+
+    var background: some View {
+        Group {
+            if let image = Self.images["\(name)-bg"] {
+                Image(nsImage: image).resizable()
+            } else {
+                Color(nsColor: .windowBackgroundColor)
+            }
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+
+    var lens: some View {
+        Group {
+            if let image = Self.images["\(name)-lens"] {
+                Image(nsImage: image).resizable()
+            } else {
+                Circle().fill(.regularMaterial)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ConnectionLensButton: View {
     let state: EffectiveConnectionState
     let isOn: Bool
     let disabled: Bool
+    let art: RefractedGlassArt
     let action: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
             ZStack {
-                // Dedicated bright luminous core BEHIND the frosted glass orb so light glows through it!
-                ZStack {
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: isOn
-                                    ? [
-                                        Color(red: 0.14, green: 0.56, blue: 1.0).opacity(0.62),
-                                        Color(red: 0.02, green: 0.25, blue: 0.65).opacity(0.28),
-                                        Color.clear,
-                                    ]
-                                    : [
-                                        Color.white.opacity(colorScheme == .dark ? 0.12 : 0.45),
-                                        Color.clear,
-                                    ],
-                                center: UnitPoint(x: 0.42, y: 0.30),
-                                startRadius: 6,
-                                endRadius: 112
-                            )
-                        )
-                        .frame(width: 215, height: 215)
-
-                    if isOn {
-                        Ellipse()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        FreeDNSTheme.champagneGlow.opacity(0.70),
-                                        FreeDNSTheme.tealGlow.opacity(0.22),
-                                        Color.clear,
-                                    ],
-                                    center: .center,
-                                    startRadius: 4,
-                                    endRadius: 82
-                                )
-                            )
-                            .frame(width: 158, height: 92)
-                            .offset(y: 62)
-                            .blur(radius: 14)
-                    }
+                art.lens
+                    .shadow(color: .black.opacity(art.dark ? 0.26 : 0.14), radius: 8, x: 0, y: 8)
+                if state == .connecting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
+                } else {
+                    LucideIcon(kind: art.isOn ? .link2 : .link2Off, size: 31, strokeWidth: 1.6)
                 }
-
-                // True Frosted Glass Sphere refracting the glowing orbs behind it
-                ZStack {
-                    Circle()
-                        .fill(isOn ? .ultraThinMaterial : .thinMaterial)
-
-                    // Subtle inner vertical light gradient inside the glass lens
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(isHovered ? 0.24 : (colorScheme == .dark ? 0.16 : 0.36)),
-                                    Color.white.opacity(0.03),
-                                    isOn
-                                        ? FreeDNSTheme.champagneGlow.opacity(0.14)
-                                        : Color.black.opacity(colorScheme == .dark ? 0.16 : 0.04),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-
-                    // Curved top-left glass lens reflection
-                    Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    Color.white.opacity(colorScheme == .dark ? 0.34 : 0.70),
-                                    Color.white.opacity(0.06),
-                                    Color.clear,
-                                ],
-                                center: UnitPoint(x: 0.26, y: 0.18),
-                                startRadius: 2,
-                                endRadius: 105
-                            )
-                        )
-
-                    // Deep recessed lower inner refraction arc (Ref4 nod)
-                    if isOn {
-                        Ellipse()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        Color(red: 0.02, green: 0.05, blue: 0.14).opacity(0.60),
-                                        Color(red: 0.04, green: 0.10, blue: 0.25).opacity(0.28),
-                                        Color.clear,
-                                    ],
-                                    center: .center,
-                                    startRadius: 10,
-                                    endRadius: 56
-                                )
-                            )
-                            .frame(width: 126, height: 64)
-                            .offset(y: 52)
-                            .blur(radius: 8)
-                    }
-                }
-                .frame(width: 186, height: 186)
-                .clipShape(Circle())
-                // Bright 1.25pt luminous glass perimeter rim
-                .overlay(
-                    Circle()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(isHovered ? 0.85 : (colorScheme == .dark ? 0.58 : 0.90)),
-                                    Color.white.opacity(0.14),
-                                    (isOn ? FreeDNSTheme.champagneGlow : Color.white).opacity(isOn ? 0.65 : 0.30),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1.25
-                        )
-                )
-                .shadow(
-                    color: (isOn ? FreeDNSTheme.oceanBlue : Color.black).opacity(colorScheme == .dark ? 0.36 : 0.18),
-                    radius: 26,
-                    x: 0,
-                    y: 12
-                )
-
-                // Crisp status typography floating cleanly on the frosted lens
-                VStack(spacing: 7) {
-                    if state == .connecting {
-                        TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { tl in
-                            DottedRingSpinner(time: tl.date.timeIntervalSinceReferenceDate)
-                        }
-                    } else {
-                        StatusDot(color: orbIndicatorColor, size: 7, activeHalo: isOn)
-                    }
-
-                    Text(state.label)
-                        .font(FreeDNSTheme.suitSemiBold(19))
-                        .tracking(-0.3)
-                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.06), radius: 2, x: 0, y: 1)
-
-                    Text(isHovered ? (isOn ? "클릭하여 끄기" : "클릭하여 켜기") : "FreeDNS")
-                        .font(FreeDNSTheme.suitRegular(11.5))
-                        .foregroundColor(FreeDNSTheme.textSecondary)
-                }
-                .offset(y: isOn ? -12 : 0)
             }
-            .frame(width: 220, height: 220)
+            .frame(width: 160, height: 160)
             .contentShape(Circle())
         }
         .buttonStyle(OrbPressStyle())
         .disabled(disabled)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.16)) {
-                isHovered = hovering
-            }
-        }
-        .animation(.easeInOut(duration: 0.28), value: isOn)
-    }
-
-    private var orbIndicatorColor: Color {
-        switch state {
-        case .connected: return FreeDNSTheme.statusGreen
-        case .connecting, .extensionDisconnected: return FreeDNSTheme.statusAmber
-        case .error: return FreeDNSTheme.statusRed
-        case .off: return FreeDNSTheme.textSecondary.opacity(0.65)
-        }
-    }
-}
-
-private struct DottedRingSpinner: View {
-    let time: TimeInterval
-
-    var body: some View {
-        ZStack {
-            ForEach(0..<8, id: \.self) { i in
-                let angle = Double(i) * (.pi / 4.0) + time * 2.4
-                let opacity = 0.28 + 0.72 * Double((i + Int(time * 8)) % 8 == 0 ? 1 : 0)
-                Circle()
-                    .fill(Color.white.opacity(opacity))
-                    .frame(width: 2.2, height: 2.2)
-                    .offset(x: cos(angle) * 6.5, y: sin(angle) * 6.5)
-            }
-        }
-        .frame(width: 16, height: 16)
+        .help(isOn ? "연결 해제" : "연결")
+        .accessibilityLabel(Text(isOn ? "연결 해제" : "연결"))
     }
 }
 

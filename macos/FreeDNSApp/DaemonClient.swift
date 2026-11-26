@@ -117,6 +117,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
 
         let view = MainWindowView(client: client)
         let host = NSHostingController(rootView: view)
+        host.safeAreaRegions = []
         let win = NSWindow(contentViewController: host)
         win.title = "FreeDNS"
         win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
@@ -125,7 +126,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.backgroundColor = .clear
         win.isOpaque = false
-        win.setContentSize(NSSize(width: 320, height: 440))
+        win.setContentSize(MainWindowView.windowSize)
         win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self
