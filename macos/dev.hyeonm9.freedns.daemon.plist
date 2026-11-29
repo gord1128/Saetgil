@@ -10,7 +10,7 @@
         <string>daemon</string>
     </array>
     <key>ProcessType</key>
-    <string>Interactive</string>
+    <string>Standard</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

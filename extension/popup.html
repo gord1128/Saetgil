@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FreeDNS Connector</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f4f7fc;
+      --card: #ffffff;
+      --text: #161c2a;
+      --muted: #5a6578;
+      --border: rgba(22, 28, 42, 0.10);
+      --accent: #0064ff;
+      --ok: #00b884;
+      --warn: #e58e00;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101521;
+        --card: #182032;
+        --text: #eef3fc;
+        --muted: #9aa7bd;
+        --border: rgba(255, 255, 255, 0.12);
+        --accent: #388bff;
+        --ok: #1fd19c;
+        --warn: #f5a623;
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 260px;
+      padding: 14px;
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .title { font-size: 14px; font-weight: 600; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 0;
+      font-size: 12px;
+    }
+    .label { color: var(--muted); }
+    .value { font-weight: 500; font-variant-numeric: tabular-nums; }
+    button {
+      width: 100%;
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #fff;
+      background: var(--accent);
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: default; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">FreeDNS</span>
+    <span class="badge"><span id="dot" class="dot"></span><span id="status-text">확인 중</span></span>
+  </div>
+  <div class="card">
+    <div class="row"><span class="label">네이티브 호스트</span><span id="nm-text" class="value">-</span></div>
+    <div class="row"><span class="label">상태 포트</span><span id="port-text" class="value">-</span></div>
+    <div class="row"><span class="label">우회 예외</span><span id="bypass-text" class="value">-</span></div>
+  </div>
+  <button id="sync-btn" type="button">지금 다시 동기화</button>
+  <script src="popup.js"></script>
+</body>
+</html>

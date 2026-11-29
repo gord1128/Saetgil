@@ -1,4 +1,4 @@
-use crate::doh::NegativeDnsCache;
+use crate::doh::{DohClient, NegativeDnsCache};
 use crate::guard::parse_scutil_dns_output;
 use crate::metrics::SessionMetrics;
 use crate::proxy::ProxyState;
@@ -122,7 +122,9 @@ pub fn detect_tailscale_exit_node() -> bool {
 
 pub fn spawn_netwatch(
     split_suffixes: Arc<RwLock<Vec<String>>>,
+    cli_split_suffixes: Arc<Vec<String>>,
     extra_suffixes: Arc<RwLock<Vec<String>>>,
+    doh: Arc<DohClient>,
     negative_cache: Arc<NegativeDnsCache>,
     session451: Arc<Session451Table>,
     metrics: Arc<SessionMetrics>,
@@ -130,7 +132,9 @@ pub fn spawn_netwatch(
 ) {
     refresh_network_state(
         &split_suffixes,
+        &cli_split_suffixes,
         &extra_suffixes,
+        &doh,
         &negative_cache,
         &session451,
         &metrics,
@@ -210,22 +214,37 @@ pub fn spawn_netwatch(
             // Debounce burst route/DNS events within 500ms
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             while rx.try_recv().is_ok() {}
-            refresh_network_state(
-                &split_suffixes,
-                &extra_suffixes,
-                &negative_cache,
-                &session451,
-                &metrics,
-                &state_tx,
-                true,
-            );
+            let split_suffixes = split_suffixes.clone();
+            let cli_split_suffixes = cli_split_suffixes.clone();
+            let extra_suffixes = extra_suffixes.clone();
+            let doh = doh.clone();
+            let negative_cache = negative_cache.clone();
+            let session451 = session451.clone();
+            let metrics = metrics.clone();
+            let state_tx = state_tx.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                refresh_network_state(
+                    &split_suffixes,
+                    &cli_split_suffixes,
+                    &extra_suffixes,
+                    &doh,
+                    &negative_cache,
+                    &session451,
+                    &metrics,
+                    &state_tx,
+                    true,
+                );
+            })
+            .await;
         }
     });
 }
 
 pub fn refresh_network_state(
     split_suffixes: &Arc<RwLock<Vec<String>>>,
+    cli_split_suffixes: &[String],
     extra_suffixes: &Arc<RwLock<Vec<String>>>,
+    doh: &DohClient,
     negative_cache: &Arc<NegativeDnsCache>,
     session451: &Arc<Session451Table>,
     metrics: &Arc<SessionMetrics>,
@@ -233,7 +252,10 @@ pub fn refresh_network_state(
     bump_gen_on_change: bool,
 ) {
     let mut merged = read_split_dns_suffixes();
-    for s in extra_suffixes.read().unwrap().iter() {
+    for s in cli_split_suffixes
+        .iter()
+        .chain(extra_suffixes.read().unwrap().iter())
+    {
         let norm = s.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
         if !norm.is_empty() && !merged.contains(&norm) {
             merged.push(norm);
@@ -253,12 +275,13 @@ pub fn refresh_network_state(
 
     let exit_active = detect_tailscale_exit_node();
     metrics.exit_node_active.store(exit_active, Ordering::Relaxed);
+    doh.flush_cache();
     negative_cache.flush_all();
     if bump_gen_on_change {
         session451.clear_all();
     }
 
     if bump_gen_on_change && changed {
-        state_tx.send_modify(|st| st.generation += 1);
+        state_tx.send_modify(|st| st.config_revision += 1);
     }
 }

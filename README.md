@@ -1,0 +1,49 @@
+# FreeDNS
+
+macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입니다.  
+시스템 DNS 설정을 전역으로 바꾸지 않고, 브라우저 확장(MV3 PAC + Native Messaging)과 로컬 Rust 데몬(`freednsd`), SwiftUI 메뉴바 앱(`FreeDNS.app`)으로 동작합니다.
+
+## 구성 요소
+
+| 구성 | 경로 | 역할 |
+|---|---|---|
+| Rust 코어 데몬 | `crates/freedns-core` | 로컬 HTTP/CONNECT 프록시, DNS 오염 판정, DoH 복구, ClientHello SNI 분할, 451 세션, IPC/상태 서버, 워치독 |
+| 벤치마크/E2E | `crates/freedns-bench` | 성능(A/A, 처리량), 목 DPI RST, 451, 워치독, Aside 헤드리스 E2E 검증 |
+| 브라우저 확장 | `extension/` | Chromium MV3(`Aside` 기준). PAC 동적 적용, 원본 프록시 백업/복원, 451 감지/서킷브레이커, 상태 팝업 |
+| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바 + Refracted Glass 홈/설정/온보딩, Keychain 비밀번호 저장, LaunchAgent 관리 |
+| 빌드 스크립트 | `scripts/build-app.sh` | 릴리스 빌드 및 `.app` 조립/서명 (`--out` / `APP_PATH`로 staging 지원) |
+
+## 연결 판정·복구 사다리
+
+1. **제외 대역(Stage-0 직통)**: `localhost`, 단일 레이블 호스트, `.local`, `.ts.net`, IP 리터럴, 사설·Tailnet 대역, `scutil --dns` Supplemental/Scoped Split DNS 접미사 및 사용자 제외 도메인은 검사 없이 직접 연결합니다.
+2. **오염 판정 및 DoH 복구**: 시스템 DNS 응답이 사설/예약 대역(Tailnet CGNAT 제외) 또는 설정된 싱크홀 IP에 해당하면 `1.1.1.1`/`8.8.8.8` IP-literal DoH로 재조회해 검증된 공인 IP로 연결합니다(긍정 캐시 60s, 일시 오류 30s, 반복 무변화 120s).
+3. **ECONNREFUSED / TLS RST 복구**:
+   - 연결 시작 시 `tee_buf`에 ClientHello를 적재하고, RST 발생 시 DoH 재조회 → 실패 시 SNI 기준 2-레코드 로컬 분할(`LOCAL_SPLIT`) 1회 재시도(0-RTT `early_data` 제외) → 실패 시 외부 출구(`Stage-2`) 순으로 복구합니다.
+4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 출구로 우회합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
+
+## 보안 및 상태 계약
+
+- **IPC (`ui.sock` / `nm.sock`)**: 실행 디렉터리 `0700`, 소켓 `0600`, `daemon.lock`(`flock`)으로 단일 인스턴스를 보장하고 `LOCAL_PEERTOKEN` + `SecCodeCopySigningInformation` CDHash/번들로 피어를 검증합니다.
+- **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-FreeDNS-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다.
+- **에폭(`boot_id`) + `generation` + `config_revision`**: Split DNS 변화는 `config_revision`만 올려 리스너를 유지하고, `boot_id`로 데몬 재시작과 낡은 응답 역행을 구분합니다.
+- **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며, 외부 프록시 비밀번호는 macOS Keychain(`dev.hyeonm9.freedns.external-proxy`)에 보관합니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
+
+## 개발·테스트·staging 빌드
+
+```bash
+# 확장 테스트
+node --test extension/tests/background.test.cjs
+
+# Rust 워크스페이스 테스트
+cargo test --locked --offline --workspace
+
+# 비파괴 staging 앱 빌드 (설치본 /Applications/FreeDNS.app 무변경)
+APP_PATH="$PWD/target/staging-qa/FreeDNS.app" bash scripts/build-app.sh
+codesign --verify --deep --strict "$PWD/target/staging-qa/FreeDNS.app"
+```
+
+## LaunchAgent·로그·문제 해결
+
+- **실행 파일/런타임 경로**: `~/Library/Application Support/FreeDNS/` (`config.json`, `run/ui.sock`, `run/nm.sock`, `run/daemon.pid`, `run/status.port`, `run/daemon.lock`)
+- **LaunchAgent 로그 경로**: `~/Library/Logs/FreeDNS/daemon.log`, `~/Library/Logs/FreeDNS/watchdog.log`
+- **강제 정리**: LaunchAgent 해제(`launchctl bootout gui/$(id -u)/dev.hyeonm9.freedns.watchdog` 및 `dev.hyeonm9.freedns.daemon`) 후 `freednsd ctl quit`으로 정상 종료할 수 있습니다.

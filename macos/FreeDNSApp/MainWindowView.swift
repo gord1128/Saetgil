@@ -6,6 +6,9 @@ struct MainWindowView: View {
     static let windowSize = CGSize(width: 408, height: 390)
     @ObservedObject var client: DaemonClient
     @Environment(\.colorScheme) private var colorScheme
+    @State private var splitSuffixesDraft: String = ""
+    @State private var sinkholeIpsDraft: String = ""
+    @State private var advancedFeedback: String? = nil
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -67,6 +70,17 @@ struct MainWindowView: View {
                 .font(.system(size: 21, weight: .semibold))
                 .position(x: 204, y: 294.5)
                 .allowsHitTesting(false)
+
+            if client.reachable, let errMsg = client.lastErrorMessage, !errMsg.isEmpty {
+                Text(errMsg)
+                    .font(FreeDNSTheme.suitMedium(11))
+                    .foregroundColor(FreeDNSTheme.statusRed)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 340)
+                    .help(errMsg)
+                    .position(x: 204, y: 324)
+            }
 
             // Keep the app's reconnect and extension actions below the Figma status area.
             bottomGlassCapsule(state: state)
@@ -168,6 +182,20 @@ struct MainWindowView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let errMsg = client.lastErrorMessage, !errMsg.isEmpty {
+                        GlassPanel(tier: .primary, cornerRadius: 12) {
+                            HStack(spacing: 8) {
+                                StatusDot(color: FreeDNSTheme.statusRed, size: 6)
+                                Text(errMsg)
+                                    .font(FreeDNSTheme.suitMedium(12))
+                                    .foregroundColor(FreeDNSTheme.statusRed)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                        }
+                    }
+
                     sectionTitle("일반")
                     GlassPanel(tier: .primary, cornerRadius: 16) {
                         toggleRow(
@@ -235,7 +263,10 @@ struct MainWindowView: View {
                                     placeholder: "서버 (https://...)",
                                     text: Binding(
                                         get: { client.config.external_proxy_url },
-                                        set: { client.config.external_proxy_url = $0 }
+                                        set: {
+                                            client.config.external_proxy_url = $0
+                                            client.proxyTestResult = nil
+                                        }
                                     )
                                 )
 
@@ -244,14 +275,20 @@ struct MainWindowView: View {
                                         placeholder: "계정",
                                         text: Binding(
                                             get: { client.config.external_proxy_username },
-                                            set: { client.config.external_proxy_username = $0 }
+                                            set: {
+                                                client.config.external_proxy_username = $0
+                                                client.proxyTestResult = nil
+                                            }
                                         )
                                     )
                                     GlassInsetField(
                                         placeholder: "비밀번호",
                                         text: Binding(
                                             get: { client.config.external_proxy_password },
-                                            set: { client.config.external_proxy_password = $0 }
+                                            set: {
+                                                client.config.external_proxy_password = $0
+                                                client.proxyTestResult = nil
+                                            }
                                         ),
                                         secure: true
                                     )
@@ -280,6 +317,41 @@ struct MainWindowView: View {
                             }
                             .padding(12)
                         }
+                    }
+
+                    sectionTitle("고급 (DNS 제외 · 싱크홀 IP)")
+                    GlassPanel(tier: .primary, cornerRadius: 16) {
+                        VStack(alignment: .leading, spacing: 9) {
+                            GlassInsetField(
+                                placeholder: "제외 도메인 (쉼표 구분, 예: corp.internal, lan)",
+                                text: $splitSuffixesDraft
+                            )
+                            GlassInsetField(
+                                placeholder: "싱크홀 IP (쉼표 구분, 예: 121.189.57.82)",
+                                text: $sinkholeIpsDraft
+                            )
+                            HStack(spacing: 8) {
+                                Button("적용") {
+                                    applyAdvancedNetworkSettings()
+                                }
+                                .buttonStyle(PrimaryPillButtonStyle(compact: true))
+
+                                Spacer()
+                                if let msg = advancedFeedback {
+                                    Text(msg)
+                                        .font(FreeDNSTheme.suitRegular(11))
+                                        .foregroundColor(FreeDNSTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .padding(12)
+                    }
+                    .onAppear {
+                        syncAdvancedDrafts()
+                    }
+                    .onChange(of: client.config) {
+                        syncAdvancedDrafts()
                     }
 
                     sectionTitle("세션 요약")
@@ -350,6 +422,46 @@ struct MainWindowView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9.5)
+    }
+
+    private func syncAdvancedDrafts() {
+        splitSuffixesDraft = client.config.extra_split_suffixes.joined(separator: ", ")
+        sinkholeIpsDraft = client.config.sinkhole_ips.joined(separator: ", ")
+    }
+
+    private func isValidIPAddress(_ s: String) -> Bool {
+        var addr4 = in_addr()
+        var addr6 = in6_addr()
+        return s.withCString {
+            inet_pton(AF_INET, $0, &addr4) == 1 || inet_pton(AF_INET6, $0, &addr6) == 1
+        }
+    }
+
+    private func applyAdvancedNetworkSettings() {
+        let suffixes = splitSuffixesDraft
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let ips = sinkholeIpsDraft
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for ip in ips where !isValidIPAddress(ip) {
+            advancedFeedback = "잘못된 IP: \(ip)"
+            return
+        }
+
+        var next = client.config
+        next.extra_split_suffixes = suffixes
+        next.sinkhole_ips = ips
+        advancedFeedback = "적용됨"
+        client.saveConfig(next, notifyUser: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if advancedFeedback == "적용됨" {
+                advancedFeedback = nil
+            }
+        }
     }
 }
 

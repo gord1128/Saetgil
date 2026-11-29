@@ -30,7 +30,7 @@ pub fn is_private_or_reserved_non_tailnet_ip(ip: IpAddr) -> bool {
     }
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             v4.is_unspecified()
                 || v4.is_loopback()
                 || v4.is_private()
@@ -39,6 +39,8 @@ pub fn is_private_or_reserved_non_tailnet_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || (a == 192 && b == 0)
                 || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
                 || a >= 240
         }
         IpAddr::V6(v6) => {
@@ -49,6 +51,10 @@ pub fn is_private_or_reserved_non_tailnet_ip(ip: IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
+                || s[0] == 0x2002 // 6to4
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // NAT64
                 || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA (non-Tailnet)
                 || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         }
@@ -191,6 +197,12 @@ mod tests {
 
         assert!(is_disallowed_public_dest_ip("100.64.1.2".parse().unwrap()));
         assert!(is_disallowed_public_dest_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("198.51.100.1".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("203.0.113.5".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("2002:c000:0201::1".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("2001::1".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("64:ff9b::1".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("2001:db8::1".parse().unwrap()));
         assert!(!is_disallowed_public_dest_ip("93.184.216.34".parse().unwrap()));
     }
 

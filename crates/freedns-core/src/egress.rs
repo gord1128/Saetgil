@@ -1,4 +1,5 @@
 use crate::config::ParsedExternalProxy;
+use crate::doh::DohClient;
 use crate::guard::is_disallowed_public_dest_ip;
 use crate::metrics::SessionMetrics;
 use crate::proxy::connect_happy_eyeballs_addrs;
@@ -7,13 +8,15 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{lookup_host, TcpStream};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+
+static TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
 
 pub enum ExitStream {
     Plain(TcpStream),
@@ -60,25 +63,74 @@ impl AsyncWrite for ExitStream {
     }
 }
 
-fn build_tls_connector() -> TlsConnector {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.add_trust_anchors(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {
-        rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(
-            ta.subject,
-            ta.spki,
-            ta.name_constraints,
-        )
-    }));
-    let config = rustls::ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(config))
+fn tls_connector() -> &'static TlsConnector {
+    TLS_CONNECTOR.get_or_init(|| {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.add_trust_anchors(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {
+            rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(
+                ta.subject,
+                ta.spki,
+                ta.name_constraints,
+            )
+        }));
+        let config = rustls::ClientConfig::builder()
+            .with_safe_defaults()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        TlsConnector::from(Arc::new(config))
+    })
+}
+
+async fn resolve_proxy_addrs(
+    proxy: &ParsedExternalProxy,
+    metrics: &SessionMetrics,
+    doh: &DohClient,
+    allow_test_loopback: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    if let Ok(ip) = proxy.host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, proxy.port)]);
+    }
+
+    let sys_addrs: Vec<SocketAddr> = match lookup_host((proxy.host.as_str(), proxy.port)).await {
+        Ok(addrs) => addrs.collect(),
+        Err(err) => {
+            if proxy.is_tailnet {
+                metrics.exit_unreachable.fetch_add(1, Ordering::Relaxed);
+                return Err(err.to_string());
+            }
+            Vec::new()
+        }
+    };
+
+    if proxy.is_tailnet {
+        return Ok(sys_addrs);
+    }
+
+    let usable: Vec<SocketAddr> = sys_addrs
+        .into_iter()
+        .filter(|a| (allow_test_loopback && a.ip().is_loopback()) || !is_disallowed_public_dest_ip(a.ip()))
+        .collect();
+    if !usable.is_empty() {
+        return Ok(usable);
+    }
+
+    let doh_ips = doh.lookup_public_ips(&proxy.host).await?;
+    let addrs: Vec<SocketAddr> = doh_ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, proxy.port))
+        .collect();
+    if addrs.is_empty() {
+        Err("external proxy host resolved to no usable addresses".into())
+    } else {
+        Ok(addrs)
+    }
 }
 
 async fn connect_exit_transport(
     proxy: &ParsedExternalProxy,
     metrics: &SessionMetrics,
+    doh: &DohClient,
+    allow_test_loopback: bool,
 ) -> Result<ExitStream, String> {
     if metrics.exit_node_active.load(Ordering::Relaxed) && !proxy.is_tailnet {
         metrics
@@ -87,18 +139,7 @@ async fn connect_exit_transport(
         return Err("double tunneling blocked while Tailscale Exit Node is active".into());
     }
 
-    let addrs: Vec<SocketAddr> = match proxy.host.parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, proxy.port)],
-        Err(_) => lookup_host((proxy.host.as_str(), proxy.port))
-            .await
-            .map_err(|e| {
-                if proxy.is_tailnet {
-                    metrics.exit_unreachable.fetch_add(1, Ordering::Relaxed);
-                }
-                e.to_string()
-            })?
-            .collect(),
-    };
+    let addrs = resolve_proxy_addrs(proxy, metrics, doh, allow_test_loopback).await?;
 
     let (tcp, _) = connect_happy_eyeballs_addrs(addrs).await.map_err(|e| {
         if proxy.is_tailnet {
@@ -113,11 +154,13 @@ async fn connect_exit_transport(
 
     let server_name = rustls::ServerName::try_from(proxy.host.as_str())
         .map_err(|_| "invalid TLS server name for external proxy".to_string())?;
-    let connector = build_tls_connector();
-    let tls = tokio::time::timeout(Duration::from_secs(8), connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| "external proxy TLS handshake timeout".to_string())?
-        .map_err(|e| format!("external proxy TLS error: {e}"))?;
+    let tls = tokio::time::timeout(
+        Duration::from_secs(8),
+        tls_connector().connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| "external proxy TLS handshake timeout".to_string())?
+    .map_err(|e| format!("external proxy TLS error: {e}"))?;
     Ok(ExitStream::Tls(tls))
 }
 
@@ -127,13 +170,14 @@ pub async fn open_exit_tunnel(
     target_port: u16,
     proxy: &ParsedExternalProxy,
     metrics: &SessionMetrics,
+    doh: &DohClient,
     allow_test_loopback: bool,
 ) -> Result<ExitStream, String> {
     if !allow_test_loopback && is_disallowed_public_dest_ip(target_ip) {
         return Err("blocked private or Tailnet destination IP before external exit".into());
     }
 
-    let mut stream = connect_exit_transport(proxy, metrics).await?;
+    let mut stream = connect_exit_transport(proxy, metrics, doh, allow_test_loopback).await?;
     let authority = match target_ip {
         IpAddr::V4(v4) => format!("{v4}:{target_port}"),
         IpAddr::V6(v6) => format!("[{v6}]:{target_port}"),
@@ -154,21 +198,21 @@ pub async fn open_exit_tunnel(
     stream.flush().await.map_err(|e| e.to_string())?;
 
     let mut resp_buf = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 512];
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if Instant::now() >= deadline {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err("external proxy CONNECT response timeout".into());
-        }
-        let n = tokio::time::timeout(Duration::from_secs(8), stream.read(&mut byte))
+        };
+        let n = tokio::time::timeout(remaining, stream.read(&mut chunk))
             .await
             .map_err(|_| "external proxy CONNECT read timeout".to_string())?
             .map_err(|e| e.to_string())?;
         if n == 0 {
             return Err("external proxy closed before CONNECT response".into());
         }
-        resp_buf.push(byte[0]);
-        if resp_buf.ends_with(b"\r\n\r\n") {
+        resp_buf.extend_from_slice(&chunk[..n]);
+        if resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if resp_buf.len() >= 8192 {
@@ -188,9 +232,77 @@ pub async fn open_exit_tunnel(
 pub async fn test_external_proxy(
     proxy: &ParsedExternalProxy,
     metrics: &SessionMetrics,
+    doh: &DohClient,
+    allow_test_loopback: bool,
 ) -> Result<String, String> {
     let started = Instant::now();
-    let _stream = connect_exit_transport(proxy, metrics).await?;
+    let _stream = connect_exit_transport(proxy, metrics, doh, allow_test_loopback).await?;
     let ms = started.elapsed().as_millis();
     Ok(format!("연결 성공 ({ms}ms)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_open_exit_tunnel_chunked_response_and_407_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await.unwrap();
+                if idx == 0 {
+                    s.write_all(b"HTTP/1.1 200 Con").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    s.write_all(b"nection Established\r\nProxy-Agent: test\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let proxy = ParsedExternalProxy {
+            use_tls: false,
+            host: "127.0.0.1".into(),
+            port,
+            is_tailnet: false,
+            username: "u".into(),
+            password: "p".into(),
+        };
+        let metrics = SessionMetrics::default();
+        let doh = DohClient::new(true, HashMap::new());
+        let ok = open_exit_tunnel(
+            "127.0.0.1".parse().unwrap(),
+            443,
+            &proxy,
+            &metrics,
+            &doh,
+            true,
+        )
+        .await;
+        assert!(ok.is_ok(), "chunked 200 CONNECT should succeed");
+
+        let err = open_exit_tunnel(
+            "127.0.0.1".parse().unwrap(),
+            443,
+            &proxy,
+            &metrics,
+            &doh,
+            true,
+        )
+        .await
+        .err()
+        .expect("407 must be rejected");
+        assert!(err.contains("407"));
+        let _ = server.await;
+    }
 }

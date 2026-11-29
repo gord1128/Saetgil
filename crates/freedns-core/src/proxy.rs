@@ -15,13 +15,14 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyState {
     pub enabled: bool,
     pub proxy_port: u16,
     pub generation: u64,
+    pub config_revision: u64,
 }
 
 pub struct ProxyConfig {
@@ -80,21 +81,30 @@ pub fn spawn_accept_loop(
     mut state_rx: watch::Receiver<ProxyState>,
     config: Arc<ProxyConfig>,
 ) -> tokio::task::JoinHandle<()> {
+    let conn_sem = Arc::new(Semaphore::new(1024));
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => {
+                            let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
                             let _ = stream.set_nodelay(true);
                             config.metrics.proxy_total_conns.fetch_add(1, Ordering::Relaxed);
                             let rx = state_rx.clone();
                             let cfg = config.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 let _ = handle_connection(stream, my_generation, rx, cfg).await;
                             });
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            eprintln!("[proxy] accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                     }
                 }
                 changed = state_rx.changed() => {
@@ -155,25 +165,31 @@ async fn handle_inner(
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
-    let header_end;
-
-    loop {
-        let n = client.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
+    let header_end = match tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let n = client.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok::<Option<usize>, io::Error>(None);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = find_header_end(&buf) {
+                return Ok(Some(pos));
+            }
+            if buf.len() >= MAX_HEADER_BYTES {
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(None);
+            }
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_header_end(&buf) {
-            header_end = pos;
-            break;
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            let _ = client
-                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
-                .await;
-            return Ok(());
-        }
-    }
+    })
+    .await
+    {
+        Ok(Ok(Some(pos))) => pos,
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(()),
+    };
 
     let header_bytes = &buf[..header_end];
     let leftover = buf[header_end + 4..].to_vec();
@@ -187,11 +203,21 @@ async fn handle_inner(
     let version = parts.next().unwrap_or("HTTP/1.1");
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        let (host, port) = split_host_port(target, 443)?;
+        let Ok((host, port)) = split_host_port(target, 443) else {
+            let _ = client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        };
         return handle_connect(client, host, port, leftover, my_generation, state_rx, config).await;
     }
 
-    let (host, port, origin_path) = parse_http_proxy_target(target, lines.clone())?;
+    let Ok((host, port, origin_path)) = parse_http_proxy_target(target, lines.clone()) else {
+        let _ = client
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    };
     let excluded = {
         let suffixes = config.split_suffixes.read().unwrap();
         is_excluded_host(&host, &suffixes)
@@ -238,6 +264,7 @@ async fn handle_inner(
                         port,
                         &ext_proxy,
                         &config.metrics,
+                        &config.doh,
                         config.allow_test_loopback,
                     )
                     .await
@@ -282,7 +309,7 @@ async fn handle_inner(
         Ok((s, _)) => s,
         Err(_) => {
             // Stage-2 fallback on pre-connection failure for plain HTTP if enabled
-            if !excluded {
+            if !excluded && config.auto_recover() {
                 if let Some(ext_proxy) = config.parsed_external_proxy() {
                     if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config).await {
                         if let Ok(mut exit_stream) = open_exit_tunnel(
@@ -290,6 +317,7 @@ async fn handle_inner(
                             port,
                             &ext_proxy,
                             &config.metrics,
+                            &config.doh,
                             config.allow_test_loopback,
                         )
                         .await
@@ -358,6 +386,7 @@ async fn handle_connect(
                         port,
                         &ext_proxy,
                         &config.metrics,
+                        &config.doh,
                         config.allow_test_loopback,
                     )
                     .await
@@ -536,15 +565,14 @@ async fn handle_connect(
 
                 // Stage-2 fallback on ECONNREFUSED when configured
                 if let Some(ext_proxy) = config.parsed_external_proxy() {
-                    if let Some(&target_ip) = sys_ips
-                        .iter()
-                        .find(|&&ip| config.allow_test_loopback && ip.is_loopback() || !is_disallowed_public_dest_ip(ip))
+                    if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config).await
                     {
                         if let Ok(mut exit_stream) = open_exit_tunnel(
                             target_ip,
                             port,
                             &ext_proxy,
                             &config.metrics,
+                            &config.doh,
                             config.allow_test_loopback,
                         )
                         .await
@@ -613,19 +641,21 @@ async fn start_tunnel_with_tee(
                 match c_res {
                     Ok(0) | Err(_) => return Ok(()),
                     Ok(n) => {
+                        if tee_buf.len() < MAX_CLIENT_HELLO_TEE {
+                            let rem = MAX_CLIENT_HELLO_TEE - tee_buf.len();
+                            tee_buf.extend_from_slice(&cbuf[..n.min(rem)]);
+                        }
                         if upstream.write_all(&cbuf[..n]).await.is_err() {
                             return try_recover_after_rst(
                                 client,
                                 tee_buf,
                                 host,
                                 connected_addr,
+                                my_generation,
+                                state_rx,
                                 config,
                                 already_recovered_via_doh,
                             ).await;
-                        }
-                        if tee_buf.len() < MAX_CLIENT_HELLO_TEE {
-                            let rem = MAX_CLIENT_HELLO_TEE - tee_buf.len();
-                            tee_buf.extend_from_slice(&cbuf[..n.min(rem)]);
                         }
                     }
                 }
@@ -648,6 +678,8 @@ async fn start_tunnel_with_tee(
                             tee_buf,
                             host,
                             connected_addr,
+                            my_generation,
+                            state_rx,
                             config,
                             already_recovered_via_doh,
                         ).await;
@@ -658,11 +690,14 @@ async fn start_tunnel_with_tee(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_recover_after_rst(
     mut client: TcpStream,
     tee_buf: Vec<u8>,
     host: String,
     connected_addr: SocketAddr,
+    my_generation: u64,
+    mut state_rx: watch::Receiver<ProxyState>,
     config: Arc<ProxyConfig>,
     already_recovered_via_doh: bool,
 ) -> io::Result<()> {
@@ -701,22 +736,24 @@ async fn try_recover_after_rst(
                                 .metrics
                                 .recovery_total_ms
                                 .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            let mut direct_kill = config.session451.subscribe_direct_kill(&host);
                             client.write_all(&ubuf[..n]).await?;
                             client.flush().await?;
-                            let _ = tokio::io::copy_bidirectional_with_sizes(
-                                &mut client,
-                                &mut upstream2,
-                                COPY_BUF_SIZE,
-                                COPY_BUF_SIZE,
-                            )
-                            .await;
+                            tokio::select! {
+                                _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut client,
+                                    &mut upstream2,
+                                    COPY_BUF_SIZE,
+                                    COPY_BUF_SIZE,
+                                ) => {}
+                                _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut direct_kill) => {}
+                            }
                             return Ok(());
                         }
                     }
                 }
             }
             config.metrics.doh_recover_fail.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
         }
     }
 
@@ -745,15 +782,18 @@ async fn try_recover_after_rst(
                                 .metrics
                                 .recovery_total_ms
                                 .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            let mut direct_kill = config.session451.subscribe_direct_kill(&host);
                             client.write_all(&ubuf[..n]).await?;
                             client.flush().await?;
-                            let _ = tokio::io::copy_bidirectional_with_sizes(
-                                &mut client,
-                                &mut split_stream,
-                                COPY_BUF_SIZE,
-                                COPY_BUF_SIZE,
-                            )
-                            .await;
+                            tokio::select! {
+                                _ = tokio::io::copy_bidirectional_with_sizes(
+                                    &mut client,
+                                    &mut split_stream,
+                                    COPY_BUF_SIZE,
+                                    COPY_BUF_SIZE,
+                                ) => {}
+                                _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut direct_kill) => {}
+                            }
                             return Ok(());
                         }
                     }
@@ -772,6 +812,7 @@ async fn try_recover_after_rst(
                 connected_addr.port(),
                 &ext_proxy,
                 &config.metrics,
+                &config.doh,
                 config.allow_test_loopback,
             )
             .await
@@ -791,15 +832,18 @@ async fn try_recover_after_rst(
                                     .metrics
                                     .recovery_total_ms
                                     .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                let mut exit_kill = config.session451.subscribe_exit_kill(&host);
                                 client.write_all(&ubuf[..n]).await?;
                                 client.flush().await?;
-                                let _ = tokio::io::copy_bidirectional_with_sizes(
-                                    &mut client,
-                                    &mut exit_stream,
-                                    COPY_BUF_SIZE,
-                                    COPY_BUF_SIZE,
-                                )
-                                .await;
+                                tokio::select! {
+                                    _ = tokio::io::copy_bidirectional_with_sizes(
+                                        &mut client,
+                                        &mut exit_stream,
+                                        COPY_BUF_SIZE,
+                                        COPY_BUF_SIZE,
+                                    ) => {}
+                                    _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut exit_kill) => {}
+                                }
                                 return Ok(());
                             }
                         }
@@ -845,7 +889,7 @@ async fn query_doh_new_addrs(
     }
     config.metrics.doh_queries.fetch_add(1, Ordering::Relaxed);
     let Ok(ips) = config.doh.lookup_public_ips(host).await else {
-        config.negative_cache.mark_negative(host);
+        config.negative_cache.mark_transient_error(host);
         return None;
     };
 

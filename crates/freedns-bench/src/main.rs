@@ -40,6 +40,7 @@ struct MetricsSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct AppConfig {
     auto_recover: bool,
     external_proxy_enabled: bool,
@@ -49,6 +50,21 @@ struct AppConfig {
     sinkhole_ips: Vec<String>,
     extra_split_suffixes: Vec<String>,
     onboarding_done: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            auto_recover: true,
+            external_proxy_enabled: false,
+            external_proxy_url: String::new(),
+            external_proxy_username: String::new(),
+            external_proxy_password: String::new(),
+            sinkhole_ips: Vec::new(),
+            extra_split_suffixes: Vec::new(),
+            onboarding_done: false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1861,7 +1877,7 @@ async fn run_t4_suite(
             assert!(
                 matches!(
                     name.as_str(),
-                    "ui.sock" | "nm.sock" | "daemon.pid" | "status.port" | "nm_wrapper.sh"
+                    "ui.sock" | "nm.sock" | "daemon.pid" | "daemon.lock" | "status.port" | "nm_wrapper.sh"
                 ),
                 "unexpected file in run dir: {name}"
             );

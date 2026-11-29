@@ -3,23 +3,99 @@ const NM_HOST_NAME = "dev.hyeonm9.freedns";
 const PRIVATE_OR_TAILNET_RE = /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)/;
 
 let lastGeneration = 0;
+let lastBootId = null;
+let knownStatusToken = null;
 // undefined = unknown (including after a service-worker restart), null = cleared.
 let appliedPac;
 let lastStatusPort = 43127;
 let lastBypassSuffixes = [];
+let savedUserProxy;
 let syncInFlight = null;
+let lastDisconnectSync = Promise.resolve();
 let stateApplyChain = Promise.resolve();
 let nativeRevision = 0;
 let nativeState;
 
 let nmPort = null;
 let nmReconnectTimer = null;
-const nmWaiters = [];
+let proxyErrorDebounce = null;
+let nextNmReqId = 1;
+const nmWaiters = new Map();
 
 const pending451 = new Map();
 const retriedKeys = new Set();
+const failed451Cooldown = new Map();
+const FAIL_451_COOLDOWN_MS = 5 * 60 * 1000;
 
-function clearProxy() {
+async function sha256Hex(text) {
+  const bytes = new TextEncoder().encode(text);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomChallenge() {
+  const buf = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function getStorageArea() {
+  return globalThis.chrome?.storage?.local || null;
+}
+
+function loadSavedUserProxy() {
+  if (savedUserProxy !== undefined) return Promise.resolve(savedUserProxy);
+  const store = getStorageArea();
+  if (!store) {
+    savedUserProxy = null;
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    store.get(["savedUserProxy"], (res) => {
+      void chrome.runtime.lastError;
+      savedUserProxy = res && res.savedUserProxy ? res.savedUserProxy : null;
+      resolve(savedUserProxy);
+    });
+  });
+}
+
+function backupUserProxyIfNeeded() {
+  if (appliedPac) return Promise.resolve();
+  if (typeof chrome.proxy?.settings?.get !== "function") return Promise.resolve();
+  return new Promise((resolve) => {
+    chrome.proxy.settings.get({ incognito: false }, (details) => {
+      void chrome.runtime.lastError;
+      const val = details?.value;
+      if (
+        details &&
+        details.levelOfControl !== "controlled_by_this_extension" &&
+        val &&
+        val.mode &&
+        val.mode !== "system" &&
+        val.mode !== "direct"
+      ) {
+        savedUserProxy = val;
+        getStorageArea()?.set({ savedUserProxy: val });
+      }
+      resolve();
+    });
+  });
+}
+
+async function clearProxy() {
+  const prev = await loadSavedUserProxy();
+  if (prev) {
+    return new Promise((resolve) => {
+      chrome.proxy.settings.set({ value: prev, scope: "regular" }, () => {
+        const ok = !chrome.runtime.lastError;
+        if (ok) {
+          savedUserProxy = null;
+          getStorageArea()?.remove("savedUserProxy");
+        }
+        resolve(ok);
+      });
+    });
+  }
   return new Promise((resolve) => {
     chrome.proxy.settings.clear({ scope: "regular" }, () => resolve(!chrome.runtime.lastError));
   });
@@ -97,27 +173,41 @@ function ensureNmPort() {
       if (msg?.event === "state" || msg?.event === "offline") {
         const wasUnavailable = !nativeState;
         nativeRevision++;
+        if (msg.event === "state" && typeof msg.status_token === "string" && msg.status_token.length > 0) {
+          knownStatusToken = msg.status_token;
+        }
         nativeState = msg.event === "offline" ? null : msg;
         applyState(nativeState, lastStatusPort);
         if (wasUnavailable && nativeState) sendNmRequest({ cmd: "ext_ping" });
         return;
       }
-      const waiter = nmWaiters.shift();
-      if (waiter) waiter.resolve(msg);
+      if (msg && msg.id != null) {
+        const waiter = nmWaiters.get(msg.id);
+        if (waiter) {
+          nmWaiters.delete(msg.id);
+          waiter.resolve(msg);
+        }
+        return;
+      }
+      const firstKey = nmWaiters.keys().next().value;
+      if (firstKey !== undefined) {
+        const waiter = nmWaiters.get(firstKey);
+        nmWaiters.delete(firstKey);
+        waiter.resolve(msg);
+      }
     });
     port.onDisconnect.addListener(() => {
       void chrome.runtime.lastError;
       if (nmPort !== port) return;
       nmPort = null;
       nativeRevision++;
-      if (nativeState) applyState(null, lastStatusPort);
       nativeState = undefined;
-      while (nmWaiters.length > 0) {
-        const w = nmWaiters.shift();
+      for (const w of nmWaiters.values()) {
         w.resolve({ ok: false, error: "nm disconnected" });
       }
+      nmWaiters.clear();
       // Probe again without starting another native session or using a pre-disconnect response.
-      syncHttpStatus(nativeRevision);
+      lastDisconnectSync = syncHttpStatus(nativeRevision);
       if (!nmReconnectTimer) {
         nmReconnectTimer = setTimeout(() => {
           nmReconnectTimer = null;
@@ -139,9 +229,9 @@ function sendNmRequest(payload) {
       resolve({ ok: false, error: "nm unavailable" });
       return;
     }
+    const id = nextNmReqId++;
     const timer = setTimeout(() => {
-      const idx = nmWaiters.findIndex((w) => w.resolve === wrappedResolve);
-      if (idx >= 0) nmWaiters.splice(idx, 1);
+      nmWaiters.delete(id);
       resolve({ ok: false, error: "nm timeout" });
     }, 3000);
 
@@ -150,12 +240,11 @@ function sendNmRequest(payload) {
       resolve(msg);
     }
 
-    nmWaiters.push({ resolve: wrappedResolve });
+    nmWaiters.set(id, { resolve: wrappedResolve });
     try {
-      port.postMessage(payload);
+      port.postMessage({ ...payload, id });
     } catch {
-      const idx = nmWaiters.findIndex((w) => w.resolve === wrappedResolve);
-      if (idx >= 0) nmWaiters.splice(idx, 1);
+      nmWaiters.delete(id);
       clearTimeout(timer);
       resolve({ ok: false, error: "nm post failed" });
     }
@@ -163,16 +252,28 @@ function sendNmRequest(payload) {
 }
 
 async function fetchStatus() {
+  const canVerify = Boolean(knownStatusToken && globalThis.crypto?.subtle);
   for (const port of STATUS_PORTS) {
     try {
+      const challenge = canVerify ? randomChallenge() : null;
+      const headers = challenge ? { "X-FreeDNS-Challenge": challenge } : undefined;
       const resp = await fetch(`http://127.0.0.1:${port}/status`, {
-        cache: "no-store", signal: AbortSignal.timeout(1500),
+        cache: "no-store",
+        signal: AbortSignal.timeout(1500),
+        ...(headers ? { headers } : {}),
       });
       if (!resp.ok) continue;
       const body = await resp.json();
-      if (typeof body.enabled === "boolean" && typeof body.proxy_port === "number") {
-        return { statusPort: port, body };
+      if (typeof body.enabled !== "boolean" || typeof body.proxy_port !== "number") {
+        continue;
       }
+      if (challenge) {
+        const expected = await sha256Hex(`${knownStatusToken}:${challenge}`);
+        if (body.auth_proof !== expected) {
+          continue;
+        }
+      }
+      return { statusPort: port, body };
     } catch {
       // Try next fallback status port
     }
@@ -181,13 +282,36 @@ async function fetchStatus() {
 }
 
 function applyState(body, statusPort) {
-  stateApplyChain = stateApplyChain.then(async () => {
+  stateApplyChain = stateApplyChain.catch(() => {}).then(async () => {
     if (body?.enabled && Number.isInteger(body.proxy_port) && body.proxy_port > 0 && body.proxy_port <= 65535) {
+      const incomingBootId = typeof body.boot_id === "string" && body.boot_id.length > 0 ? body.boot_id : null;
+      if (
+        incomingBootId &&
+        lastBootId &&
+        incomingBootId === lastBootId &&
+        typeof body.generation === "number" &&
+        body.generation < lastGeneration
+      ) {
+        return {
+          enabled: true,
+          proxy_port: body.proxy_port,
+          generation: lastGeneration,
+          boot_id: lastBootId,
+        };
+      }
       const suffixes = Array.isArray(body.bypass_suffixes) ? body.bypass_suffixes : [];
       const data = buildPacScript(body.proxy_port, statusPort, suffixes);
-      if ((appliedPac === data && lastGeneration === body.generation) || await setPac(data)) {
+      const unchanged =
+        appliedPac === data &&
+        lastGeneration === body.generation &&
+        (!incomingBootId || lastBootId === incomingBootId);
+      if (!unchanged && !appliedPac) {
+        await backupUserProxyIfNeeded();
+      }
+      if (unchanged || await setPac(data)) {
         appliedPac = data;
         lastGeneration = body.generation;
+        if (incomingBootId) lastBootId = incomingBootId;
         lastBypassSuffixes = suffixes;
         return body;
       }
@@ -236,9 +360,24 @@ function syncStatus() {
 
 function clearTabRetriedKeys(tabId) {
   const prefix = `${tabId}|`;
+  const removedHosts = new Set();
   for (const k of retriedKeys) {
-    if (k.startsWith(prefix)) retriedKeys.delete(k);
+    if (k.startsWith(prefix)) {
+      retriedKeys.delete(k);
+      try {
+        removedHosts.add(new URL(k.slice(prefix.length)).hostname);
+      } catch {}
+    }
   }
+  return removedHosts;
+}
+
+function isHostInCooling(host) {
+  const until = failed451Cooldown.get(host);
+  if (!until) return false;
+  if (Date.now() < until) return true;
+  failed451Cooldown.delete(host);
+  return false;
 }
 
 chrome.webRequest.onHeadersReceived.addListener(
@@ -251,6 +390,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       const u = new URL(details.url);
       if (u.protocol !== "http:" && u.protocol !== "https:") return;
       if (isLocalOrExcluded(u.hostname)) return;
+      if (isHostInCooling(u.hostname)) return;
       pending451.set(details.requestId, {
         tabId: details.tabId,
         url: details.url,
@@ -276,8 +416,9 @@ chrome.webRequest.onCompleted.addListener(
 
     const key = `${entry.tabId}|${entry.url}`;
     if (retriedKeys.has(key)) {
-      // Already retried once via external exit and still received 451 -> unregister immediately.
+      // Already retried once via external exit and still received 451 -> cooldown + unregister immediately.
       retriedKeys.delete(key);
+      failed451Cooldown.set(entry.host, Date.now() + FAIL_451_COOLDOWN_MS);
       await sendNmRequest({ cmd: "unregister_451", host: entry.host });
       return;
     }
@@ -315,8 +456,47 @@ chrome.webRequest.onErrorOccurred.addListener(
 );
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  clearTabRetriedKeys(tabId);
+  const removedHosts = clearTabRetriedKeys(tabId);
+  for (const host of removedHosts) {
+    let stillActiveElsewhere = false;
+    for (const k of retriedKeys) {
+      const idx = k.indexOf("|");
+      if (idx < 0) continue;
+      try {
+        if (new URL(k.slice(idx + 1)).hostname === host) {
+          stillActiveElsewhere = true;
+          break;
+        }
+      } catch {}
+    }
+    if (!stillActiveElsewhere) {
+      sendNmRequest({ cmd: "unregister_451", host });
+    }
+  }
 });
+
+if (chrome.proxy?.onProxyError?.addListener) {
+  chrome.proxy.onProxyError.addListener((details) => {
+    if (!appliedPac || !details?.fatal) return;
+    if (proxyErrorDebounce) return;
+    proxyErrorDebounce = setTimeout(() => {
+      proxyErrorDebounce = null;
+      syncStatus();
+    }, 2000);
+  });
+}
+
+if (chrome.proxy?.settings?.onChange?.addListener) {
+  chrome.proxy.settings.onChange.addListener((details) => {
+    if (
+      details?.levelOfControl === "controlled_by_other_extensions" ||
+      details?.levelOfControl === "not_controllable"
+    ) {
+      appliedPac = null;
+      lastGeneration = 0;
+    }
+  });
+}
 
 function ensureAlarm() {
   chrome.alarms.create("freedns-sync", { delayInMinutes: 0.5, periodInMinutes: 0.5 });
@@ -344,6 +524,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === "freedns_sync") {
     syncStatus().then(sendResponse);
     return true;
+  }
+  if (msg && msg.type === "freedns_status") {
+    sendResponse({
+      active: Boolean(appliedPac),
+      statusPort: lastStatusPort,
+      generation: lastGeneration,
+      bootId: lastBootId,
+      nmConnected: Boolean(nmPort),
+      bypassCount: lastBypassSuffixes.length,
+    });
+    return false;
   }
 });
 

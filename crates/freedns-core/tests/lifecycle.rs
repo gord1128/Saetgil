@@ -1,20 +1,25 @@
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_freednsd");
 const TIMEOUT: Duration = Duration::from_secs(8);
 static SERIAL: Mutex<()> = Mutex::new(());
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
         let base = std::env::temp_dir();
-        let dir = base.join(format!("fd{}", std::process::id()));
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("fd{}-{seq}", std::process::id()));
         // Socket paths must fit sockaddr_un on macOS.
         assert!(dir.join("run/ui.sock").as_os_str().len() < 104);
         fs::create_dir(&dir).unwrap();
@@ -172,4 +177,108 @@ fn native_host_reports_daemon_loss_and_reconnects() {
     let state = event();
     assert_eq!(state["event"], "state");
     assert_eq!(state["enabled"], true);
+}
+
+#[test]
+fn split_dns_update_preserves_live_proxy_listener() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let _d = home.daemon(&[]);
+
+    let st1 = home.ctl("status");
+    assert_eq!(st1["enabled"], true);
+    let port1 = st1["proxy_port"].as_u64().unwrap() as u16;
+    assert!(port1 > 0);
+    assert!(TcpStream::connect(("127.0.0.1", port1)).is_ok());
+
+    let updated = home.ctl_args(&[
+        "--json",
+        r#"{"cmd":"set_config","config":{"extra_split_suffixes":["corp.internal"]}}"#,
+    ]);
+    assert_eq!(updated["ok"], true);
+    assert_eq!(updated["enabled"], true);
+
+    let st2 = home.ctl("status");
+    assert_eq!(st2["enabled"], true);
+    assert_eq!(st2["proxy_port"].as_u64().unwrap() as u16, port1);
+    assert!(
+        TcpStream::connect(("127.0.0.1", port1)).is_ok(),
+        "proxy listener died after split DNS config update"
+    );
+}
+
+#[test]
+fn disable_closes_proxy_even_when_config_save_fails() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let cfg_dir = home.0.join("cfg");
+    fs::create_dir(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("nested").join("config.json");
+    let _d = home.daemon(&["--config", cfg_path.to_str().unwrap()]);
+
+    let st1 = home.ctl("status");
+    let port1 = st1["proxy_port"].as_u64().unwrap() as u16;
+    assert!(TcpStream::connect(("127.0.0.1", port1)).is_ok());
+
+    struct RestorePerm(PathBuf);
+    impl Drop for RestorePerm {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = RestorePerm(cfg_dir.clone());
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let out = Command::new(BIN)
+        .arg("ctl")
+        .arg("disable")
+        .arg("--run-dir")
+        .arg(home.run_dir())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "ctl disable should fail when config save fails");
+
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["enabled"], false);
+    assert_eq!(resp["proxy_port"], 0);
+    assert!(!resp["error"].as_str().unwrap_or("").is_empty());
+
+    let err = TcpStream::connect(("127.0.0.1", port1)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+#[test]
+fn second_daemon_cannot_steal_sockets_of_running_daemon() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let _d1 = home.daemon(&[]);
+
+    let second = Command::new(BIN)
+        .arg("daemon")
+        .arg("--run-dir")
+        .arg(home.run_dir())
+        .arg("--config")
+        .arg(home.0.join("config2.json"))
+        .args(["--status-port", "0"])
+        .output()
+        .unwrap();
+    assert!(!second.status.success(), "second daemon must fail to acquire lock");
+
+    let st = home.ctl("status");
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["enabled"], true);
+}
+
+#[test]
+fn corrupt_config_backs_up_and_starts_disabled() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let cfg_path = home.0.join("config.json");
+    fs::write(&cfg_path, "{corrupt json").unwrap();
+
+    let _d = home.daemon(&[]);
+    let st = home.ctl("status");
+    assert_eq!(st["enabled"], false);
+    assert!(cfg_path.with_extension("json.corrupt").exists());
 }

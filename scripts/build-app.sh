@@ -2,7 +2,21 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_PATH="/Applications/FreeDNS.app"
+APP_PATH="${APP_PATH:-/Applications/FreeDNS.app}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out)
+      APP_PATH="$2"
+      shift 2
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
 MACOS_DIR="$APP_PATH/Contents/MacOS"
 RES_DIR="$APP_PATH/Contents/Resources"
 FONTS_DIR="$RES_DIR/Fonts"
@@ -22,7 +36,7 @@ cp "$ROOT_DIR"/macos/Resources/Fonts/*.ttf "$FONTS_DIR/"
 cp "$ROOT_DIR/macos/Resources/Lucide-LICENSE.txt" "$RES_DIR/"
 mkdir -p "$RES_DIR/RefractedGlass"
 cp "$ROOT_DIR"/macos/Resources/RefractedGlass/*.png "$RES_DIR/RefractedGlass/"
-cp "$ROOT_DIR"/extension/{manifest.json,background.js} "$EXT_DIR/"
+cp "$ROOT_DIR"/extension/{manifest.json,background.js,popup.html,popup.js} "$EXT_DIR/"
 cp "$ROOT_DIR/macos/dev.hyeonm9.freedns.daemon.plist" "$RES_DIR/"
 cp "$ROOT_DIR/macos/dev.hyeonm9.freedns.watchdog.plist" "$RES_DIR/"
 cp "$ROOT_DIR/macos/dev.hyeonm9.freedns.json" "$RES_DIR/"
@@ -33,6 +47,7 @@ swiftc -O \
   -target arm64-apple-macosx26.0 \
   -framework SwiftUI \
   -framework AppKit \
+  -framework Security \
   "$ROOT_DIR"/macos/FreeDNSApp/*.swift \
   -o "$MACOS_DIR/FreeDNS"
 

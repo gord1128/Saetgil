@@ -152,6 +152,19 @@ impl Session451Table {
                 for k in expired {
                     Self::bump_signal(&table.exit_kill, &k);
                 }
+                let active_keys: std::collections::HashSet<String> = {
+                    table.entries.lock().unwrap().keys().cloned().collect()
+                };
+                table
+                    .direct_kill
+                    .lock()
+                    .unwrap()
+                    .retain(|k, tx| tx.receiver_count() > 0 || active_keys.contains(k));
+                table
+                    .exit_kill
+                    .lock()
+                    .unwrap()
+                    .retain(|k, tx| tx.receiver_count() > 0 || active_keys.contains(k));
             }
         })
     }
@@ -193,5 +206,23 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2600)).await;
         assert!(!table.is_active("legal.example"));
         assert!(exit_rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_reaper_prunes_unused_kill_channels() {
+        let table = Session451Table::new();
+        let _reaper = table.spawn_reaper();
+
+        let direct_rx = table.subscribe_direct_kill("stale.example");
+        let exit_rx = table.subscribe_exit_kill("stale.example");
+        assert_eq!(table.direct_kill.lock().unwrap().len(), 1);
+        assert_eq!(table.exit_kill.lock().unwrap().len(), 1);
+
+        drop(direct_rx);
+        drop(exit_rx);
+
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        assert!(table.direct_kill.lock().unwrap().is_empty());
+        assert!(table.exit_kill.lock().unwrap().is_empty());
     }
 }

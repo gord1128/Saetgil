@@ -16,8 +16,8 @@ use crate::config::{default_config_path, load_config, save_config};
 use crate::doh::{DohClient, NegativeDnsCache};
 use crate::egress::test_external_proxy;
 use crate::ipc::{
-    bind_secure_socket, ensure_secure_run_dir, self_cdhash_and_app_bundle, send_ctl_command,
-    send_ctl_raw, verify_peer, IpcRequest, IpcResponse, SocketRole,
+    acquire_daemon_lock, bind_secure_socket, ensure_secure_run_dir, self_cdhash_and_app_bundle,
+    send_ctl_command, send_ctl_raw, verify_peer, IpcRequest, IpcResponse, SocketRole,
 };
 use crate::metrics::SessionMetrics;
 use crate::netwatch::{refresh_network_state, spawn_netwatch};
@@ -48,44 +48,47 @@ fn default_run_dir() -> PathBuf {
 struct DaemonController {
     state_tx: watch::Sender<ProxyState>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
-    quit_tx: watch::Sender<bool>,
     proxy_config: Arc<ProxyConfig>,
     config_path: PathBuf,
+    cli_split_suffixes: Arc<Vec<String>>,
     extra_split_suffixes: Arc<RwLock<Vec<String>>>,
     split_suffixes: Arc<RwLock<Vec<String>>>,
 }
 
 impl DaemonController {
     fn save_enabled_preference(&self, enabled: bool) -> io::Result<()> {
-        let mut cfg = self.proxy_config.app_config.write().unwrap();
-        if cfg.enabled_on_startup != enabled {
+        let next = {
+            let cfg = self.proxy_config.app_config.read().unwrap();
+            if cfg.enabled_on_startup == enabled {
+                return Ok(());
+            }
             let mut next = cfg.clone();
             next.enabled_on_startup = enabled;
-            save_config(&self.config_path, &next)?;
-            *cfg = next;
-        }
+            next
+        };
+        save_config(&self.config_path, &next)?;
+        self.proxy_config
+            .app_config
+            .write()
+            .unwrap()
+            .enabled_on_startup = enabled;
         Ok(())
     }
 
-    async fn enable(&mut self, persist: bool) -> io::Result<ProxyState> {
+    async fn enable(&mut self) -> io::Result<ProxyState> {
         let cur = *self.state_tx.borrow();
         if cur.enabled {
-            if persist {
-                self.save_enabled_preference(true)?;
-            }
             return Ok(cur);
         }
+        let (listener, port) = bind_ephemeral_listener().await?;
         if let Some(h) = self.listener_task.take() {
             h.abort();
-        }
-        let (listener, port) = bind_ephemeral_listener().await?;
-        if persist {
-            self.save_enabled_preference(true)?;
         }
         let next = ProxyState {
             enabled: true,
             proxy_port: port,
             generation: cur.generation + 1,
+            config_revision: cur.config_revision,
         };
         let _ = self.state_tx.send(next);
         self.listener_task = Some(spawn_accept_loop(
@@ -106,6 +109,7 @@ impl DaemonController {
             enabled: false,
             proxy_port: 0,
             generation: cur.generation + 1,
+            config_revision: cur.config_revision,
         };
         let _ = self.state_tx.send(next);
         if let Some(h) = self.listener_task.take() {
@@ -121,11 +125,50 @@ impl DaemonController {
     fn quit(&mut self) -> ProxyState {
         let st = self.disable();
         self.proxy_config.session451.clear_all();
-        let _ = self.quit_tx.send(true);
         st
     }
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if raw.len() + take > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ipc request line too large",
+                ));
+            }
+            raw.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        if raw.len() + buf.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ipc request line too large",
+            ));
+        }
+        let len = buf.len();
+        raw.extend_from_slice(buf);
+        reader.consume(len);
+    }
+    *out = String::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 ipc request"))?;
+    Ok(out.len())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_ipc_listener(
     listener: UnixListener,
     role: SocketRole,
@@ -135,6 +178,9 @@ fn spawn_ipc_listener(
     metrics: Arc<SessionMetrics>,
     state_rx: watch::Receiver<ProxyState>,
     split_suffixes: Arc<RwLock<Vec<String>>>,
+    boot_id: String,
+    status_secret: String,
+    quit_tx: watch::Sender<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -147,6 +193,9 @@ fn spawn_ipc_listener(
             let metrics = metrics.clone();
             let mut sub_rx = state_rx.clone();
             let sub_suffixes = split_suffixes.clone();
+            let boot_id = boot_id.clone();
+            let status_secret = status_secret.clone();
+            let quit_tx = quit_tx.clone();
             tokio::spawn(async move {
                 if let Err(err) = verify_peer(&stream, role, &self_cdhash, app_bundle.as_deref()) {
                     eprintln!("[ipc:{role:?}] rejected peer: {err}");
@@ -155,7 +204,7 @@ fn spawn_ipc_listener(
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
                 let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line).await {
+                while let Ok(n) = read_bounded_line(&mut reader, &mut line, 64 * 1024).await {
                     if n == 0 {
                         break;
                     }
@@ -171,6 +220,9 @@ fn spawn_ipc_listener(
                                         "enabled": st.enabled,
                                         "proxy_port": if st.enabled { st.proxy_port } else { 0 },
                                         "generation": st.generation,
+                                        "config_revision": st.config_revision,
+                                        "boot_id": boot_id,
+                                        "status_token": status_secret,
                                         "bypass_suffixes": suffixes,
                                     });
                                     let line_out = format!("{ev}\n");
@@ -187,11 +239,15 @@ fn spawn_ipc_listener(
                         }
                     }
 
-                    let resp = handle_ipc_line(trimmed, role, &ctrl, &metrics).await;
+                    let (resp, should_quit) = handle_ipc_line(trimmed, role, &ctrl, &metrics).await;
                     if let Ok(json) = serde_json::to_string(&resp) {
                         let _ = write_half.write_all(json.as_bytes()).await;
                         let _ = write_half.write_all(b"\n").await;
                         let _ = write_half.flush().await;
+                    }
+                    if should_quit {
+                        let _ = quit_tx.send(true);
+                        break;
                     }
                     line.clear();
                 }
@@ -218,10 +274,10 @@ async fn handle_ipc_line(
     role: SocketRole,
     ctrl: &Arc<Mutex<DaemonController>>,
     metrics: &Arc<SessionMetrics>,
-) -> IpcResponse {
+) -> (IpcResponse, bool) {
     let Ok(req) = serde_json::from_str::<IpcRequest>(raw) else {
         let st = ctrl.lock().await.status();
-        return simple_resp(st, false, Some("invalid json request".into()));
+        return (simple_resp(st, false, Some("invalid json request".into())), false);
     };
 
     if role == SocketRole::Nm {
@@ -231,45 +287,48 @@ async fn handle_ipc_line(
         );
         if !allowed {
             let st = ctrl.lock().await.status();
-            return simple_resp(st, false, Some("command not permitted on nm.sock".into()));
+            return (
+                simple_resp(st, false, Some("command not permitted on nm.sock".into())),
+                false,
+            );
         }
     }
 
     match req.cmd.as_str() {
         "status" => {
             let st = ctrl.lock().await.status();
-            simple_resp(st, true, None)
+            (simple_resp(st, true, None), false)
         }
         "ext_ping" => {
             metrics.mark_ext_seen();
             let st = ctrl.lock().await.status();
-            simple_resp(st, true, None)
+            (simple_resp(st, true, None), false)
         }
         "register_451" => {
             metrics.mark_ext_seen();
             let guard = ctrl.lock().await;
             let st = guard.status();
             let Some(host) = req.host.as_deref() else {
-                return simple_resp(st, false, Some("missing host".into()));
+                return (simple_resp(st, false, Some("missing host".into())), false);
             };
             guard.proxy_config.session451.register(host, req.ttl_secs);
-            simple_resp(st, true, None)
+            (simple_resp(st, true, None), false)
         }
         "unregister_451" => {
             metrics.mark_ext_seen();
             let guard = ctrl.lock().await;
             let st = guard.status();
             let Some(host) = req.host.as_deref() else {
-                return simple_resp(st, false, Some("missing host".into()));
+                return (simple_resp(st, false, Some("missing host".into())), false);
             };
             guard.proxy_config.session451.unregister(host);
-            simple_resp(st, true, None)
+            (simple_resp(st, true, None), false)
         }
         "metrics" => {
             let st = ctrl.lock().await.status();
             let mut r = simple_resp(st, true, None);
             r.metrics = Some(metrics.snapshot());
-            r
+            (r, false)
         }
         "get_config" => {
             let guard = ctrl.lock().await;
@@ -277,54 +336,96 @@ async fn handle_ipc_line(
             let cfg = guard.proxy_config.app_config.read().unwrap().clone();
             let mut r = simple_resp(st, true, None);
             r.config = Some(cfg);
-            r
+            (r, false)
         }
         "set_config" => {
-            let guard = ctrl.lock().await;
-            let st = guard.status();
-            let Some(mut new_cfg) = req.config else {
-                return simple_resp(st, false, Some("missing config".into()));
+            let (
+                st,
+                mut new_cfg,
+                config_path,
+                app_config,
+                cli_split_suffixes,
+                extra_split_suffixes,
+                split_suffixes,
+                doh,
+                negative_cache,
+                session451,
+                state_tx,
+                allow_lb,
+            ) = {
+                let guard = ctrl.lock().await;
+                let st = guard.status();
+                let Some(new_cfg) = req.config else {
+                    return (simple_resp(st, false, Some("missing config".into())), false);
+                };
+                (
+                    st,
+                    new_cfg,
+                    guard.config_path.clone(),
+                    guard.proxy_config.app_config.clone(),
+                    guard.cli_split_suffixes.clone(),
+                    guard.extra_split_suffixes.clone(),
+                    guard.split_suffixes.clone(),
+                    guard.proxy_config.doh.clone(),
+                    guard.proxy_config.negative_cache.clone(),
+                    guard.proxy_config.session451.clone(),
+                    guard.state_tx.clone(),
+                    guard.proxy_config.allow_test_loopback,
+                )
             };
             // Only the enable/disable commands own the startup preference.
-            new_cfg.enabled_on_startup =
-                guard.proxy_config.app_config.read().unwrap().enabled_on_startup;
-            if let Err(err) = new_cfg.parse_external_proxy(guard.proxy_config.allow_test_loopback) {
-                return simple_resp(st, false, Some(err));
+            new_cfg.enabled_on_startup = app_config.read().unwrap().enabled_on_startup;
+            if let Err(err) = new_cfg.parse_external_proxy(allow_lb) {
+                return (simple_resp(st, false, Some(err)), false);
             }
-            if let Err(err) = save_config(&guard.config_path, &new_cfg) {
-                return simple_resp(st, false, Some(err.to_string()));
-            }
-            *guard.extra_split_suffixes.write().unwrap() = new_cfg.extra_split_suffixes.clone();
-            *guard.proxy_config.app_config.write().unwrap() = new_cfg.clone();
-            refresh_network_state(
-                &guard.split_suffixes,
-                &guard.extra_split_suffixes,
-                &guard.proxy_config.negative_cache,
-                &guard.proxy_config.session451,
-                metrics,
-                &guard.state_tx,
-                true,
-            );
-            let mut r = simple_resp(st, true, None);
-            r.config = Some(new_cfg);
-            r
+            let metrics_c = metrics.clone();
+            let state_tx_c = state_tx.clone();
+            let blocking = tokio::task::spawn_blocking(move || -> Result<crate::config::AppConfig, String> {
+                save_config(&config_path, &new_cfg).map_err(|e| e.to_string())?;
+                *extra_split_suffixes.write().unwrap() = new_cfg.extra_split_suffixes.clone();
+                *app_config.write().unwrap() = new_cfg.clone();
+                refresh_network_state(
+                    &split_suffixes,
+                    &cli_split_suffixes,
+                    &extra_split_suffixes,
+                    &doh,
+                    &negative_cache,
+                    &session451,
+                    &metrics_c,
+                    &state_tx_c,
+                    true,
+                );
+                Ok(new_cfg)
+            })
+            .await;
+            let cur_st = *state_tx.borrow();
+            let resp = match blocking {
+                Ok(Ok(saved_cfg)) => {
+                    let mut r = simple_resp(cur_st, true, None);
+                    r.config = Some(saved_cfg);
+                    r
+                }
+                Ok(Err(err)) => simple_resp(cur_st, false, Some(err)),
+                Err(err) => simple_resp(cur_st, false, Some(err.to_string())),
+            };
+            (resp, false)
         }
         "test_proxy" => {
-            let (st, parsed, allow_lb) = {
+            let (st, parsed, doh, allow_lb) = {
                 let guard = ctrl.lock().await;
                 let st = guard.status();
                 let allow_lb = guard.proxy_config.allow_test_loopback;
+                let doh = guard.proxy_config.doh.clone();
                 let parsed = guard
                     .proxy_config
                     .app_config
                     .read()
                     .unwrap()
                     .parse_external_proxy(allow_lb);
-                (st, parsed, allow_lb)
+                (st, parsed, doh, allow_lb)
             };
-            let _ = allow_lb;
-            match parsed {
-                Ok(Some(proxy)) => match test_external_proxy(&proxy, metrics).await {
+            let resp = match parsed {
+                Ok(Some(proxy)) => match test_external_proxy(&proxy, metrics, &doh, allow_lb).await {
                     Ok(msg) => {
                         let mut r = simple_resp(st, true, None);
                         r.message = Some(msg);
@@ -334,43 +435,96 @@ async fn handle_ipc_line(
                 },
                 Ok(None) => simple_resp(st, false, Some("외부 프록시가 설정되지 않았습니다".into())),
                 Err(err) => simple_resp(st, false, Some(err)),
-            }
+            };
+            (resp, false)
         }
         "reset_session" => {
             let guard = ctrl.lock().await;
             let st = guard.status();
+            guard.proxy_config.doh.flush_cache();
             guard.proxy_config.negative_cache.flush_all();
             guard.proxy_config.session451.clear_all();
             metrics.reset_counters();
-            simple_resp(st, true, None)
+            (simple_resp(st, true, None), false)
         }
         "enable" => {
             let mut guard = ctrl.lock().await;
-            match guard.enable(true).await {
-                Ok(st) => simple_resp(st, true, None),
+            let resp = match guard.enable().await {
+                Ok(st) => {
+                    if let Err(e) = guard.save_enabled_preference(true) {
+                        simple_resp(
+                            st,
+                            false,
+                            Some(format!(
+                                "프록시는 켜졌지만 설정 저장에 실패했습니다 (재시작 후 꺼질 수 있음): {e}"
+                            )),
+                        )
+                    } else {
+                        simple_resp(st, true, None)
+                    }
+                }
                 Err(e) => simple_resp(guard.status(), false, Some(e.to_string())),
-            }
+            };
+            (resp, false)
         }
         "disable" => {
             let mut guard = ctrl.lock().await;
+            let st = guard.disable();
             if let Err(e) = guard.save_enabled_preference(false) {
-                return simple_resp(guard.status(), false, Some(e.to_string()));
+                return (
+                    simple_resp(
+                        st,
+                        false,
+                        Some(format!(
+                            "프록시는 꺼졌지만 설정 저장에 실패했습니다 (재시작 후 다시 켜질 수 있음): {e}"
+                        )),
+                    ),
+                    false,
+                );
             }
-            simple_resp(guard.disable(), true, None)
+            (simple_resp(st, true, None), false)
         }
         "quit" => {
             let mut guard = ctrl.lock().await;
-            simple_resp(guard.quit(), true, None)
+            (simple_resp(guard.quit(), true, None), true)
         }
         other => {
             let st = ctrl.lock().await.status();
-            simple_resp(st, false, Some(format!("unknown cmd: {other}")))
+            (simple_resp(st, false, Some(format!("unknown cmd: {other}"))), false)
         }
     }
 }
 
+fn generate_random_hex_16() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            let mut out = String::with_capacity(32);
+            for b in bytes {
+                use std::fmt::Write;
+                let _ = write!(out, "{b:02x}");
+            }
+            return out;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:016x}{:016x}", nanos as u64, std::process::id() as u64)
+}
+
 fn write_runtime_file(path: &Path, content: &str) -> io::Result<()> {
-    fs::write(path, content)?;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(content.as_bytes())?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
@@ -388,17 +542,17 @@ struct DaemonOptions {
 
 async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     ensure_secure_run_dir(&opts.run_dir)?;
+    let _daemon_lock = acquire_daemon_lock(&opts.run_dir)?;
     let (self_cdhash, app_bundle) = self_cdhash_and_app_bundle()?;
 
-    let mut cfg = load_config(&opts.config_path);
+    let cfg = load_config(&opts.config_path);
     let start_enabled = cfg.enabled_on_startup && !opts.start_disabled;
-    for s in &opts.extra_split_suffixes {
-        if !cfg.extra_split_suffixes.contains(s) {
-            cfg.extra_split_suffixes.push(s.clone());
-        }
-    }
+    let cli_split_suffixes = Arc::new(opts.extra_split_suffixes);
     let extra_split_suffixes = Arc::new(RwLock::new(cfg.extra_split_suffixes.clone()));
     let app_config = Arc::new(RwLock::new(cfg));
+
+    let boot_id = generate_random_hex_16();
+    let status_secret = generate_random_hex_16();
 
     let (status_listener, status_port) = bind_status_listener(opts.preferred_status_port).await?;
     let ui_sock_path = opts.run_dir.join("ui.sock");
@@ -413,6 +567,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         enabled: false,
         proxy_port: 0,
         generation: 0,
+        config_revision: 0,
     });
     let (quit_tx, mut quit_rx) = watch::channel(false);
 
@@ -425,7 +580,9 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
 
     spawn_netwatch(
         split_suffixes.clone(),
+        cli_split_suffixes.clone(),
         extra_split_suffixes.clone(),
+        doh.clone(),
         negative_cache.clone(),
         session451.clone(),
         metrics.clone(),
@@ -447,14 +604,14 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let mut controller = DaemonController {
         state_tx,
         listener_task: None,
-        quit_tx,
         proxy_config,
         config_path: opts.config_path,
+        cli_split_suffixes,
         extra_split_suffixes,
         split_suffixes: split_suffixes.clone(),
     };
     if start_enabled {
-        controller.enable(false).await?;
+        controller.enable().await?;
     }
     let st = controller.status();
     let ctrl = Arc::new(Mutex::new(controller));
@@ -465,6 +622,8 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let status_task = spawn_status_server(
         status_listener,
         status_port,
+        boot_id.clone(),
+        status_secret.clone(),
         state_rx.clone(),
         split_suffixes.clone(),
     );
@@ -477,6 +636,9 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         metrics.clone(),
         state_rx.clone(),
         split_suffixes.clone(),
+        boot_id.clone(),
+        status_secret.clone(),
+        quit_tx.clone(),
     );
     let nm_task = spawn_ipc_listener(
         nm_listener,
@@ -487,6 +649,9 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         metrics,
         state_rx,
         split_suffixes,
+        boot_id,
+        status_secret,
+        quit_tx,
     );
 
     println!(

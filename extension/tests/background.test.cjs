@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const nodeCrypto = require('node:crypto');
 const fs = require('node:fs');
 const test = require('node:test');
 const vm = require('node:vm');
@@ -8,40 +9,75 @@ const off = { enabled: false, proxy_port: 0, generation: 0 };
 const on = (port) => ({ enabled: true, proxy_port: port, generation: 1 });
 const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
 
-function boot({ value = null, respond = () => null, pingReply, setError = false } = {}) {
+function boot({ value = null, levelOfControl, respond = () => null, pingReply, setError = false, throwOnSetOnce = false } = {}) {
+  levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
   const event = () => ({ addListener(fn) { this.fire = fn; } });
   const messages = [];
+  const sentPayloads = [];
   const timers = new Map();
+  const storageData = {};
   let nextTimer = 0;
   const native = {
     onMessage: event(), onDisconnect: event(),
     postMessage(message) {
       messages.push(message.cmd);
+      sentPayloads.push(message);
       if (message.cmd === 'ext_ping' && pingReply !== undefined) {
-        queueMicrotask(() => native.onMessage.fire(pingReply));
+        queueMicrotask(() => native.onMessage.fire({ ...pingReply, id: message.id }));
       }
     },
   };
   const runtime = { connectNative: () => native, onInstalled: event(), onStartup: event(), onMessage: event() };
   const mutations = [];
+  const webRequest = { onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
+  const tabs = { onRemoved: event(), reload: async () => {} };
   const context = vm.createContext({
+    crypto: nodeCrypto.webcrypto,
+    TextEncoder,
+    URL,
     chrome: {
       runtime,
-      proxy: { settings: {
-        clear(_options, done) { mutations.push('clear'); value = null; done(); },
-        set({ value: next }, done) {
-          mutations.push(next.mode);
-          if (setError && next.mode === 'pac_script') runtime.lastError = { message: 'settings unavailable' };
-          else value = next;
-          done();
-          delete runtime.lastError;
+      storage: {
+        local: {
+          get(keys, cb) {
+            const out = {};
+            for (const k of keys) out[k] = storageData[k];
+            cb(out);
+          },
+          set(obj) { Object.assign(storageData, obj); },
+          remove(key) { delete storageData[key]; },
         },
-      } },
+      },
+      proxy: {
+        onProxyError: event(),
+        settings: {
+          onChange: event(),
+          get(_options, cb) { cb({ value, levelOfControl }); },
+          clear(_options, done) { mutations.push('clear'); value = null; levelOfControl = 'controllable_by_this_extension'; done(); },
+          set({ value: next }, done) {
+            mutations.push(next.mode);
+            if (throwOnSetOnce && next.mode === 'pac_script') {
+              throwOnSetOnce = false;
+              throw new Error('proxy settings API threw');
+            }
+            if (setError && next.mode === 'pac_script') runtime.lastError = { message: 'settings unavailable' };
+            else {
+              value = next;
+              if (next.mode === 'pac_script') levelOfControl = 'controlled_by_this_extension';
+            }
+            done();
+            delete runtime.lastError;
+          },
+        },
+      },
       alarms: { create() {}, onAlarm: event() },
-      tabs: { onRemoved: event() },
-      webRequest: { onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() },
+      tabs,
+      webRequest,
     },
-    fetch: async () => { const body = await respond(); return { ok: body !== null, json: async () => body }; },
+    fetch: async (url, init) => {
+      const body = await respond(url, init);
+      return { ok: body !== null, json: async () => body };
+    },
     setTimeout(fn, delay) {
       timers.set(++nextTimer, { fn, delay });
       return nextTimer;
@@ -56,10 +92,22 @@ function boot({ value = null, respond = () => null, pingReply, setError = false 
       native.onMessage.fire(body ? { event: 'state', ...body } : { event: 'offline' });
       await vm.runInContext('stateApplyChain', context);
     },
-    disconnect: async () => { native.onDisconnect.fire(); await vm.runInContext('stateApplyChain', context); },
+    disconnect: async () => {
+      native.onDisconnect.fire();
+      await vm.runInContext('lastDisconnectSync', context);
+      await vm.runInContext('stateApplyChain', context);
+    },
+    sendNm: (payload) => vm.runInContext(`sendNmRequest(${JSON.stringify(payload)})`, context),
+    fireNative: (msg) => native.onMessage.fire(msg),
+    trigger451: async (tabId, url) => {
+      const requestId = `req-${Math.random()}`;
+      webRequest.onHeadersReceived.fire({ requestId, tabId, type: 'main_frame', method: 'GET', statusCode: 451, url });
+      await webRequest.onCompleted.fire({ requestId, tabId, type: 'main_frame', statusCode: 451, url });
+    },
     value: () => value,
     mutations,
     messages,
+    sentPayloads,
     expireNativeRequests() {
       for (const [id, { fn, delay }] of timers) {
         if (delay !== 3000) continue;
@@ -113,11 +161,22 @@ test('failed PAC installation is cleared and retried for the same daemon state',
   assert.match(ext.value().pacScript.data, /:60501;/);
 });
 
-test('native messaging host disconnect clears the currently applied PAC', async () => {
-  const ext = boot();
+test('native messaging host disconnect keeps PAC when daemon /status is healthy', async () => {
+  const ext = boot({ respond: () => on(60501) });
   await ext.sync();
   await ext.state(on(60501));
   assert.match(ext.value().pacScript.data, /:60501;/);
+  await ext.disconnect();
+  assert.match(ext.value()?.pacScript.data ?? '', /:60501;/);
+});
+
+test('native messaging host disconnect clears PAC when daemon /status is unreachable', async () => {
+  let healthy = true;
+  const ext = boot({ respond: () => (healthy ? on(60501) : null) });
+  await ext.sync();
+  await ext.state(on(60501));
+  assert.match(ext.value().pacScript.data, /:60501;/);
+  healthy = false;
   await ext.disconnect();
   assert.equal(ext.value(), null);
 });
@@ -164,4 +223,108 @@ test('an unresponsive daemon cannot keep its last native PAC installed', async (
   ext.expireNativeRequests();
   await pending;
   assert.equal(ext.value(), null);
+});
+
+test('timed-out NM request late response does not resolve a subsequent request', async () => {
+  const ext = boot();
+  await ext.sync();
+  const reqA = ext.sendNm({ cmd: 'register_451', host: 'a.example' });
+  const idA = ext.sentPayloads[ext.sentPayloads.length - 1].id;
+  ext.expireNativeRequests();
+  assert.deepEqual(JSON.parse(JSON.stringify(await reqA)), { ok: false, error: 'nm timeout' });
+
+  let settledB = null;
+  const reqB = ext.sendNm({ cmd: 'register_451', host: 'b.example' }).then((res) => {
+    settledB = res;
+    return res;
+  });
+  const idB = ext.sentPayloads[ext.sentPayloads.length - 1].id;
+  assert.notEqual(idA, idB);
+
+  // Late response for timed-out reqA must be ignored and must not resolve reqB.
+  ext.fireNative({ id: idA, ok: true, enabled: true, host: 'a.example' });
+  await new Promise(setImmediate);
+  assert.equal(settledB, null);
+
+  ext.fireNative({ id: idB, ok: true, enabled: true, host: 'b.example' });
+  assert.deepEqual(JSON.parse(JSON.stringify(await reqB)), { id: idB, ok: true, enabled: true, host: 'b.example' });
+});
+
+test('stateApplyChain recovers after a proxy API exception', async () => {
+  const ext = boot({ respond: () => on(60501), throwOnSetOnce: true });
+  await assert.rejects(ext.sync(), /proxy settings API threw/);
+  assert.equal(ext.value(), null);
+  await ext.sync();
+  assert.match(ext.value()?.pacScript.data ?? '', /:60501;/);
+});
+
+test('stale generation is ignored within same boot_id but accepted across daemon restart', async () => {
+  const ext = boot();
+  await ext.sync();
+  await ext.state({ enabled: true, proxy_port: 60505, generation: 5, boot_id: 'boot-a' });
+  assert.match(ext.value().pacScript.data, /:60505;/);
+
+  // Older generation in the same boot_id must be ignored.
+  await ext.state({ enabled: true, proxy_port: 60504, generation: 4, boot_id: 'boot-a' });
+  assert.match(ext.value().pacScript.data, /:60505;/);
+
+  // Generation 1 in a new boot_id (daemon restart) must be accepted.
+  await ext.state({ enabled: true, proxy_port: 60601, generation: 1, boot_id: 'boot-b' });
+  assert.match(ext.value().pacScript.data, /:60601;/);
+});
+
+test('status_token rejects spoofed /status response and accepts valid SHA-256 proof', async () => {
+  const token = 'secret-token-123';
+  let spoofed = true;
+  const ext = boot({
+    respond: async (_url, init) => {
+      const challenge = init?.headers?.['X-FreeDNS-Challenge'];
+      if (spoofed) {
+        return { enabled: true, proxy_port: 61999, generation: 9, boot_id: 'boot-x', auth_proof: 'bad-proof' };
+      }
+      const proof = nodeCrypto.createHash('sha256').update(`${token}:${challenge}`).digest('hex');
+      return { enabled: true, proxy_port: 60777, generation: 2, boot_id: 'boot-x', auth_proof: proof };
+    },
+  });
+  await ext.state({ enabled: true, proxy_port: 60700, generation: 1, boot_id: 'boot-x', status_token: token });
+  await ext.disconnect();
+  // Spoofed response must be rejected -> proxy cleared instead of routing to 61999.
+  assert.equal(ext.value(), null);
+
+  spoofed = false;
+  await ext.sync();
+  assert.match(ext.value()?.pacScript.data ?? '', /:60777;/);
+});
+
+test('existing user proxy settings are backed up and restored when FreeDNS turns off', async () => {
+  const userProxy = { mode: 'fixed_servers', rules: { singleProxy: { host: '10.0.0.2', port: 8888 } } };
+  const ext = boot({ value: userProxy, respond: () => on(60501) });
+  await ext.sync();
+  assert.match(ext.value().pacScript.data, /:60501;/);
+  await ext.state(off);
+  assert.deepEqual(JSON.parse(JSON.stringify(ext.value())), userProxy);
+});
+
+test('repeated 451 failures trigger host cooldown and stop re-registering', async () => {
+  const ext = boot({ respond: () => on(60501) });
+  await ext.sync();
+
+  const p1 = ext.trigger451(1, 'https://blocked451.example/page');
+  await new Promise(setImmediate);
+  const reg1 = ext.sentPayloads[ext.sentPayloads.length - 1];
+  assert.equal(reg1.cmd, 'register_451');
+  ext.fireNative({ id: reg1.id, ok: true, enabled: true });
+  await p1;
+
+  // Second 451 on same tab+url -> unregister + 5-min cooldown.
+  const p2 = ext.trigger451(1, 'https://blocked451.example/page');
+  await new Promise(setImmediate);
+  const unreg = ext.sentPayloads[ext.sentPayloads.length - 1];
+  assert.equal(unreg.cmd, 'unregister_451');
+  ext.fireNative({ id: unreg.id, ok: true, enabled: true });
+  await p2;
+
+  const before = ext.messages.length;
+  await ext.trigger451(2, 'https://blocked451.example/page');
+  assert.equal(ext.messages.length, before);
 });

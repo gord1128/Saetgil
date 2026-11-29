@@ -1,20 +1,30 @@
-use crate::guard::{ends_with_domain, is_tailnet_ip};
+use crate::guard::{ends_with_domain, is_disallowed_public_dest_ip, is_tailnet_ip};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn default_config_version() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
     pub enabled_on_startup: bool,
     pub auto_recover: bool,
     pub external_proxy_enabled: bool,
     pub external_proxy_url: String,
     pub external_proxy_username: String,
     pub external_proxy_password: String,
+    pub external_proxy_password_in_keychain: bool,
     pub sinkhole_ips: Vec<IpAddr>,
     pub extra_split_suffixes: Vec<String>,
     pub onboarding_done: bool,
@@ -23,12 +33,14 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: default_config_version(),
             enabled_on_startup: true,
             auto_recover: true,
             external_proxy_enabled: false,
             external_proxy_url: String::new(),
             external_proxy_username: String::new(),
             external_proxy_password: String::new(),
+            external_proxy_password_in_keychain: false,
             sinkhole_ips: Vec::new(),
             extra_split_suffixes: Vec::new(),
             onboarding_done: false,
@@ -60,7 +72,20 @@ pub fn load_config(path: &Path) -> AppConfig {
         return AppConfig::default();
     };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    match serde_json::from_slice(&bytes) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!(
+                "[config] failed to parse {}: {err}; backing up and starting disabled",
+                path.display()
+            );
+            let _ = fs::copy(path, path.with_extension("json.corrupt"));
+            AppConfig {
+                enabled_on_startup: false,
+                ..AppConfig::default()
+            }
+        }
+    }
 }
 
 pub fn save_config(path: &Path, cfg: &AppConfig) -> io::Result<()> {
@@ -68,9 +93,17 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> io::Result<()> {
         fs::create_dir_all(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
-    let json = serde_json::to_vec_pretty(cfg)
+    let disk_cfg = if cfg.external_proxy_password_in_keychain {
+        let mut redacted = cfg.clone();
+        redacted.external_proxy_password.clear();
+        Some(redacted)
+    } else {
+        None
+    };
+    let json = serde_json::to_vec_pretty(disk_cfg.as_ref().unwrap_or(cfg))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -111,6 +144,9 @@ impl AppConfig {
         if authority.is_empty() {
             return Err("missing proxy host".into());
         }
+        if authority.contains('@') {
+            return Err("proxy URL must not contain credentials; use username/password fields".into());
+        }
 
         let (host, port) = split_host_port_cfg(authority, if use_tls { 443 } else { 8080 })?;
         let ip_parsed = host.parse::<IpAddr>().ok();
@@ -118,6 +154,12 @@ impl AppConfig {
             || ip_parsed.map(is_tailnet_ip).unwrap_or(false);
         let is_test_loopback =
             allow_test_loopback && ip_parsed.map(|ip| ip.is_loopback()).unwrap_or(false);
+
+        if let Some(ip) = ip_parsed {
+            if is_disallowed_public_dest_ip(ip) && !is_tailnet && !is_test_loopback {
+                return Err("private or reserved external proxy IP is not allowed".into());
+            }
+        }
 
         if !use_tls && !is_tailnet && !is_test_loopback {
             return Err("public external proxy requires https://".into());
@@ -174,7 +216,16 @@ mod tests {
         let parsed = cfg.parse_external_proxy(false).unwrap().unwrap();
         assert!(!parsed.use_tls && parsed.is_tailnet);
 
+        cfg.external_proxy_url = "https://user:pass@proxy.example:8443".into();
+        assert!(cfg.parse_external_proxy(false).is_err());
+
+        cfg.external_proxy_url = "https://127.0.0.1:8443".into();
+        assert!(cfg.parse_external_proxy(false).is_err());
+        assert!(cfg.parse_external_proxy(true).is_ok());
+
         cfg.external_proxy_url = "https://proxy.example:8443".into();
+        cfg.external_proxy_password = "secret".into();
+        cfg.external_proxy_password_in_keychain = true;
         let parsed_tls = cfg.parse_external_proxy(false).unwrap().unwrap();
         assert!(parsed_tls.use_tls && !parsed_tls.is_tailnet && parsed_tls.port == 8443);
 
@@ -183,6 +234,9 @@ mod tests {
         assert_eq!(mode, 0o600);
         let loaded = load_config(&path);
         assert_eq!(loaded.external_proxy_url, cfg.external_proxy_url);
+        assert!(loaded.external_proxy_password.is_empty());
+        assert!(loaded.external_proxy_password_in_keychain);
+        assert_eq!(loaded.config_version, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

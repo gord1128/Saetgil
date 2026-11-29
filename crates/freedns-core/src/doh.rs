@@ -6,7 +6,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const NEGATIVE_TTL: Duration = Duration::from_secs(300);
+const NEGATIVE_TTL: Duration = Duration::from_secs(120);
+const TRANSIENT_ERROR_TTL: Duration = Duration::from_secs(30);
+const POSITIVE_TTL: Duration = Duration::from_secs(60);
+const MAX_POSITIVE_ENTRIES: usize = 512;
 
 pub struct NegativeDnsCache {
     entries: Mutex<HashMap<String, Instant>>,
@@ -32,9 +35,17 @@ impl NegativeDnsCache {
     }
 
     pub fn mark_negative(&self, host: &str) {
+        self.insert_ttl(host, NEGATIVE_TTL);
+    }
+
+    pub fn mark_transient_error(&self, host: &str) {
+        self.insert_ttl(host, TRANSIENT_ERROR_TTL);
+    }
+
+    fn insert_ttl(&self, host: &str, ttl: Duration) {
         let key = host.to_ascii_lowercase();
         let mut map = self.entries.lock().unwrap();
-        map.insert(key, Instant::now() + NEGATIVE_TTL);
+        map.insert(key, Instant::now() + ttl);
     }
 
     pub fn flush_all(&self) {
@@ -46,6 +57,7 @@ pub struct DohClient {
     resolver: TokioAsyncResolver,
     allow_test_loopback: bool,
     test_doh_map: HashMap<String, Vec<IpAddr>>,
+    positive_cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
 }
 
 impl DohClient {
@@ -75,7 +87,12 @@ impl DohClient {
             resolver,
             allow_test_loopback,
             test_doh_map,
+            positive_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn flush_cache(&self) {
+        self.positive_cache.lock().unwrap().clear();
     }
 
     pub async fn lookup_public_ips(&self, host: &str) -> Result<Vec<IpAddr>, String> {
@@ -84,12 +101,37 @@ impl DohClient {
             return Ok(self.filter_ips(ips.iter().copied()));
         }
 
+        {
+            let now = Instant::now();
+            let mut cache = self.positive_cache.lock().unwrap();
+            if let Some((ips, exp)) = cache.get(&key) {
+                if now < *exp {
+                    return Ok(ips.clone());
+                }
+                cache.remove(&key);
+            }
+        }
+
         let lookup = self
             .resolver
             .lookup_ip(host)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(self.filter_ips(lookup.iter()))
+        let ips = self.filter_ips(lookup.iter());
+        if !ips.is_empty() {
+            let now = Instant::now();
+            let mut cache = self.positive_cache.lock().unwrap();
+            if cache.len() >= MAX_POSITIVE_ENTRIES {
+                cache.retain(|_, (_, exp)| *exp > now);
+                if cache.len() >= MAX_POSITIVE_ENTRIES {
+                    if let Some(evict_key) = cache.keys().next().cloned() {
+                        cache.remove(&evict_key);
+                    }
+                }
+            }
+            cache.insert(key, (ips.clone(), now + POSITIVE_TTL));
+        }
+        Ok(ips)
     }
 
     fn filter_ips<I: Iterator<Item = IpAddr>>(&self, ips: I) -> Vec<IpAddr> {
@@ -113,8 +155,27 @@ mod tests {
         assert!(!cache.is_negative("blocked.example"));
         cache.mark_negative("blocked.example");
         assert!(cache.is_negative("BLOCKED.EXAMPLE"));
+        cache.mark_transient_error("transient.example");
+        assert!(cache.is_negative("transient.example"));
         cache.flush_all();
         assert!(!cache.is_negative("blocked.example"));
+        assert!(!cache.is_negative("transient.example"));
+    }
+
+    #[tokio::test]
+    async fn test_positive_cache_hit_and_flush() {
+        let doh = DohClient::new(false, HashMap::new());
+        {
+            let mut cache = doh.positive_cache.lock().unwrap();
+            cache.insert(
+                "cached.example".to_string(),
+                (vec!["93.184.216.34".parse().unwrap()], Instant::now() + POSITIVE_TTL),
+            );
+        }
+        let ips = doh.lookup_public_ips("CACHED.EXAMPLE.").await.unwrap();
+        assert_eq!(ips, vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
+        doh.flush_cache();
+        assert!(doh.positive_cache.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

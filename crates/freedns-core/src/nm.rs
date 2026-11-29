@@ -8,6 +8,8 @@ use tokio::net::UnixStream;
 
 #[derive(Debug, Deserialize)]
 struct NmIncoming {
+    #[serde(default)]
+    id: Option<serde_json::Value>,
     cmd: String,
     #[serde(default)]
     host: Option<String>,
@@ -17,6 +19,8 @@ struct NmIncoming {
 
 #[derive(Debug, Serialize)]
 struct NmReply<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<serde_json::Value>,
     ok: bool,
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +121,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
         while let Some(raw) = read_framed_message(&mut stdin)? {
             let Ok(req) = serde_json::from_slice::<NmIncoming>(&raw) else {
                 let err = serde_json::to_vec(&NmReply {
+                    id: None,
                     ok: false,
                     enabled: false,
                     error: Some("invalid json"),
@@ -125,6 +130,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
                 continue;
             };
 
+            let req_id = req.id;
             let fwd = serde_json::json!({
                 "cmd": req.cmd,
                 "host": req.host,
@@ -133,12 +139,31 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
 
             let reply = handle.block_on(forward_to_nm_sock(&rpc_sock, &fwd.to_string()));
             let write_res = match reply {
-                Ok(resp_bytes) => write_framed_locked(&rpc_out, &resp_bytes),
-                Err(_) => {
+                Ok(resp_bytes) => {
+                    let out_bytes = if let Some(id) = req_id {
+                        match serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                            Ok(serde_json::Value::Object(mut obj)) => {
+                                obj.insert("id".to_string(), id);
+                                serde_json::to_vec(&obj).unwrap_or(resp_bytes)
+                            }
+                            _ => resp_bytes,
+                        }
+                    } else {
+                        resp_bytes
+                    };
+                    write_framed_locked(&rpc_out, &out_bytes)
+                }
+                Err(e) => {
+                    let msg = if e.kind() == io::ErrorKind::TimedOut {
+                        "daemon timeout"
+                    } else {
+                        "daemon offline"
+                    };
                     let err = serde_json::to_vec(&NmReply {
+                        id: req_id,
                         ok: false,
                         enabled: false,
-                        error: Some("daemon offline"),
+                        error: Some(msg),
                     })?;
                     write_framed_locked(&rpc_out, &err)
                 }
@@ -160,19 +185,24 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
 }
 
 async fn forward_to_nm_sock(sock_path: &Path, line: &str) -> io::Result<Vec<u8>> {
-    let mut stream = UnixStream::connect(sock_path).await?;
-    stream.write_all(line.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
-    stream.flush().await?;
+    let fut = async move {
+        let mut stream = UnixStream::connect(sock_path).await?;
+        stream.write_all(line.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        stream.flush().await?;
 
-    let mut reader = BufReader::new(stream);
-    let mut reply = String::new();
-    let n = reader.read_line(&mut reply).await?;
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "nm.sock closed",
-        ));
-    }
-    Ok(reply.trim().as_bytes().to_vec())
+        let mut reader = BufReader::new(stream);
+        let mut reply = String::new();
+        let n = reader.read_line(&mut reply).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "nm.sock closed",
+            ));
+        }
+        Ok(reply.trim().as_bytes().to_vec())
+    };
+    tokio::time::timeout(Duration::from_secs(3), fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon timeout"))?
 }

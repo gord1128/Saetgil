@@ -374,6 +374,30 @@ pub fn ensure_secure_run_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn acquire_daemon_lock(run_dir: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_path = run_dir.join("daemon.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another freednsd daemon is already running",
+            ));
+        }
+        return Err(err);
+    }
+    Ok(file)
+}
+
 pub fn bind_secure_socket(path: &Path) -> io::Result<UnixListener> {
     if path.exists() {
         let _ = fs::remove_file(path);
