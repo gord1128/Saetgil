@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run extension tests
+        run: node --test extension/tests/background.test.cjs
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace -- --skip test_live_ip_literal_doh_lookup
+      - name: Check diff whitespace
+        run: git diff --check

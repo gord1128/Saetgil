@@ -24,7 +24,7 @@ use crate::netwatch::{refresh_network_state, spawn_netwatch};
 use crate::nm::{run_nm_host, should_run_as_nm_host};
 use crate::proxy::{bind_ephemeral_listener, spawn_accept_loop, ProxyConfig, ProxyState};
 use crate::session451::Session451Table;
-use crate::status::{bind_status_listener, spawn_status_server};
+use crate::status::{bind_status_listener, spawn_status_server, PROTOCOL_VERSION};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -217,6 +217,7 @@ fn spawn_ipc_listener(
                                     let suffixes = sub_suffixes.read().unwrap().clone();
                                     let ev = serde_json::json!({
                                         "event": "state",
+                                        "protocol_version": PROTOCOL_VERSION,
                                         "enabled": st.enabled,
                                         "proxy_port": if st.enabled { st.proxy_port } else { 0 },
                                         "generation": st.generation,
@@ -384,6 +385,7 @@ async fn handle_ipc_line(
                 save_config(&config_path, &new_cfg).map_err(|e| e.to_string())?;
                 *extra_split_suffixes.write().unwrap() = new_cfg.extra_split_suffixes.clone();
                 *app_config.write().unwrap() = new_cfg.clone();
+                crate::egress::reset_circuit_breaker();
                 refresh_network_state(
                     &split_suffixes,
                     &cli_split_suffixes,
@@ -444,6 +446,7 @@ async fn handle_ipc_line(
             guard.proxy_config.doh.flush_cache();
             guard.proxy_config.negative_cache.flush_all();
             guard.proxy_config.session451.clear_all();
+            crate::egress::reset_circuit_breaker();
             metrics.reset_counters();
             (simple_resp(st, true, None), false)
         }

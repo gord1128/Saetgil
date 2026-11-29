@@ -8,7 +8,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -17,6 +17,51 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 static TLS_CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
+
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+static EXIT_CIRCUIT: OnceLock<Mutex<CircuitState>> = OnceLock::new();
+
+fn exit_circuit() -> &'static Mutex<CircuitState> {
+    EXIT_CIRCUIT.get_or_init(|| Mutex::new(CircuitState::default()))
+}
+
+pub fn reset_circuit_breaker() {
+    let mut st = exit_circuit().lock().unwrap();
+    st.consecutive_failures = 0;
+    st.open_until = None;
+}
+
+fn is_circuit_open() -> bool {
+    let mut st = exit_circuit().lock().unwrap();
+    if let Some(until) = st.open_until {
+        if Instant::now() < until {
+            return true;
+        }
+        st.open_until = None;
+        st.consecutive_failures = 0;
+    }
+    false
+}
+
+fn record_circuit_success() {
+    reset_circuit_breaker();
+}
+
+fn record_circuit_failure() {
+    let mut st = exit_circuit().lock().unwrap();
+    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+    if st.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+        st.open_until = Some(Instant::now() + CIRCUIT_COOLDOWN);
+    }
+}
 
 pub enum ExitStream {
     Plain(TcpStream),
@@ -176,7 +221,31 @@ pub async fn open_exit_tunnel(
     if !allow_test_loopback && is_disallowed_public_dest_ip(target_ip) {
         return Err("blocked private or Tailnet destination IP before external exit".into());
     }
+    if is_circuit_open() {
+        return Err("external proxy circuit open; cooling down".into());
+    }
+    match open_exit_tunnel_inner(target_ip, target_port, proxy, metrics, doh, allow_test_loopback)
+        .await
+    {
+        Ok(stream) => {
+            record_circuit_success();
+            Ok(stream)
+        }
+        Err(err) => {
+            record_circuit_failure();
+            Err(err)
+        }
+    }
+}
 
+async fn open_exit_tunnel_inner(
+    target_ip: IpAddr,
+    target_port: u16,
+    proxy: &ParsedExternalProxy,
+    metrics: &SessionMetrics,
+    doh: &DohClient,
+    allow_test_loopback: bool,
+) -> Result<ExitStream, String> {
     let mut stream = connect_exit_transport(proxy, metrics, doh, allow_test_loopback).await?;
     let authority = match target_ip {
         IpAddr::V4(v4) => format!("{v4}:{target_port}"),
@@ -237,6 +306,7 @@ pub async fn test_external_proxy(
 ) -> Result<String, String> {
     let started = Instant::now();
     let _stream = connect_exit_transport(proxy, metrics, doh, allow_test_loopback).await?;
+    reset_circuit_breaker();
     let ms = started.elapsed().as_millis();
     Ok(format!("연결 성공 ({ms}ms)"))
 }
@@ -247,8 +317,12 @@ mod tests {
     use std::collections::HashMap;
     use tokio::net::TcpListener;
 
+    static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn test_open_exit_tunnel_chunked_response_and_407_rejection() {
+        let _guard = TEST_SERIAL.lock().await;
+        reset_circuit_breaker();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -303,6 +377,59 @@ mod tests {
         .err()
         .expect("407 must be rejected");
         assert!(err.contains("407"));
+        reset_circuit_breaker();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn test_exit_circuit_breaker_opens_and_resets() {
+        let _guard = TEST_SERIAL.lock().await;
+        reset_circuit_breaker();
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = closed.local_addr().unwrap().port();
+        drop(closed);
+
+        let proxy = ParsedExternalProxy {
+            use_tls: false,
+            host: "127.0.0.1".into(),
+            port: dead_port,
+            is_tailnet: false,
+            username: String::new(),
+            password: String::new(),
+        };
+        let metrics = SessionMetrics::default();
+        let doh = DohClient::new(true, HashMap::new());
+
+        for _ in 0..3 {
+            let err = open_exit_tunnel(
+                "127.0.0.1".parse().unwrap(),
+                443,
+                &proxy,
+                &metrics,
+                &doh,
+                true,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(!err.contains("circuit open"), "should fail from connect first: {err}");
+        }
+
+        let open_err = open_exit_tunnel(
+            "127.0.0.1".parse().unwrap(),
+            443,
+            &proxy,
+            &metrics,
+            &doh,
+            true,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(open_err.contains("circuit open"));
+
+        reset_circuit_breaker();
+        assert!(!is_circuit_open());
     }
 }

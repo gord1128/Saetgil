@@ -9,13 +9,15 @@ const off = { enabled: false, proxy_port: 0, generation: 0 };
 const on = (port) => ({ enabled: true, proxy_port: port, generation: 1 });
 const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
 
-function boot({ value = null, levelOfControl, respond = () => null, pingReply, setError = false, throwOnSetOnce = false } = {}) {
+function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, setError = false, throwOnSetOnce = false } = {}) {
   levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
   const event = () => ({ addListener(fn) { this.fire = fn; } });
   const messages = [];
   const sentPayloads = [];
   const timers = new Map();
   const storageData = {};
+  const sessionData = { ...sessionInit };
+  let reloadCount = 0;
   let nextTimer = 0;
   const native = {
     onMessage: event(), onDisconnect: event(),
@@ -30,7 +32,7 @@ function boot({ value = null, levelOfControl, respond = () => null, pingReply, s
   const runtime = { connectNative: () => native, onInstalled: event(), onStartup: event(), onMessage: event() };
   const mutations = [];
   const webRequest = { onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
-  const tabs = { onRemoved: event(), reload: async () => {} };
+  const tabs = { onRemoved: event(), reload: async () => { reloadCount++; } };
   const context = vm.createContext({
     crypto: nodeCrypto.webcrypto,
     TextEncoder,
@@ -46,6 +48,14 @@ function boot({ value = null, levelOfControl, respond = () => null, pingReply, s
           },
           set(obj) { Object.assign(storageData, obj); },
           remove(key) { delete storageData[key]; },
+        },
+        session: {
+          get(keys, cb) {
+            const out = {};
+            for (const k of keys) out[k] = sessionData[k];
+            cb(out);
+          },
+          set(obj) { Object.assign(sessionData, obj); },
         },
       },
       proxy: {
@@ -99,11 +109,12 @@ function boot({ value = null, levelOfControl, respond = () => null, pingReply, s
     },
     sendNm: (payload) => vm.runInContext(`sendNmRequest(${JSON.stringify(payload)})`, context),
     fireNative: (msg) => native.onMessage.fire(msg),
-    trigger451: async (tabId, url) => {
+    trigger451: async (tabId, url, type = 'main_frame') => {
       const requestId = `req-${Math.random()}`;
-      webRequest.onHeadersReceived.fire({ requestId, tabId, type: 'main_frame', method: 'GET', statusCode: 451, url });
-      await webRequest.onCompleted.fire({ requestId, tabId, type: 'main_frame', statusCode: 451, url });
+      webRequest.onHeadersReceived.fire({ requestId, tabId, type, method: 'GET', statusCode: 451, url });
+      await webRequest.onCompleted.fire({ requestId, tabId, type, statusCode: 451, url });
     },
+    reloadCount: () => reloadCount,
     value: () => value,
     mutations,
     messages,
@@ -327,4 +338,31 @@ test('repeated 451 failures trigger host cooldown and stop re-registering', asyn
   const before = ext.messages.length;
   await ext.trigger451(2, 'https://blocked451.example/page');
   assert.equal(ext.messages.length, before);
+});
+
+test('xmlhttprequest 451 registers host without reloading tab', async () => {
+  const ext = boot({ respond: () => on(60501) });
+  await ext.sync();
+  const p = ext.trigger451(1, 'https://api.blocked451.example/data', 'xmlhttprequest');
+  await new Promise(setImmediate);
+  const reg = ext.sentPayloads[ext.sentPayloads.length - 1];
+  assert.equal(reg.cmd, 'register_451');
+  assert.equal(reg.host, 'api.blocked451.example');
+  ext.fireNative({ id: reg.id, ok: true, enabled: true });
+  await p;
+  assert.equal(ext.reloadCount(), 0);
+});
+
+test('fresh worker restores status_token and boot_id from chrome.storage.session', async () => {
+  const token = 'session-secret-token';
+  const ext = boot({
+    sessionInit: { knownStatusToken: token, lastBootId: 'boot-sess', lastStatusPort: 43127 },
+    respond: async (_url, init) => {
+      const challenge = init?.headers?.['X-FreeDNS-Challenge'];
+      const proof = nodeCrypto.createHash('sha256').update(`${token}:${challenge}`).digest('hex');
+      return { enabled: true, proxy_port: 60888, generation: 3, boot_id: 'boot-sess', auth_proof: proof };
+    },
+  });
+  await ext.sync();
+  assert.match(ext.value()?.pacScript.data ?? '', /:60888;/);
 });

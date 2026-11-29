@@ -55,6 +55,7 @@ impl NegativeDnsCache {
 
 pub struct DohClient {
     resolver: TokioAsyncResolver,
+    secondary_resolver: TokioAsyncResolver,
     allow_test_loopback: bool,
     test_doh_map: HashMap<String, Vec<IpAddr>>,
     positive_cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
@@ -81,10 +82,20 @@ impl DohClient {
         let mut opts = ResolverOpts::default();
         opts.timeout = Duration::from_secs(4);
         opts.attempts = 1;
-        let resolver = TokioAsyncResolver::tokio(cfg, opts);
+        let resolver = TokioAsyncResolver::tokio(cfg, opts.clone());
+
+        let quad9_ns = NameServerConfigGroup::from_ips_https(
+            &[IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))],
+            443,
+            "dns.quad9.net".to_string(),
+            true,
+        );
+        let secondary_resolver =
+            TokioAsyncResolver::tokio(ResolverConfig::from_parts(None, vec![], quad9_ns), opts);
 
         Self {
             resolver,
+            secondary_resolver,
             allow_test_loopback,
             test_doh_map,
             positive_cache: Mutex::new(HashMap::new()),
@@ -112,12 +123,27 @@ impl DohClient {
             }
         }
 
-        let lookup = self
-            .resolver
-            .lookup_ip(host)
-            .await
-            .map_err(|e| e.to_string())?;
-        let ips = self.filter_ips(lookup.iter());
+        let ips = match self.resolver.lookup_ip(host).await {
+            Ok(lookup) => {
+                let primary = self.filter_ips(lookup.iter());
+                if !primary.is_empty() {
+                    primary
+                } else {
+                    match self.secondary_resolver.lookup_ip(host).await {
+                        Ok(sec) => self.filter_ips(sec.iter()),
+                        Err(_) => primary,
+                    }
+                }
+            }
+            Err(primary_err) => {
+                let sec = self
+                    .secondary_resolver
+                    .lookup_ip(host)
+                    .await
+                    .map_err(|sec_err| format!("{primary_err}; fallback: {sec_err}"))?;
+                self.filter_ips(sec.iter())
+            }
+        };
         if !ips.is_empty() {
             let now = Instant::now();
             let mut cache = self.positive_cache.lock().unwrap();

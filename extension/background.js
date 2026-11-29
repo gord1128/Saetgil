@@ -43,6 +43,49 @@ function getStorageArea() {
   return globalThis.chrome?.storage?.local || null;
 }
 
+function getSessionArea() {
+  return globalThis.chrome?.storage?.session || null;
+}
+
+let sessionHydrated = null;
+let sessionReady = false;
+function restoreSessionState() {
+  if (sessionReady) return null;
+  if (sessionHydrated) return sessionHydrated;
+  const store = getSessionArea();
+  if (!store) {
+    sessionReady = true;
+    return null;
+  }
+  let syncDone = false;
+  sessionHydrated = new Promise((resolve) => {
+    store.get(["lastBootId", "knownStatusToken", "lastStatusPort"], (res) => {
+      void chrome.runtime.lastError;
+      if (!lastBootId && typeof res?.lastBootId === "string" && res.lastBootId) {
+        lastBootId = res.lastBootId;
+      }
+      if (!knownStatusToken && typeof res?.knownStatusToken === "string" && res.knownStatusToken) {
+        knownStatusToken = res.knownStatusToken;
+      }
+      if (typeof res?.lastStatusPort === "number" && res.lastStatusPort > 0) {
+        lastStatusPort = res.lastStatusPort;
+      }
+      sessionReady = true;
+      syncDone = true;
+      resolve();
+    });
+  });
+  return syncDone ? null : sessionHydrated;
+}
+
+function persistSessionState() {
+  getSessionArea()?.set({
+    lastBootId,
+    knownStatusToken,
+    lastStatusPort,
+  });
+}
+
 function loadSavedUserProxy() {
   if (savedUserProxy !== undefined) return Promise.resolve(savedUserProxy);
   const store = getStorageArea();
@@ -175,6 +218,7 @@ function ensureNmPort() {
         nativeRevision++;
         if (msg.event === "state" && typeof msg.status_token === "string" && msg.status_token.length > 0) {
           knownStatusToken = msg.status_token;
+          persistSessionState();
         }
         nativeState = msg.event === "offline" ? null : msg;
         applyState(nativeState, lastStatusPort);
@@ -252,6 +296,8 @@ function sendNmRequest(payload) {
 }
 
 async function fetchStatus() {
+  const hydrate = restoreSessionState();
+  if (hydrate) await hydrate;
   const canVerify = Boolean(knownStatusToken && globalThis.crypto?.subtle);
   for (const port of STATUS_PORTS) {
     try {
@@ -311,7 +357,10 @@ function applyState(body, statusPort) {
       if (unchanged || await setPac(data)) {
         appliedPac = data;
         lastGeneration = body.generation;
-        if (incomingBootId) lastBootId = incomingBootId;
+        if (incomingBootId && lastBootId !== incomingBootId) {
+          lastBootId = incomingBootId;
+          persistSessionState();
+        }
         lastBypassSuffixes = suffixes;
         return body;
       }
@@ -333,10 +382,13 @@ async function syncHttpStatus(revision) {
     return applyState(null, lastStatusPort);
   }
   lastStatusPort = res.statusPort;
+  persistSessionState();
   return applyState(res.body, res.statusPort);
 }
 
 async function syncStatusImpl() {
+  const hydrate = restoreSessionState();
+  if (hydrate) await hydrate;
   const revision = nativeRevision;
   const ping = sendNmRequest({ cmd: "ext_ping" });
   if (nativeState === null) return applyState(null, lastStatusPort);
@@ -380,9 +432,19 @@ function isHostInCooling(host) {
   return false;
 }
 
+const REQUEST_FILTER = {
+  urls: ["http://*/*", "https://*/*"],
+  types: ["main_frame", "sub_frame", "xmlhttprequest"],
+};
+
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
-    if (!appliedPac || details.tabId < 0 || details.type !== "main_frame" || details.method !== "GET") {
+    if (
+      !appliedPac ||
+      details.tabId < 0 ||
+      !["main_frame", "sub_frame", "xmlhttprequest"].includes(details.type) ||
+      details.method !== "GET"
+    ) {
       return;
     }
     if (details.statusCode !== 451) return;
@@ -393,22 +455,28 @@ chrome.webRequest.onHeadersReceived.addListener(
       if (isHostInCooling(u.hostname)) return;
       pending451.set(details.requestId, {
         tabId: details.tabId,
+        type: details.type,
         url: details.url,
         host: u.hostname,
       });
     } catch {}
   },
-  { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] }
+  REQUEST_FILTER
 );
 
 chrome.webRequest.onCompleted.addListener(
   async (details) => {
-    if (details.tabId < 0 || details.type !== "main_frame") return;
+    if (
+      details.tabId < 0 ||
+      !["main_frame", "sub_frame", "xmlhttprequest"].includes(details.type)
+    ) {
+      return;
+    }
     const entry = pending451.get(details.requestId);
     pending451.delete(details.requestId);
 
     if (!entry) {
-      if (details.statusCode !== 451) {
+      if (details.type === "main_frame" && details.statusCode !== 451) {
         clearTabRetriedKeys(details.tabId);
       }
       return;
@@ -430,17 +498,19 @@ chrome.webRequest.onCompleted.addListener(
       ttl_secs: 30,
     });
     if (ack && ack.ok) {
-      chrome.tabs.reload(entry.tabId, { bypassCache: true }).catch(() => {});
+      if (entry.type === "main_frame") {
+        chrome.tabs.reload(entry.tabId, { bypassCache: true }).catch(() => {});
+      }
     } else {
       retriedKeys.delete(key);
     }
   },
-  { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] }
+  REQUEST_FILTER
 );
 
 chrome.webRequest.onErrorOccurred.addListener(
   async (details) => {
-    if (details.type !== "main_frame") return;
+    if (!["main_frame", "sub_frame", "xmlhttprequest"].includes(details.type)) return;
     const entry = pending451.get(details.requestId);
     pending451.delete(details.requestId);
     const key = `${details.tabId}|${details.url}`;
@@ -452,7 +522,7 @@ chrome.webRequest.onErrorOccurred.addListener(
       } catch {}
     }
   },
-  { urls: ["http://*/*", "https://*/*"], types: ["main_frame"] }
+  REQUEST_FILTER
 );
 
 chrome.tabs.onRemoved.addListener((tabId) => {

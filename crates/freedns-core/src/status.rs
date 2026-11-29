@@ -9,6 +9,7 @@ use tokio::sync::{watch, Semaphore};
 
 pub const DEFAULT_STATUS_PORTS: [u16; 3] = [43127, 43128, 43129];
 pub const PINNED_EXTENSION_ORIGIN: &str = "chrome-extension://ifilhpkeceknadgajjlnfppdbjpjpdmh";
+pub const PROTOCOL_VERSION: u32 = 1;
 
 extern "C" {
     fn CC_SHA256(data: *const libc::c_void, len: u32, md: *mut u8) -> *mut u8;
@@ -33,6 +34,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 #[derive(Serialize)]
 struct StatusBody<'a> {
+    protocol_version: u32,
     proxy_port: u16,
     enabled: bool,
     generation: u64,
@@ -169,6 +171,7 @@ pub fn spawn_status_server(
                 });
                 let bypass_list = suffixes.read().unwrap().clone();
                 let payload = StatusBody {
+                    protocol_version: PROTOCOL_VERSION,
                     proxy_port: if st.enabled { st.proxy_port } else { 0 },
                     enabled: st.enabled,
                     generation: st.generation,
