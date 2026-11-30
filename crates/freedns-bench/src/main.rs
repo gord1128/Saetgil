@@ -117,12 +117,12 @@ async fn start_origin_server() -> io::Result<(u16, Arc<OriginStats>, tokio::task
             let stats = stats_c.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
-                loop {
+                'conn: {
                     let Ok(n) = stream.read(&mut buf).await else {
-                        break;
+                        break 'conn;
                     };
                     if n == 0 {
-                        break;
+                        break 'conn;
                     }
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let mut lines = req.split("\r\n");
@@ -147,10 +147,10 @@ async fn start_origin_server() -> io::Result<(u16, Arc<OriginStats>, tokio::task
                             body.len()
                         );
                         if stream.write_all(head.as_bytes()).await.is_err() {
-                            break;
+                            break 'conn;
                         }
                         let _ = stream.write_all(&body).await;
-                        break;
+                        break 'conn;
                     } else if path.starts_with("/blob50m") {
                         let mbps = parse_query_u64(path, "mbps").unwrap_or(0);
                         let total_bytes: usize = 50 * 1024 * 1024;
@@ -158,7 +158,7 @@ async fn start_origin_server() -> io::Result<(u16, Arc<OriginStats>, tokio::task
                             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nContent-Length: {total_bytes}\r\nConnection: close\r\n\r\n"
                         );
                         if stream.write_all(head.as_bytes()).await.is_err() {
-                            break;
+                            break 'conn;
                         }
                         let bytes_per_sec = (mbps as f64) * 1_000_000.0 / 8.0;
                         let started = Instant::now();
@@ -177,7 +177,7 @@ async fn start_origin_server() -> io::Result<(u16, Arc<OriginStats>, tokio::task
                                 }
                             }
                         }
-                        break;
+                        break 'conn;
                     } else if path.starts_with("/e2e") {
                         let html = "<!doctype html><html><body><script>\nconst ping = () => fetch('/ping?phase=on1', { cache: 'no-store' }).catch(() => {});\nping();\nsetInterval(ping, 400);\n</script>e2e</body></html>";
                         let head = format!(
@@ -186,7 +186,7 @@ async fn start_origin_server() -> io::Result<(u16, Arc<OriginStats>, tokio::task
                         );
                         let _ = stream.write_all(head.as_bytes()).await;
                         let _ = stream.write_all(html.as_bytes()).await;
-                        break;
+                        break 'conn;
                     } else if path.starts_with("/ping") {
                         stats.ping_reqs.fetch_add(1, Ordering::Relaxed);
                         *stats.last_conn_hdr.lock().await = conn_hdr.clone();
@@ -197,13 +197,13 @@ async fn start_origin_server() -> io::Result<(u16, Arc<OriginStats>, tokio::task
                         );
                         let _ = stream.write_all(head.as_bytes()).await;
                         let _ = stream.write_all(body.as_bytes()).await;
-                        break;
+                        break 'conn;
                     } else {
                         let body = b"ok";
                         let head = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(head.as_bytes()).await;
                         let _ = stream.write_all(body).await;
-                        break;
+                        break 'conn;
                     }
                 }
             });
