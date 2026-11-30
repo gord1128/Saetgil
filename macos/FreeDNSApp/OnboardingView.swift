@@ -1,117 +1,252 @@
+import AppKit
 import SwiftUI
 
 struct OnboardingView: View {
+    static let windowSize = CGSize(width: 400, height: 470)
+
     @ObservedObject var client: DaemonClient
     var onComplete: () -> Void
 
     @State private var step = 1
-    @State private var urlCopied = false
+    @State private var openedPage = false
+    @State private var pathCopied = false
+    @State private var showManualHelp = false
+
+    private var connected: Bool { client.metrics.ext_connected }
 
     var body: some View {
         ZStack(alignment: .top) {
             LuminousGlassBackground(isOn: true)
 
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 5) {
                     Capsule()
-                        .fill(step == 1 ? FreeDNSTheme.accent : Color.white.opacity(0.32))
+                        .fill(step == 1 ? FreeDNSTheme.accent : Color.primary.opacity(0.20))
                         .frame(width: step == 1 ? 18 : 6, height: 4)
                     Capsule()
-                        .fill(step == 2 ? FreeDNSTheme.accent : Color.white.opacity(0.32))
+                        .fill(step == 2 ? FreeDNSTheme.accent : Color.primary.opacity(0.20))
                         .frame(width: step == 2 ? 18 : 6, height: 4)
                 }
                 .animation(.easeInOut(duration: 0.2), value: step)
-                .padding(.top, 26)
+                .padding(.top, 40)
 
                 if step == 1 {
-                    Text("Aside 확장 연결")
-                        .font(FreeDNSTheme.suitSemiBold(18))
-
-                    GlassPanel(tier: .primary, cornerRadius: 16) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("1. 확장 관리 열기")
-                                    .font(FreeDNSTheme.suitMedium(13))
-                                Text("chrome://extensions · 개발자 모드")
-                                    .font(FreeDNSTheme.suitRegular(11))
-                                    .foregroundColor(FreeDNSTheme.textSecondary)
-                            }
-                            Spacer()
-                            Button(urlCopied ? "복사됨" : "복사") {
-                                client.copyExtensionsURL()
-                                urlCopied = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                    urlCopied = false
-                                }
-                            }
-                            .buttonStyle(SecondaryPillButtonStyle(compact: true))
-                        }
-                        .padding(14)
-
-                        HairlineDivider(inset: 14)
-
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("2. Extension 폴더 선택")
-                                    .font(FreeDNSTheme.suitMedium(13))
-                                Text("압축해제된 확장 프로그램 로드")
-                                    .font(FreeDNSTheme.suitRegular(11))
-                                    .foregroundColor(FreeDNSTheme.textSecondary)
-                            }
-                            Spacer()
-                            Button("열기") {
-                                client.openExtensionFolder()
-                            }
-                            .buttonStyle(SecondaryPillButtonStyle(compact: true))
-                        }
-                        .padding(14)
-                    }
+                    connectStep
                 } else {
-                    Text("시작할 준비가 되었습니다")
-                        .font(FreeDNSTheme.suitSemiBold(18))
-
-                    GlassPanel(tier: .primary, cornerRadius: 16) {
-                        promiseRow("정상 사이트 직통")
-                        HairlineDivider(inset: 14)
-                        promiseRow("방문 기록·URL 비저장")
-                        HairlineDivider(inset: 14)
-                        promiseRow("다른 맥 앱 인터넷 영향 없음")
-                    }
+                    readyStep
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
 
-                HStack {
-                    if step == 2 {
-                        Button("이전") {
-                            step = 1
-                        }
-                        .buttonStyle(SecondaryPillButtonStyle())
-                    }
-                    Spacer()
-                    if step == 1 {
-                        Button("다음") {
-                            step = 2
-                        }
-                        .buttonStyle(PrimaryPillButtonStyle())
-                        .keyboardShortcut(.defaultAction)
-                    } else {
-                        Button("시작하기") {
-                            var next = client.config
-                            next.onboarding_done = true
-                            client.saveConfig(next)
-                            onComplete()
-                        }
-                        .buttonStyle(PrimaryPillButtonStyle())
-                        .keyboardShortcut(.defaultAction)
-                    }
-                }
+                footer
             }
             .padding(.horizontal, 22)
             .padding(.bottom, 20)
         }
-        .frame(width: 380, height: 350)
+        .frame(width: Self.windowSize.width, height: Self.windowSize.height)
         .foregroundColor(FreeDNSTheme.textPrimary)
+        .onAppear(perform: reset)
+        .onChange(of: client.onboardingSessionID) { reset() }
+        .onChange(of: connected) { _, isConnected in
+            guard isConnected, step == 1 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                if client.metrics.ext_connected && step == 1 {
+                    step = 2
+                }
+            }
+        }
+    }
+
+    // MARK: - Step 1: connect extension
+
+    private var connectStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Aside에 확장 추가")
+                    .font(FreeDNSTheme.suitSemiBold(18))
+                Text("처음 한 번만 하면 됩니다.")
+                    .font(FreeDNSTheme.suitRegular(12))
+                    .foregroundColor(FreeDNSTheme.textSecondary)
+            }
+
+            GlassPanel(tier: .primary, cornerRadius: 16) {
+                stepRow(1, done: openedPage || connected,
+                        title: "확장 관리 페이지 열기",
+                        detail: "Aside에서 바로 열립니다") {
+                    Button("열기") {
+                        client.openExtensionsPageInAside()
+                        openedPage = true
+                    }
+                    .buttonStyle(SecondaryPillButtonStyle(compact: true))
+                }
+
+                HairlineDivider(inset: 50)
+
+                stepRow(2, done: connected,
+                        title: "개발자 모드 켜기",
+                        detail: "페이지 오른쪽 위 스위치") {
+                    EmptyView()
+                }
+
+                HairlineDivider(inset: 50)
+
+                stepRow(3, done: connected,
+                        title: "폴더를 페이지로 끌어다 놓기",
+                        detail: "오른쪽 폴더를 Aside 창에 드롭") {
+                    ExtensionDragTile(folderURL: client.resolvedExtensionFolderURL())
+                }
+            }
+
+            connectionStatus
+
+            manualFallback
+        }
+    }
+
+    private var connectionStatus: some View {
+        HStack(spacing: 8) {
+            StatusDot(
+                color: connected ? FreeDNSTheme.statusGreen : FreeDNSTheme.statusAmber,
+                size: 6,
+                activeHalo: true
+            )
+            Text(connected ? "Aside 확장 연결됨" : "확장이 추가되면 자동으로 넘어갑니다")
+                .font(FreeDNSTheme.suitMedium(12))
+                .foregroundColor(connected ? FreeDNSTheme.statusGreen : FreeDNSTheme.textSecondary)
+            Spacer()
+        }
+        .padding(.horizontal, 4)
+        .animation(.easeInOut(duration: 0.2), value: connected)
+    }
+
+    private var manualFallback: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { showManualHelp.toggle() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: showManualHelp ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("끌어다 놓기가 안 되나요?")
+                        .font(FreeDNSTheme.suitRegular(11.5))
+                }
+                .foregroundColor(FreeDNSTheme.textSecondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showManualHelp {
+                HStack(alignment: .center, spacing: 8) {
+                    Text("‘압축해제된 확장 프로그램 로드’를 누르고 파일 창에서 ⌘⇧G로 경로를 붙여넣으세요.")
+                        .font(FreeDNSTheme.suitRegular(11))
+                        .foregroundColor(FreeDNSTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(pathCopied ? "복사됨" : "경로 복사") {
+                        if client.copyExtensionFolderPath() {
+                            pathCopied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                pathCopied = false
+                            }
+                        }
+                    }
+                    .buttonStyle(SecondaryPillButtonStyle(compact: true))
+                }
+                .padding(.leading, 13)
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    // MARK: - Step 2: ready
+
+    private var readyStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("시작할 준비가 되었습니다")
+                .font(FreeDNSTheme.suitSemiBold(18))
+
+            GlassPanel(tier: .primary, cornerRadius: 16) {
+                promiseRow("정상 사이트 직통")
+                HairlineDivider(inset: 14)
+                promiseRow("방문 기록·URL 비저장")
+                HairlineDivider(inset: 14)
+                promiseRow("다른 맥 앱 인터넷 영향 없음")
+            }
+        }
+    }
+
+    // MARK: - Footer
+
+    private var footer: some View {
+        HStack {
+            if step == 1 {
+                Button("나중에 하기") {
+                    finishOnboarding()
+                }
+                .buttonStyle(.plain)
+                .font(FreeDNSTheme.suitRegular(12))
+                .foregroundColor(FreeDNSTheme.textSecondary)
+            } else {
+                Button("이전") {
+                    step = 1
+                }
+                .buttonStyle(SecondaryPillButtonStyle())
+            }
+            Spacer()
+            if step == 1 {
+                Button("다음") {
+                    step = 2
+                }
+                .buttonStyle(PrimaryPillButtonStyle())
+                .keyboardShortcut(.defaultAction)
+            } else {
+                Button("시작하기") {
+                    finishOnboarding()
+                }
+                .buttonStyle(PrimaryPillButtonStyle())
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func reset() {
+        step = 1
+        openedPage = false
+        pathCopied = false
+        showManualHelp = false
+    }
+
+    private func finishOnboarding() {
+        var next = client.config
+        next.onboarding_done = true
+        client.saveConfig(next)
+        onComplete()
+    }
+
+    private func stepRow<Trailing: View>(
+        _ number: Int,
+        done: Bool,
+        title: String,
+        detail: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 12) {
+            StepBadge(number: number, done: done)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(FreeDNSTheme.suitMedium(13))
+                Text(detail)
+                    .font(FreeDNSTheme.suitRegular(11))
+                    .foregroundColor(FreeDNSTheme.textSecondary)
+            }
+            Spacer(minLength: 6)
+            trailing()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private func promiseRow(_ title: String) -> some View {
@@ -125,5 +260,70 @@ struct OnboardingView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+    }
+}
+
+private struct StepBadge: View {
+    let number: Int
+    let done: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(done ? FreeDNSTheme.statusGreen : Color.primary.opacity(0.08))
+            Circle()
+                .strokeBorder(done ? Color.clear : Color.primary.opacity(0.14), lineWidth: 0.8)
+            if done {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white)
+            } else {
+                Text("\(number)")
+                    .font(FreeDNSTheme.suitSemiBold(11.5).monospacedDigit())
+                    .foregroundColor(FreeDNSTheme.textSecondary)
+            }
+        }
+        .frame(width: 24, height: 24)
+        .animation(.easeInOut(duration: 0.2), value: done)
+    }
+}
+
+/// A Finder-style folder chip that can be dragged straight onto Aside's
+/// chrome://extensions page (developer mode loads dropped folders as unpacked).
+private struct ExtensionDragTile: View {
+    let folderURL: URL?
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        HStack(spacing: 6) {
+            if let folderURL {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: folderURL.path))
+                    .resizable()
+                    .frame(width: 22, height: 22)
+            } else {
+                Image(systemName: "folder.badge.questionmark")
+                    .font(.system(size: 15))
+            }
+            Text("FreeDNS")
+                .font(FreeDNSTheme.suitMedium(11.5))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(shape.fill(Color.primary.opacity(isHovered ? 0.10 : 0.06)))
+        .overlay(
+            shape.strokeBorder(
+                FreeDNSTheme.accent.opacity(isHovered ? 0.7 : 0.45),
+                style: StrokeStyle(lineWidth: 1, dash: [3, 2.5])
+            )
+        )
+        .contentShape(shape)
+        .onHover { isHovered = $0 }
+        .onDrag {
+            guard let folderURL else { return NSItemProvider() }
+            return NSItemProvider(object: folderURL as NSURL)
+        }
+        .opacity(folderURL == nil ? 0.5 : 1)
+        .help(folderURL?.path ?? "확장 폴더를 찾을 수 없습니다")
     }
 }

@@ -21,23 +21,37 @@ enum FreeDNSTheme {
         dark: NSColor(srgbRed: 1.000, green: 1.000, blue: 1.000, alpha: 0.96)
     )
     static let textSecondary = adaptive(
-        light: NSColor(srgbRed: 0.255, green: 0.310, blue: 0.400, alpha: 0.88),
-        dark: NSColor(srgbRed: 0.900, green: 0.930, blue: 0.980, alpha: 0.70)
+        light: NSColor(srgbRed: 0.235, green: 0.290, blue: 0.380, alpha: 0.90),
+        dark: NSColor(srgbRed: 0.900, green: 0.930, blue: 0.980, alpha: 0.78)
     )
     static let accent = adaptive(
-        light: NSColor(srgbRed: 0.000, green: 0.392, blue: 1.000, alpha: 1.0), // #0064FF
-        dark: NSColor(srgbRed: 0.220, green: 0.545, blue: 1.000, alpha: 1.0)
+        light: NSColor(srgbRed: 0.000, green: 0.353, blue: 0.878, alpha: 1.0), // #005AE0
+        dark: NSColor(srgbRed: 0.310, green: 0.610, blue: 1.000, alpha: 1.0)  // #4F9CFF
+    )
+    static let primaryButtonFill = adaptive(
+        light: NSColor(srgbRed: 0.000, green: 0.353, blue: 0.878, alpha: 1.0), // #005AE0 (5.9:1 on white)
+        dark: NSColor(srgbRed: 0.086, green: 0.408, blue: 0.910, alpha: 1.0)  // #1668E8 (5.0:1 on white)
     )
     static let oceanBlue = Color(red: 0.04, green: 0.44, blue: 0.98)
     static let tealGlow = Color(red: 0.00, green: 0.75, blue: 0.65)
-    static let champagneGlow = Color(red: 0.94, green: 0.64, blue: 0.45)
 
-    static let statusGreen = Color(red: 0.000, green: 0.780, blue: 0.560)
-    static let statusAmber = Color(red: 0.980, green: 0.660, blue: 0.140)
-    static let statusRed = Color(red: 0.950, green: 0.320, blue: 0.350)
+    static let statusGreen = adaptive(
+        light: NSColor(srgbRed: 0.000, green: 0.478, blue: 0.318, alpha: 1.0), // #007A51
+        dark: NSColor(srgbRed: 0.141, green: 0.839, blue: 0.612, alpha: 1.0)   // #24D69C
+    )
+    static let statusAmber = adaptive(
+        light: NSColor(srgbRed: 0.620, green: 0.329, blue: 0.000, alpha: 1.0), // #9E5400
+        dark: NSColor(srgbRed: 1.000, green: 0.702, blue: 0.180, alpha: 1.0)   // #FFB32E
+    )
+    static let statusRed = adaptive(
+        light: NSColor(srgbRed: 0.776, green: 0.157, blue: 0.157, alpha: 1.0), // #C62828
+        dark: NSColor(srgbRed: 1.000, green: 0.420, blue: 0.439, alpha: 1.0)   // #FF6B70
+    )
 
-    static let divider = Color.white.opacity(0.16)
-    static let hoverFill = Color.white.opacity(0.10)
+    static let hoverFill = adaptive(
+        light: NSColor(white: 0.0, alpha: 0.06),
+        dark: NSColor(white: 1.0, alpha: 0.10)
+    )
 
     static func suitRegular(_ size: CGFloat) -> Font {
         Font.custom("SUIT-Regular", size: size)
@@ -120,92 +134,74 @@ struct VisualEffectBackground: NSViewRepresentable {
     }
 }
 
-// MARK: - Layer 0: Luminous Atmospheric Gradient + Floating Color Orbs
+// MARK: - Layer 0: Static Refracted-Tone Glass Backdrop
 
 struct LuminousGlassBackground: View {
     let isOn: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            let dx1 = cos(t * 0.42) * 18.0
-            let dy1 = sin(t * 0.35) * 14.0
-            let dx2 = sin(t * 0.38) * 20.0
-            let dy2 = cos(t * 0.31) * 16.0
+        ZStack {
+            VisualEffectBackground(material: .hudWindow)
 
-            ZStack {
-                VisualEffectBackground(material: .hudWindow)
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [
+                        Color(red: 0.075, green: 0.102, blue: 0.153).opacity(0.92),
+                        Color(red: 0.098, green: 0.141, blue: 0.220).opacity(0.88),
+                        Color(red: 0.063, green: 0.086, blue: 0.133).opacity(0.94),
+                    ]
+                    : [
+                        Color(red: 0.933, green: 0.957, blue: 0.988).opacity(0.92),
+                        Color(red: 0.875, green: 0.918, blue: 0.976).opacity(0.88),
+                        Color(red: 0.949, green: 0.961, blue: 0.984).opacity(0.92),
+                    ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
 
-                LinearGradient(
-                    colors: colorScheme == .dark
-                        ? [
-                            Color(red: 0.03, green: 0.06, blue: 0.14).opacity(0.86),
-                            Color(red: 0.05, green: 0.13, blue: 0.28).opacity(0.82),
-                            Color(red: 0.03, green: 0.07, blue: 0.13).opacity(0.88),
-                        ]
-                        : [
-                            Color(red: 0.85, green: 0.92, blue: 0.99).opacity(0.86),
-                            Color(red: 0.77, green: 0.87, blue: 0.98).opacity(0.82),
-                            Color(red: 0.95, green: 0.91, blue: 0.87).opacity(0.86),
+            // Soft static light pools echoing the Refracted Glass home backdrop
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            FreeDNSTheme.oceanBlue.opacity(
+                                colorScheme == .dark
+                                    ? (isOn ? 0.32 : 0.16)
+                                    : (isOn ? 0.22 : 0.10)
+                            ),
+                            FreeDNSTheme.oceanBlue.opacity(0.0),
                         ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
+                        center: .center,
+                        startRadius: 10,
+                        endRadius: 165
+                    )
                 )
+                .frame(width: 310, height: 310)
+                .offset(x: -95, y: -110)
 
-                // Orb 1: Ocean Blue
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                FreeDNSTheme.oceanBlue.opacity(isOn ? 0.62 : 0.28),
-                                FreeDNSTheme.oceanBlue.opacity(0.0),
-                            ],
-                            center: .center,
-                            startRadius: 10,
-                            endRadius: 135
-                        )
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            FreeDNSTheme.tealGlow.opacity(
+                                colorScheme == .dark
+                                    ? (isOn ? 0.20 : 0.10)
+                                    : (isOn ? 0.14 : 0.06)
+                            ),
+                            FreeDNSTheme.tealGlow.opacity(0.0),
+                        ],
+                        center: .center,
+                        startRadius: 8,
+                        endRadius: 150
                     )
-                    .frame(width: 260, height: 260)
-                    .offset(x: -75 + dx1, y: -120 + dy1)
-                    .blur(radius: 42)
-
-                // Orb 2: Luminous Teal
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                FreeDNSTheme.tealGlow.opacity(isOn ? 0.45 : 0.20),
-                                FreeDNSTheme.tealGlow.opacity(0.0),
-                            ],
-                            center: .center,
-                            startRadius: 8,
-                            endRadius: 120
-                        )
-                    )
-                    .frame(width: 230, height: 230)
-                    .offset(x: 92 + dx2, y: -20 + dy2)
-                    .blur(radius: 48)
-
-                // Orb 3: Warm Champagne Horizon (echoing Ref4 lower luminescence)
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                FreeDNSTheme.champagneGlow.opacity(isOn ? 0.52 : 0.22),
-                                FreeDNSTheme.champagneGlow.opacity(0.0),
-                            ],
-                            center: .center,
-                            startRadius: 8,
-                            endRadius: 115
-                        )
-                    )
-                    .frame(width: 220, height: 220)
-                    .offset(x: -18 - dx1 * 0.7, y: 115 - dy2 * 0.6)
-                    .blur(radius: 46)
-            }
-            .ignoresSafeArea()
+                )
+                .frame(width: 280, height: 280)
+                .offset(x: 110, y: 120)
         }
+        .ignoresSafeArea()
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: isOn)
     }
 }
 
@@ -390,29 +386,41 @@ struct PrimaryPillButtonStyle: ButtonStyle {
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
-        configuration.label
-            .font(FreeDNSTheme.suitMedium(compact ? 12 : 12.5))
-            .foregroundColor(.white)
-            .padding(.horizontal, compact ? 12 : 15)
-            .padding(.vertical, compact ? 6 : 7.5)
-            .background(
-                ZStack {
-                    shape.fill(FreeDNSTheme.accent.opacity(0.88))
-                    shape.fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.22), Color.clear],
-                            startPoint: .top,
-                            endPoint: .bottom
+        PrimaryPillButtonBody(configuration: configuration, compact: compact)
+    }
+
+    private struct PrimaryPillButtonBody: View {
+        let configuration: Configuration
+        let compact: Bool
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var isHovered = false
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
+            configuration.label
+                .font(FreeDNSTheme.suitMedium(compact ? 12 : 12.5))
+                .foregroundColor(.white)
+                .padding(.horizontal, compact ? 12 : 15)
+                .padding(.vertical, compact ? 6 : 7.5)
+                .background(
+                    ZStack {
+                        shape.fill(FreeDNSTheme.primaryButtonFill)
+                        shape.fill(
+                            LinearGradient(
+                                colors: [Color.white.opacity(isHovered ? 0.12 : 0.06), Color.clear],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
                         )
-                    )
-                }
-            )
-            .overlay(shape.strokeBorder(Color.white.opacity(0.32), lineWidth: 0.8))
-            .shadow(color: FreeDNSTheme.accent.opacity(0.35), radius: 8, x: 0, y: 4)
-            .opacity(configuration.isPressed ? 0.85 : 1.0)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+                    }
+                )
+                .overlay(shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8))
+                .shadow(color: FreeDNSTheme.primaryButtonFill.opacity(0.26), radius: 6, x: 0, y: 3)
+                .opacity(!isEnabled ? 0.50 : (configuration.isPressed ? 0.85 : 1.0))
+                .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+                .onHover { isHovered = $0 }
+        }
     }
 }
 
@@ -420,22 +428,46 @@ struct SecondaryPillButtonStyle: ButtonStyle {
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
-        configuration.label
-            .font(FreeDNSTheme.suitMedium(compact ? 12 : 12.5))
-            .foregroundColor(FreeDNSTheme.textPrimary)
-            .padding(.horizontal, compact ? 11 : 13)
-            .padding(.vertical, compact ? 5.5 : 7)
-            .background(
-                ZStack {
-                    shape.fill(.thinMaterial)
-                    shape.fill(Color.white.opacity(0.14))
-                }
-            )
-            .overlay(shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
-            .opacity(configuration.isPressed ? 0.78 : 1.0)
-            .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+        SecondaryPillButtonBody(configuration: configuration, compact: compact)
+    }
+
+    private struct SecondaryPillButtonBody: View {
+        let configuration: Configuration
+        let compact: Bool
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.colorScheme) private var colorScheme
+        @State private var isHovered = false
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: compact ? 8 : 9, style: .continuous)
+            configuration.label
+                .font(FreeDNSTheme.suitMedium(compact ? 12 : 12.5))
+                .foregroundColor(FreeDNSTheme.textPrimary)
+                .padding(.horizontal, compact ? 11 : 13)
+                .padding(.vertical, compact ? 5.5 : 7)
+                .background(
+                    ZStack {
+                        shape.fill(.thinMaterial)
+                        shape.fill(
+                            colorScheme == .dark
+                                ? Color.white.opacity(isHovered ? 0.18 : 0.12)
+                                : Color.white.opacity(isHovered ? 0.56 : 0.36)
+                        )
+                    }
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        colorScheme == .dark
+                            ? Color.white.opacity(isHovered ? 0.34 : 0.24)
+                            : Color.black.opacity(isHovered ? 0.16 : 0.10),
+                        lineWidth: 0.8
+                    )
+                )
+                .opacity(!isEnabled ? 0.50 : (configuration.isPressed ? 0.78 : 1.0))
+                .scaleEffect(configuration.isPressed ? 0.98 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+                .onHover { isHovered = $0 }
+        }
     }
 }
 

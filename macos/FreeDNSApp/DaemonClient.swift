@@ -1,57 +1,6 @@
 import AppKit
 import Foundation
-import Security
 import SwiftUI
-
-private enum KeychainStore {
-    private static let service = "dev.hyeonm9.freedns.external-proxy"
-    private static let account = "default"
-
-    static func loadPassword() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    @discardableResult
-    static func savePassword(_ password: String) -> Bool {
-        guard let data = password.data(using: .utf8) else { return false }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        let attrs: [String: Any] = [kSecValueData as String: data]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return true
-        }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-        }
-        return false
-    }
-
-    static func deletePassword() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
-}
 
 struct AppConfig: Codable, Equatable {
     var config_version: UInt32 = 1
@@ -60,7 +9,6 @@ struct AppConfig: Codable, Equatable {
     var external_proxy_url: String = ""
     var external_proxy_username: String = ""
     var external_proxy_password: String = ""
-    var external_proxy_password_in_keychain: Bool = false
     var sinkhole_ips: [String] = []
     var extra_split_suffixes: [String] = []
     var onboarding_done: Bool = false
@@ -75,8 +23,6 @@ struct AppConfig: Codable, Equatable {
         external_proxy_url = try c.decodeIfPresent(String.self, forKey: .external_proxy_url) ?? ""
         external_proxy_username = try c.decodeIfPresent(String.self, forKey: .external_proxy_username) ?? ""
         external_proxy_password = try c.decodeIfPresent(String.self, forKey: .external_proxy_password) ?? ""
-        external_proxy_password_in_keychain =
-            try c.decodeIfPresent(Bool.self, forKey: .external_proxy_password_in_keychain) ?? false
         sinkhole_ips = try c.decodeIfPresent([String].self, forKey: .sinkhole_ips) ?? []
         extra_split_suffixes = try c.decodeIfPresent([String].self, forKey: .extra_split_suffixes) ?? []
         onboarding_done = try c.decodeIfPresent(Bool.self, forKey: .onboarding_done) ?? false
@@ -153,7 +99,7 @@ enum EffectiveConnectionState {
         switch self {
         case .connected: return "연결됨"
         case .connecting: return "연결 중..."
-        case .off: return "꺼짐"
+        case .off: return "연결 안 됨"
         case .extensionDisconnected: return "확장 대기"
         case .error: return "연결 오류"
         }
@@ -169,12 +115,18 @@ enum EffectiveConnectionState {
     }
 }
 
+struct DaemonMessageError: Error {
+    let message: String
+}
+
 final class WindowCoordinator: NSObject, NSWindowDelegate {
     static let shared = WindowCoordinator()
     private var mainWindow: NSWindow?
     private var onboardingWindow: NSWindow?
+    private var pendingMainAfterOnboarding = false
 
     func showMainWindow(client: DaemonClient, showSettings: Bool? = nil) {
+        pendingMainAfterOnboarding = false
         if let showSettings {
             client.showingSettings = showSettings
         }
@@ -211,18 +163,30 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
         showMainWindow(client: client, showSettings: true)
     }
 
-    func showOnboarding(client: DaemonClient) {
+    func showOnboarding(client: DaemonClient, isFirstRun: Bool = false) {
+        client.onboardingSessionID = UUID()
+        if isFirstRun, let mainWin = mainWindow, mainWin.isVisible {
+            mainWin.orderOut(nil)
+            pendingMainAfterOnboarding = true
+        }
+
+        let view = OnboardingView(client: client) { [weak self] in
+            self?.onboardingWindow?.close()
+        }
+
         if let win = onboardingWindow {
+            let host = NSHostingController(rootView: view)
+            host.safeAreaRegions = []
+            win.contentViewController = host
+            win.setContentSize(NSSize(width: OnboardingView.windowSize.width, height: OnboardingView.windowSize.height))
             NSApp.setActivationPolicy(.regular)
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
-        let view = OnboardingView(client: client) { [weak self] in
-            self?.onboardingWindow?.close()
-        }
         let host = NSHostingController(rootView: view)
+        host.safeAreaRegions = []
         let win = NSWindow(contentViewController: host)
         win.title = "FreeDNS 시작하기"
         win.styleMask = [.titled, .closable, .fullSizeContentView]
@@ -231,7 +195,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.backgroundColor = .clear
         win.isOpaque = false
-        win.setContentSize(NSSize(width: 380, height: 350))
+        win.setContentSize(NSSize(width: OnboardingView.windowSize.width, height: OnboardingView.windowSize.height))
         win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self
@@ -243,9 +207,16 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        let closedWin = notification.object as? NSWindow
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            let mOpen = self?.mainWindow?.isVisible ?? false
-            let oOpen = self?.onboardingWindow?.isVisible ?? false
+            guard let self else { return }
+            if closedWin === self.onboardingWindow, self.pendingMainAfterOnboarding {
+                self.pendingMainAfterOnboarding = false
+                self.showMainWindow(client: DaemonClient.shared, showSettings: false)
+                return
+            }
+            let mOpen = self.mainWindow?.isVisible ?? false
+            let oOpen = self.onboardingWindow?.isVisible ?? false
             if !mOpen && !oOpen {
                 NSApp.setActivationPolicy(.accessory)
             }
@@ -261,14 +232,18 @@ final class DaemonClient: ObservableObject {
     @Published var proxyPort: UInt16 = 0
     @Published var generation: UInt64 = 0
     @Published var reachable: Bool = false
+    @Published var hasCompletedInitialCheck: Bool = false
+    @Published var isReconnecting: Bool = false
     @Published var metrics = MetricsSnapshot()
     @Published var config = AppConfig()
     @Published var launchAtLogin: Bool = false
     @Published var proxyTestResult: String? = nil
+    @Published var proxyTestSucceeded: Bool? = nil
     @Published var saveFeedback: String? = nil
     @Published var lastErrorMessage: String? = nil
     @Published var isTestingProxy: Bool = false
     @Published var showingSettings: Bool = false
+    @Published var onboardingSessionID = UUID()
 
     private var timer: Timer?
     private let runDir: String
@@ -286,6 +261,7 @@ final class DaemonClient: ObservableObject {
         )
         self.launchAtLogin = Self.isLaunchAgentInstalled()
         installNativeMessagingManifestIfBundled()
+        syncBundledExtensionFolder()
         refreshAll()
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.refreshStatusAndMetrics()
@@ -301,7 +277,10 @@ final class DaemonClient: ObservableObject {
 
     var effectiveState: EffectiveConnectionState {
         if !reachable {
-            return desiredEnabled ? .error : .off
+            if !hasCompletedInitialCheck || isReconnecting {
+                return .connecting
+            }
+            return .error
         }
         if desiredEnabled && !enabled {
             return .connecting
@@ -319,6 +298,61 @@ final class DaemonClient: ObservableObject {
         metrics.doh_recover_ok + metrics.local_split_ok + metrics.stage2_ok + metrics.http_451_ok
     }
 
+    static func localizeDaemonError(_ raw: String) -> String {
+        let msg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if msg.isEmpty {
+            return "알 수 없는 오류가 발생했습니다"
+        }
+        if msg.contains("proxy URL must start with https:// or http://") {
+            return "프록시 주소는 https:// 또는 http://로 시작해야 합니다"
+        }
+        if msg.contains("missing proxy host") {
+            return "프록시 서버 주소를 입력해 주세요"
+        }
+        if msg.contains("proxy URL must not contain credentials") {
+            return "주소에 계정 정보를 넣지 말고 아래 계정·비밀번호 칸을 사용해 주세요"
+        }
+        if msg.contains("private or reserved external proxy IP") {
+            return "사설·예약 IP는 외부 프록시로 사용할 수 없습니다 (Tailnet 제외)"
+        }
+        if msg.contains("public external proxy requires https://") {
+            return "외부 공용 프록시는 https:// 주소만 지원합니다"
+        }
+        if msg.contains("invalid IPv6 host") || msg.contains("invalid port") {
+            return "프록시 주소 또는 포트 형식이 올바르지 않습니다"
+        }
+        if msg.contains("double tunneling blocked") {
+            return "Tailscale Exit Node가 켜져 있어 공용 외부 프록시를 사용할 수 없습니다"
+        }
+        if msg.contains("circuit open") {
+            return "연속 실패로 외부 프록시가 잠시 대기 중입니다 (30초 후 재시도)"
+        }
+        if msg.contains("TLS handshake timeout")
+            || msg.contains("CONNECT response timeout")
+            || msg.contains("CONNECT read timeout") {
+            return "외부 프록시 응답 시간이 초과되었습니다"
+        }
+        if msg.contains("rejected CONNECT") {
+            return "외부 프록시 인증 또는 연결이 거부되었습니다 (계정·비밀번호 확인)"
+        }
+        if msg.contains("external proxy TLS error") {
+            return "외부 프록시 TLS 연결에 실패했습니다 (인증서·주소 확인)"
+        }
+        if msg.contains("invalid TLS server name") {
+            return "프록시 서버 호스트 이름이 올바르지 않습니다"
+        }
+        if msg.contains("external proxy closed before CONNECT response") {
+            return "외부 프록시가 연결 응답 전에 종료되었습니다"
+        }
+        if msg.contains("external proxy CONNECT header too large") {
+            return "외부 프록시 응답 헤더가 너무 큽니다"
+        }
+        if msg.contains("resolved to no usable addresses") {
+            return "프록시 서버 주소를 확인할 수 없습니다"
+        }
+        return msg
+    }
+
     func refreshAll() {
         refreshStatusAndMetrics()
         loadConfig()
@@ -334,6 +368,8 @@ final class DaemonClient: ObservableObject {
                 switch stRes {
                 case .success(let st):
                     self.reachable = true
+                    self.hasCompletedInitialCheck = true
+                    self.isReconnecting = false
                     self.enabled = st.enabled
                     if self.toggleInFlightCount == 0 {
                         self.desiredEnabled = st.enabled
@@ -351,6 +387,9 @@ final class DaemonClient: ObservableObject {
                     if !self.didAutoStartDaemon {
                         self.didAutoStartDaemon = true
                         self.reconnectDaemon()
+                    } else {
+                        self.hasCompletedInitialCheck = true
+                        self.isReconnecting = false
                     }
                 }
                 if case .success(let m) = mRes, let snap = m.metrics {
@@ -366,50 +405,27 @@ final class DaemonClient: ObservableObject {
             let res = self.send(IpcRequest(cmd: "get_config"))
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if case .success(let reply) = res, var cfg = reply.config {
-                    var needsSync = false
-                    if cfg.external_proxy_password_in_keychain && cfg.external_proxy_password.isEmpty {
-                        if let secret = KeychainStore.loadPassword(), !secret.isEmpty {
-                            cfg.external_proxy_password = secret
-                            needsSync = true
-                        }
-                    } else if !cfg.external_proxy_password_in_keychain && !cfg.external_proxy_password.isEmpty {
-                        if KeychainStore.savePassword(cfg.external_proxy_password) {
-                            cfg.external_proxy_password_in_keychain = true
-                            needsSync = true
-                        }
-                    }
+                if case .success(let reply) = res, let cfg = reply.config {
                     self.config = cfg
-                    if needsSync {
-                        self.saveConfig(cfg, notifyUser: false)
-                    }
                     if !self.didCheckOnboarding && !cfg.onboarding_done {
                         self.didCheckOnboarding = true
-                        WindowCoordinator.shared.showOnboarding(client: self)
+                        WindowCoordinator.shared.showOnboarding(client: self, isFirstRun: true)
                     }
                 }
             }
         }
     }
 
-    private func prepareConfigWithKeychain(_ input: AppConfig) -> AppConfig {
-        var prepared = input
-        if prepared.external_proxy_password.isEmpty {
-            KeychainStore.deletePassword()
-            prepared.external_proxy_password_in_keychain = false
-        } else {
-            prepared.external_proxy_password_in_keychain =
-                KeychainStore.savePassword(prepared.external_proxy_password)
-        }
-        return prepared
-    }
-
-    func saveConfig(_ newCfg: AppConfig, notifyUser: Bool = false) {
-        let prepared = prepareConfigWithKeychain(newCfg)
-        self.config = prepared
+    func saveConfig(
+        _ newCfg: AppConfig,
+        notifyUser: Bool = false,
+        completion: ((Result<AppConfig, DaemonMessageError>) -> Void)? = nil
+    ) {
+        let previousConfig = self.config
+        self.config = newCfg
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let res = self.send(IpcRequest(cmd: "set_config", config: prepared))
+            let res = self.send(IpcRequest(cmd: "set_config", config: newCfg))
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 switch res {
@@ -425,11 +441,18 @@ final class DaemonClient: ObservableObject {
                                 }
                             }
                         }
-                    } else if let err = reply.error {
-                        self.lastErrorMessage = err
+                        completion?(.success(saved))
+                    } else {
+                        let msg = Self.localizeDaemonError(reply.error ?? "설정을 저장할 수 없음")
+                        self.config = previousConfig
+                        self.lastErrorMessage = msg
+                        completion?(.failure(DaemonMessageError(message: msg)))
                     }
                 case .failure:
-                    self.lastErrorMessage = "설정을 저장할 수 없음"
+                    let msg = "설정을 저장할 수 없음"
+                    self.config = previousConfig
+                    self.lastErrorMessage = msg
+                    completion?(.failure(DaemonMessageError(message: msg)))
                 }
             }
         }
@@ -448,15 +471,19 @@ final class DaemonClient: ObservableObject {
                 switch res {
                 case .success(let st):
                     self.reachable = true
+                    self.hasCompletedInitialCheck = true
+                    self.isReconnecting = false
                     self.enabled = st.enabled
                     if self.toggleInFlightCount == 0 {
                         self.desiredEnabled = st.enabled
                     }
                     self.proxyPort = st.proxy_port
                     self.generation = st.generation
-                    self.lastErrorMessage = st.error
+                    self.lastErrorMessage = st.error.map(Self.localizeDaemonError)
                 case .failure:
                     self.reachable = false
+                    self.hasCompletedInitialCheck = true
+                    self.isReconnecting = false
                     self.lastErrorMessage = "프록시 서버에 연결할 수 없음"
                 }
             }
@@ -464,47 +491,53 @@ final class DaemonClient: ObservableObject {
     }
 
     func reconnectDaemon() {
+        isReconnecting = true
         ensureDaemonRunningIfBundled()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.refreshAll()
         }
     }
 
-    func testExternalProxy() {
+    func testExternalProxy(url: String, username: String, password: String) {
         isTestingProxy = true
         proxyTestResult = nil
-        let cfgToSave = prepareConfigWithKeychain(config)
-        self.config = cfgToSave
+        proxyTestSucceeded = nil
+        saveFeedback = nil
+        var draft = config
+        draft.external_proxy_enabled = true
+        draft.external_proxy_url = url
+        draft.external_proxy_username = username
+        draft.external_proxy_password = password
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let saveRes = self.send(IpcRequest(cmd: "set_config", config: cfgToSave))
-            if case .success(let sr) = saveRes, !sr.ok {
-                DispatchQueue.main.async { [weak self] in
-                    self?.isTestingProxy = false
-                    self?.proxyTestResult = sr.error ?? "설정 오류"
-                }
-                return
-            }
-            let res = self.send(IpcRequest(cmd: "test_proxy"), timeoutSecs: 20)
+            let res = self.send(IpcRequest(cmd: "test_proxy", config: draft), timeoutSecs: 20)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isTestingProxy = false
                 switch res {
                 case .success(let r):
-                    self.proxyTestResult = r.ok ? (r.message ?? "연결 성공") : (r.error ?? "연결 실패")
+                    self.proxyTestSucceeded = r.ok
+                    if r.ok {
+                        self.proxyTestResult = r.message ?? "연결 성공"
+                    } else {
+                        self.proxyTestResult = Self.localizeDaemonError(r.error ?? "연결 실패")
+                    }
                 case .failure:
+                    self.proxyTestSucceeded = false
                     self.proxyTestResult = "프록시 서버에 연결할 수 없음"
                 }
             }
         }
     }
 
-    func resetSession() {
+    func resetSession(completion: ((Bool) -> Void)? = nil) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            _ = self.send(IpcRequest(cmd: "reset_session"))
+            let res = self.send(IpcRequest(cmd: "reset_session"))
+            let ok = (try? res.get().ok) ?? false
             DispatchQueue.main.async { [weak self] in
                 self?.refreshStatusAndMetrics()
+                completion?(ok)
             }
         }
     }
@@ -518,14 +551,19 @@ final class DaemonClient: ObservableObject {
         let uid = getuid()
         let labels = ["dev.hyeonm9.freedns.daemon", "dev.hyeonm9.freedns.watchdog"]
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var allSucceeded = true
             if enabled {
-                try? fm.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
-                try? fm.createDirectory(
-                    atPath: logsDir,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
+                do {
+                    try fm.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
+                    try fm.createDirectory(
+                        atPath: logsDir,
+                        withIntermediateDirectories: true,
+                        attributes: [.posixPermissions: 0o700]
+                    )
+                } catch {
+                    allSucceeded = false
+                }
                 for label in labels {
                     let dst = "\(agentsDir)/\(label).plist"
                     guard let srcURL = Bundle.main.url(forResource: label, withExtension: "plist"),
@@ -535,49 +573,185 @@ final class DaemonClient: ObservableObject {
                               options: [],
                               format: nil
                           ) as? [String: Any] else {
+                        allSucceeded = false
                         continue
                     }
                     let logName = label.hasSuffix(".watchdog") ? "watchdog.log" : "daemon.log"
                     let logPath = "\(logsDir)/\(logName)"
                     plist["StandardOutPath"] = logPath
                     plist["StandardErrorPath"] = logPath
-                    if let outData = try? PropertyListSerialization.data(
+                    guard let outData = try? PropertyListSerialization.data(
                         fromPropertyList: plist,
                         format: .xml,
                         options: 0
-                    ) {
-                        try? fm.removeItem(atPath: dst)
-                        try? outData.write(to: URL(fileURLWithPath: dst), options: .atomic)
-                        Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
-                        Self.runLaunchctl(["bootstrap", "gui/\(uid)", dst])
+                    ) else {
+                        allSucceeded = false
+                        continue
+                    }
+                    do {
+                        if fm.fileExists(atPath: dst) {
+                            try fm.removeItem(atPath: dst)
+                        }
+                        try outData.write(to: URL(fileURLWithPath: dst), options: .atomic)
+                        _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+                        let rc = Self.runLaunchctl(["bootstrap", "gui/\(uid)", dst])
+                        if rc != 0 {
+                            allSucceeded = false
+                        }
+                    } catch {
+                        allSucceeded = false
                     }
                 }
             } else {
                 for label in labels {
                     let dst = "\(agentsDir)/\(label).plist"
-                    Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
-                    try? fm.removeItem(atPath: dst)
+                    _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+                    if fm.fileExists(atPath: dst) {
+                        do {
+                            try fm.removeItem(atPath: dst)
+                        } catch {
+                            allSucceeded = false
+                        }
+                    }
+                }
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let actual = Self.isLaunchAgentInstalled()
+                self.launchAtLogin = actual
+                if !allSucceeded || actual != enabled {
+                    self.lastErrorMessage =
+                        "로그인 시 자동 실행 설정에 실패했습니다 (앱을 /Applications에 설치했는지 확인)"
+                } else if self.lastErrorMessage?.hasPrefix("로그인 시 자동 실행 설정에 실패") == true {
+                    self.lastErrorMessage = nil
                 }
             }
         }
     }
 
+    static let asideBundleID = "at.studio.AsideBrowser"
+    private static let extensionsPageURL = "chrome://extensions/"
+
     func copyExtensionsURL() {
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString("chrome://extensions", forType: .string)
+        pb.setString(Self.extensionsPageURL, forType: .string)
+    }
+
+    /// Opens Aside's extension management page directly. Falls back to copying the URL
+    /// when Aside is not installed. Returns true when Aside was asked to open the page.
+    @discardableResult
+    func openExtensionsPageInAside() -> Bool {
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.asideBundleID),
+              let pageURL = URL(string: Self.extensionsPageURL) else {
+            copyExtensionsURL()
+            lastErrorMessage = "Aside를 찾을 수 없어 주소를 복사했습니다"
+            return false
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open([pageURL], withApplicationAt: appURL, configuration: config) { [weak self] _, error in
+            if error != nil {
+                DispatchQueue.main.async {
+                    self?.copyExtensionsURL()
+                    self?.lastErrorMessage = "Aside를 열지 못해 주소를 복사했습니다"
+                }
+            }
+        }
+        return true
+    }
+
+    /// Stable location for the unpacked extension. Aside keeps loading from this path even
+    /// when FreeDNS.app is rebuilt or replaced (build-app.sh wipes the bundle).
+    private static var installedExtensionFolderURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/FreeDNS/Extension", isDirectory: true)
+    }
+
+    /// Mirrors the bundled extension into the stable folder when its contents changed.
+    private func syncBundledExtensionFolder() {
+        guard let src = Bundle.main.resourceURL?.appendingPathComponent("Extension", isDirectory: true),
+              FileManager.default.fileExists(atPath: src.appendingPathComponent("manifest.json").path) else {
+            return
+        }
+        let dst = Self.installedExtensionFolderURL
+        if Self.directoryContentsEqual(src, dst) { return }
+        let fm = FileManager.default
+        let staging = dst.deletingLastPathComponent()
+            .appendingPathComponent(".Extension-staging-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: src, to: staging)
+            if fm.fileExists(atPath: dst.path) {
+                _ = try fm.replaceItemAt(dst, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: dst)
+            }
+        } catch {
+            try? fm.removeItem(at: staging)
+        }
+    }
+
+    private static func directoryContentsEqual(_ a: URL, _ b: URL) -> Bool {
+        func files(_ root: URL) -> [String: Data]? {
+            guard let e = FileManager.default.enumerator(
+                at: root, includingPropertiesForKeys: [.isRegularFileKey]
+            ) else { return nil }
+            var out: [String: Data] = [:]
+            let base = root.standardizedFileURL.path
+            for case let url as URL in e {
+                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                      let data = try? Data(contentsOf: url) else { continue }
+                out[String(url.standardizedFileURL.path.dropFirst(base.count))] = data
+            }
+            return out
+        }
+        guard FileManager.default.fileExists(atPath: b.path),
+              let fa = files(a), let fb = files(b) else { return false }
+        return fa == fb
+    }
+
+    func resolvedExtensionFolderURL() -> URL? {
+        let installed = Self.installedExtensionFolderURL
+        if FileManager.default.fileExists(atPath: installed.appendingPathComponent("manifest.json").path) {
+            return installed
+        }
+        if let resUrl = Bundle.main.resourceURL?.appendingPathComponent("Extension"),
+           FileManager.default.fileExists(atPath: resUrl.path) {
+            return resUrl
+        }
+        var probe = Bundle.main.bundleURL.deletingLastPathComponent()
+        for _ in 0..<5 {
+            let candidate = probe.appendingPathComponent("extension")
+            if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("manifest.json").path) {
+                return candidate
+            }
+            let parent = probe.deletingLastPathComponent()
+            if parent == probe { break }
+            probe = parent
+        }
+        return nil
     }
 
     func openExtensionFolder() {
-        if let resUrl = Bundle.main.resourceURL?.appendingPathComponent("Extension"),
-           FileManager.default.fileExists(atPath: resUrl.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([resUrl])
+        guard let folder = resolvedExtensionFolderURL() else {
+            lastErrorMessage = "Extension 폴더를 찾을 수 없습니다"
             return
         }
-        let fallback = URL(fileURLWithPath: "/Volumes/Hyeonssd/Developer/FreeDNS/extension")
-        if FileManager.default.fileExists(atPath: fallback.path) {
-            NSWorkspace.shared.activateFileViewerSelecting([fallback])
+        NSWorkspace.shared.activateFileViewerSelecting([folder])
+    }
+
+    @discardableResult
+    func copyExtensionFolderPath() -> Bool {
+        guard let folder = resolvedExtensionFolderURL() else {
+            lastErrorMessage = "Extension 폴더를 찾을 수 없습니다"
+            return false
         }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(folder.path, forType: .string)
+        return true
     }
 
     func quitAll() {
@@ -585,7 +759,7 @@ final class DaemonClient: ObservableObject {
         let uid = getuid()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if shouldBootoutWatchdog {
-                Self.runLaunchctl(["bootout", "gui/\(uid)/dev.hyeonm9.freedns.watchdog"])
+                _ = Self.runLaunchctl(["bootout", "gui/\(uid)/dev.hyeonm9.freedns.watchdog"])
             }
             _ = self?.send(IpcRequest(cmd: "quit"))
             DispatchQueue.main.async {
@@ -641,14 +815,20 @@ final class DaemonClient: ObservableObject {
         )
     }
 
-    private static func runLaunchctl(_ args: [String]) {
+    @discardableResult
+    private static func runLaunchctl(_ args: [String]) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = args
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        } catch {
+            return -1
+        }
     }
 
     private func send(_ request: IpcRequest, timeoutSecs: Int = 5) -> Result<IpcResponse, Error> {

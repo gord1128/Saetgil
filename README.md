@@ -10,7 +10,7 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 | Rust 코어 데몬 | `crates/freedns-core` | 로컬 HTTP/CONNECT 프록시, DNS 오염 판정, DoH 복구, ClientHello SNI 분할, 451 세션, IPC/상태 서버, 워치독 |
 | 벤치마크/E2E | `crates/freedns-bench` | 성능(A/A, 처리량), 목 DPI RST, 451, 워치독, Aside 헤드리스 E2E 검증 |
 | 브라우저 확장 | `extension/` | Chromium MV3(`Aside` 기준). PAC 동적 적용, 원본 프록시 백업/복원, 451 감지/서킷브레이커, 상태 팝업 |
-| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바 + Refracted Glass 홈/설정/온보딩, Keychain 비밀번호 저장, LaunchAgent 관리 |
+| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바 + Refracted Glass 홈/설정/온보딩, LaunchAgent 관리 |
 | 빌드 스크립트 | `scripts/build-app.sh` | 릴리스 빌드 및 `.app` 조립/서명 (`--out` / `APP_PATH`로 staging 지원) |
 
 ## 연결 판정·복구 사다리
@@ -26,7 +26,7 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 - **IPC (`ui.sock` / `nm.sock`)**: 실행 디렉터리 `0700`, 소켓 `0600`, `daemon.lock`(`flock`)으로 단일 인스턴스를 보장하고 `LOCAL_PEERTOKEN` + `SecCodeCopySigningInformation` CDHash/번들로 피어를 검증합니다.
 - **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-FreeDNS-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다.
 - **에폭(`boot_id`) + `generation` + `config_revision`**: Split DNS 변화는 `config_revision`만 올려 리스너를 유지하고, `boot_id`로 데몬 재시작과 낡은 응답 역행을 구분합니다.
-- **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며, 외부 프록시 비밀번호는 macOS Keychain(`dev.hyeonm9.freedns.external-proxy`)에 보관합니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
+- **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며(디렉터리 `0700`), 외부 프록시 비밀번호도 이 파일에 함께 보관합니다. Keychain은 사용하지 않습니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
 
 ## 개발·테스트·staging 빌드
 

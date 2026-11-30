@@ -49,7 +49,6 @@ swiftc -O \
   -target arm64-apple-macosx26.0 \
   -framework SwiftUI \
   -framework AppKit \
-  -framework Security \
   "$ROOT_DIR"/macos/FreeDNSApp/*.swift \
   -o "$MACOS_DIR/FreeDNS"
 

@@ -33,7 +33,7 @@ struct MenuPopoverView: View {
                         .foregroundColor(FreeDNSTheme.textPrimary)
                 }
                 Spacer()
-                Toggle("", isOn: Binding(
+                Toggle("FreeDNS 연결", isOn: Binding(
                     get: { client.desiredEnabled },
                     set: { client.toggle($0) }
                 ))
@@ -74,6 +74,16 @@ struct MenuPopoverView: View {
             HairlineDivider()
 
             VStack(spacing: 2) {
+                if !client.reachable {
+                    HoverMenuRow(
+                        title: client.isReconnecting ? "데몬 연결 중..." : "데몬에 다시 연결",
+                        icon: "arrow.clockwise"
+                    ) {
+                        client.reconnectDaemon()
+                    }
+                    .disabled(client.isReconnecting)
+                }
+
                 HoverMenuRow(title: "FreeDNS 창 열기", icon: "macwindow", shortcut: "⌘O") {
                     WindowCoordinator.shared.showMainWindow(client: client, showSettings: false)
                 }
@@ -107,9 +117,10 @@ struct FreeDNSApp: App {
             MenuPopoverView(client: client)
         } label: {
             let state = client.effectiveState
-            let filled = (state == .connected || state == .connecting)
+            let filled = (state == .connected || state == .connecting || state == .extensionDisconnected)
             let badgeDot = (state == .error || state == .extensionDisconnected || state == .connecting)
             Image(nsImage: FreeDNSTheme.menuBarTemplateIcon(filled: filled, badgeDot: badgeDot))
+                .accessibilityLabel(Text("FreeDNS: \(state.label)"))
         }
         .menuBarExtraStyle(.window)
     }

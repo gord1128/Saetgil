@@ -24,7 +24,6 @@ pub struct AppConfig {
     pub external_proxy_url: String,
     pub external_proxy_username: String,
     pub external_proxy_password: String,
-    pub external_proxy_password_in_keychain: bool,
     pub sinkhole_ips: Vec<IpAddr>,
     pub extra_split_suffixes: Vec<String>,
     pub onboarding_done: bool,
@@ -40,7 +39,6 @@ impl Default for AppConfig {
             external_proxy_url: String::new(),
             external_proxy_username: String::new(),
             external_proxy_password: String::new(),
-            external_proxy_password_in_keychain: false,
             sinkhole_ips: Vec::new(),
             extra_split_suffixes: Vec::new(),
             onboarding_done: false,
@@ -93,14 +91,7 @@ pub fn save_config(path: &Path, cfg: &AppConfig) -> io::Result<()> {
         fs::create_dir_all(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
-    let disk_cfg = if cfg.external_proxy_password_in_keychain {
-        let mut redacted = cfg.clone();
-        redacted.external_proxy_password.clear();
-        Some(redacted)
-    } else {
-        None
-    };
-    let json = serde_json::to_vec_pretty(disk_cfg.as_ref().unwrap_or(cfg))
+    let json = serde_json::to_vec_pretty(cfg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
@@ -227,7 +218,6 @@ mod tests {
 
         cfg.external_proxy_url = "https://proxy.example:8443".into();
         cfg.external_proxy_password = "secret".into();
-        cfg.external_proxy_password_in_keychain = true;
         let parsed_tls = cfg.parse_external_proxy(false).unwrap().unwrap();
         assert!(parsed_tls.use_tls && !parsed_tls.is_tailnet && parsed_tls.port == 8443);
 
@@ -236,8 +226,7 @@ mod tests {
         assert_eq!(mode, 0o600);
         let loaded = load_config(&path);
         assert_eq!(loaded.external_proxy_url, cfg.external_proxy_url);
-        assert!(loaded.external_proxy_password.is_empty());
-        assert!(loaded.external_proxy_password_in_keychain);
+        assert_eq!(loaded.external_proxy_password, "secret");
         assert_eq!(loaded.config_version, 1);
 
         let _ = fs::remove_dir_all(&dir);
