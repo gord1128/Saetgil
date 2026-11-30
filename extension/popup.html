@@ -9,28 +9,48 @@
       color-scheme: light dark;
       --bg: #f4f7fc;
       --card: #ffffff;
+      --card-subtle: #edf2fa;
       --text: #161c2a;
-      --muted: #5a6578;
-      --border: rgba(22, 28, 42, 0.10);
-      --accent: #0064ff;
-      --ok: #00b884;
-      --warn: #e58e00;
+      --muted: #4b5565;
+      --border: rgba(22, 28, 42, 0.12);
+      --accent: #005ae0;
+      --accent-hover: #004ec4;
+      --focus-ring: #005ae0;
+      --ok: #007a51;
+      --warn: #9e5400;
+      --warn-bg: rgba(158, 84, 0, 0.08);
+      --warn-border: rgba(158, 84, 0, 0.28);
+      --err: #c62828;
+      --err-bg: rgba(198, 40, 40, 0.08);
+      --err-border: rgba(198, 40, 40, 0.28);
     }
     @media (prefers-color-scheme: dark) {
       :root {
         --bg: #101521;
         --card: #182032;
+        --card-subtle: #1f2940;
         --text: #eef3fc;
-        --muted: #9aa7bd;
-        --border: rgba(255, 255, 255, 0.12);
-        --accent: #388bff;
-        --ok: #1fd19c;
-        --warn: #f5a623;
+        --muted: #a9b6cc;
+        --border: rgba(255, 255, 255, 0.14);
+        --accent: #1668e8;
+        --accent-hover: #0f57cc;
+        --focus-ring: #6ba8ff;
+        --ok: #24d69c;
+        --warn: #ffb32e;
+        --warn-bg: rgba(255, 179, 46, 0.12);
+        --warn-border: rgba(255, 179, 46, 0.34);
+        --err: #ff6b70;
+        --err-bg: rgba(255, 107, 112, 0.12);
+        --err-border: rgba(255, 107, 112, 0.34);
       }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    ::selection {
+      background: var(--accent);
+      color: #ffffff;
+    }
     body {
-      width: 260px;
+      width: 280px;
       padding: 14px;
       font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
       background: var(--bg);
@@ -40,9 +60,24 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       margin-bottom: 10px;
     }
-    .title { font-size: 14px; font-weight: 600; }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .brand-icon {
+      width: 16px;
+      height: 16px;
+      display: block;
+    }
+    h1 {
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.2;
+    }
     .badge {
       display: inline-flex;
       align-items: center;
@@ -55,21 +90,75 @@
       height: 7px;
       border-radius: 50%;
       background: var(--muted);
+      flex-shrink: 0;
     }
     .dot.ok { background: var(--ok); }
     .dot.warn { background: var(--warn); }
-    .card {
+    .dot.err { background: var(--err); }
+    .summary-card {
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 10px 12px;
       margin-bottom: 10px;
     }
+    .summary-card.is-warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+    }
+    .summary-card.is-err {
+      background: var(--err-bg);
+      border-color: var(--err-border);
+    }
+    .summary-text {
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: var(--text);
+    }
+    .summary-card.is-warn .summary-text { color: var(--warn); font-weight: 500; }
+    .summary-card.is-err .summary-text { color: var(--err); font-weight: 500; }
+    .details {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 10px;
+      overflow: hidden;
+    }
+    .details summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+      transition: background-color 150ms ease-out, color 150ms ease-out;
+    }
+    .details summary::-webkit-details-marker { display: none; }
+    .details summary::after {
+      content: "열기";
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .details[open] summary::after {
+      content: "접기";
+    }
+    .details summary:hover {
+      background: var(--card-subtle);
+      color: var(--text);
+    }
+    .details-body {
+      border-top: 1px solid var(--border);
+      padding: 8px 12px;
+    }
     .row {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 4px 0;
+      padding: 3.5px 0;
       font-size: 12px;
     }
     .label { color: var(--muted); }
@@ -78,26 +167,78 @@
       width: 100%;
       border: 0;
       border-radius: 8px;
-      padding: 8px 12px;
-      font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, sans-serif;
-      color: #fff;
+      padding: 8.5px 12px;
+      font: 600 12.5px/1.2 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+      color: #ffffff;
       background: var(--accent);
       cursor: pointer;
+      transition: background-color 150ms ease-out, transform 120ms ease-out, opacity 150ms ease-out;
     }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:active:not(:disabled) { transform: scale(0.985); }
     button:disabled { opacity: 0.6; cursor: default; }
+    button:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+    .feedback {
+      min-height: 16px;
+      margin-top: 7px;
+      text-align: center;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .feedback.ok { color: var(--ok); }
+    .feedback.warn { color: var(--warn); }
+    .feedback.err { color: var(--err); }
+    @media (prefers-reduced-motion: reduce) {
+      .details summary,
+      button {
+        transition: none;
+      }
+    }
   </style>
 </head>
 <body>
-  <div class="header">
-    <span class="title">FreeDNS</span>
-    <span class="badge"><span id="dot" class="dot"></span><span id="status-text">확인 중</span></span>
-  </div>
-  <div class="card">
-    <div class="row"><span class="label">네이티브 호스트</span><span id="nm-text" class="value">-</span></div>
-    <div class="row"><span class="label">상태 포트</span><span id="port-text" class="value">-</span></div>
-    <div class="row"><span class="label">우회 예외</span><span id="bypass-text" class="value">-</span></div>
-  </div>
-  <button id="sync-btn" type="button">지금 다시 동기화</button>
+  <main>
+    <header class="header">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <defs>
+            <linearGradient id="fd-shield" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#0e7cff"/>
+              <stop offset="100%" stop-color="#0052d6"/>
+            </linearGradient>
+          </defs>
+          <path d="M12 2.2L20.2 5.6V12.2C20.2 17 16.2 20.4 12 21.8C7.8 20.4 3.8 17 3.8 12.2V5.6L12 2.2Z" fill="url(#fd-shield)"/>
+          <path d="M8.2 12.4L10.9 15.1L16 9.7" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <h1>FreeDNS</h1>
+      </div>
+      <span class="badge" aria-live="polite">
+        <span id="dot" class="dot" aria-hidden="true"></span>
+        <span id="status-text">확인 중</span>
+      </span>
+    </header>
+
+    <section id="summary-card" class="summary-card" aria-live="polite">
+      <p id="summary-text" class="summary-text">연결 상태를 확인하고 있습니다.</p>
+    </section>
+
+    <details class="details">
+      <summary>연결 상세</summary>
+      <div class="details-body">
+        <div class="row"><span class="label">네이티브 호스트</span><span id="nm-text" class="value">-</span></div>
+        <div class="row"><span class="label">상태 포트</span><span id="port-text" class="value">-</span></div>
+        <div class="row"><span class="label">우회 예외</span><span id="bypass-text" class="value">-</span></div>
+      </div>
+    </details>
+
+    <button id="sync-btn" type="button">지금 다시 동기화</button>
+    <p id="sync-feedback" class="feedback" aria-live="polite"></p>
+  </main>
   <script src="popup.js"></script>
 </body>
 </html>

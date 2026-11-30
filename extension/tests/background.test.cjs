@@ -30,6 +30,11 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     },
   };
   const runtime = { connectNative: () => native, onInstalled: event(), onStartup: event(), onMessage: event() };
+  const badgeHistory = [];
+  const action = {
+    setBadgeText(details) { badgeHistory.push({ text: details?.text }); },
+    setBadgeBackgroundColor(details) { badgeHistory.push({ color: details?.color }); },
+  };
   const mutations = [];
   const webRequest = { onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
   const tabs = { onRemoved: event(), reload: async () => { reloadCount++; } };
@@ -39,6 +44,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     URL,
     chrome: {
       runtime,
+      action,
       storage: {
         local: {
           get(keys, cb) {
@@ -119,6 +125,18 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     mutations,
     messages,
     sentPayloads,
+    badgeHistory,
+    getStatus: () => {
+      let reply = null;
+      runtime.onMessage.fire({ type: 'freedns_status' }, {}, (resp) => {
+        reply = resp;
+      });
+      return reply;
+    },
+    fireProxyChange: (nextLevel) => {
+      levelOfControl = nextLevel;
+      vm.runInContext(`chrome.proxy.settings.onChange`, context).fire({ levelOfControl: nextLevel });
+    },
     expireNativeRequests() {
       for (const [id, { fn, delay }] of timers) {
         if (delay !== 3000) continue;
@@ -365,4 +383,24 @@ test('fresh worker restores status_token and boot_id from chrome.storage.session
   });
   await ext.sync();
   assert.match(ext.value()?.pacScript.data ?? '', /:60888;/);
+});
+
+test('proxy conflict and daemon reachability are reported in status and badge', async () => {
+  const ext = boot({ respond: () => on(60501) });
+  await ext.sync();
+  let st = ext.getStatus();
+  assert.equal(st.active, true);
+  assert.equal(st.daemonReachable, true);
+  assert.equal(st.proxyConflict, false);
+  assert.equal(ext.badgeHistory.some((b) => b.text === 'ON'), true);
+
+  ext.fireProxyChange('controlled_by_other_extensions');
+  st = ext.getStatus();
+  assert.equal(st.active, false);
+  assert.equal(st.proxyConflict, true);
+  assert.equal(ext.badgeHistory[ext.badgeHistory.length - 2]?.text, '!');
+
+  await ext.state(null);
+  st = ext.getStatus();
+  assert.equal(st.daemonReachable, false);
 });

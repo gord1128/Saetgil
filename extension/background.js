@@ -15,6 +15,8 @@ let lastDisconnectSync = Promise.resolve();
 let stateApplyChain = Promise.resolve();
 let nativeRevision = 0;
 let nativeState;
+let proxyConflict = false;
+let daemonReachable = false;
 
 let nmPort = null;
 let nmReconnectTimer = null;
@@ -102,6 +104,22 @@ function loadSavedUserProxy() {
   });
 }
 
+function updateActionBadge() {
+  const action = globalThis.chrome?.action;
+  if (!action || typeof action.setBadgeText !== "function") return;
+  try {
+    if (proxyConflict) {
+      action.setBadgeText({ text: "!" });
+      action.setBadgeBackgroundColor?.({ color: "#d97706" });
+    } else if (appliedPac) {
+      action.setBadgeText({ text: "ON" });
+      action.setBadgeBackgroundColor?.({ color: "#007a51" });
+    } else {
+      action.setBadgeText({ text: "" });
+    }
+  } catch {}
+}
+
 function backupUserProxyIfNeeded() {
   if (appliedPac) return Promise.resolve();
   if (typeof chrome.proxy?.settings?.get !== "function") return Promise.resolve();
@@ -109,6 +127,15 @@ function backupUserProxyIfNeeded() {
     chrome.proxy.settings.get({ incognito: false }, (details) => {
       void chrome.runtime.lastError;
       const val = details?.value;
+      if (
+        details &&
+        (details.levelOfControl === "controlled_by_other_extensions" ||
+          details.levelOfControl === "not_controllable")
+      ) {
+        proxyConflict = true;
+      } else if (details) {
+        proxyConflict = false;
+      }
       if (
         details &&
         details.levelOfControl !== "controlled_by_this_extension" &&
@@ -221,6 +248,7 @@ function ensureNmPort() {
           persistSessionState();
         }
         nativeState = msg.event === "offline" ? null : msg;
+        daemonReachable = msg.event === "state";
         applyState(nativeState, lastStatusPort);
         if (wasUnavailable && nativeState) sendNmRequest({ cmd: "ext_ping" });
         return;
@@ -329,6 +357,11 @@ async function fetchStatus() {
 
 function applyState(body, statusPort) {
   stateApplyChain = stateApplyChain.catch(() => {}).then(async () => {
+    if (body && typeof body.enabled === "boolean") {
+      daemonReachable = true;
+    } else if (!body) {
+      daemonReachable = false;
+    }
     if (body?.enabled && Number.isInteger(body.proxy_port) && body.proxy_port > 0 && body.proxy_port <= 65535) {
       const incomingBootId = typeof body.boot_id === "string" && body.boot_id.length > 0 ? body.boot_id : null;
       if (
@@ -338,6 +371,7 @@ function applyState(body, statusPort) {
         typeof body.generation === "number" &&
         body.generation < lastGeneration
       ) {
+        updateActionBadge();
         return {
           enabled: true,
           proxy_port: body.proxy_port,
@@ -356,12 +390,14 @@ function applyState(body, statusPort) {
       }
       if (unchanged || await setPac(data)) {
         appliedPac = data;
+        proxyConflict = false;
         lastGeneration = body.generation;
         if (incomingBootId && lastBootId !== incomingBootId) {
           lastBootId = incomingBootId;
           persistSessionState();
         }
         lastBypassSuffixes = suffixes;
+        updateActionBadge();
         return body;
       }
     }
@@ -369,6 +405,7 @@ function applyState(body, statusPort) {
       appliedPac = await clearProxy() ? null : undefined;
     }
     lastBypassSuffixes = [];
+    updateActionBadge();
     return { enabled: false, proxy_port: 0 };
   });
   return stateApplyChain;
@@ -379,8 +416,10 @@ async function syncHttpStatus(revision) {
   // An in-flight HTTP response cannot override a newer native event.
   if (revision !== nativeRevision) return stateApplyChain;
   if (!res) {
+    daemonReachable = false;
     return applyState(null, lastStatusPort);
   }
+  daemonReachable = true;
   lastStatusPort = res.statusPort;
   persistSessionState();
   return applyState(res.body, res.statusPort);
@@ -391,11 +430,17 @@ async function syncStatusImpl() {
   if (hydrate) await hydrate;
   const revision = nativeRevision;
   const ping = sendNmRequest({ cmd: "ext_ping" });
-  if (nativeState === null) return applyState(null, lastStatusPort);
+  if (nativeState === null) {
+    daemonReachable = false;
+    return applyState(null, lastStatusPort);
+  }
   if (nativeState) {
     const reply = await ping;
     if (revision !== nativeRevision) return stateApplyChain;
-    if (reply?.ok) return applyState(nativeState, lastStatusPort);
+    if (reply?.ok) {
+      daemonReachable = true;
+      return applyState(nativeState, lastStatusPort);
+    }
     nativeState = undefined;
   }
   return syncHttpStatus(revision);
@@ -564,6 +609,11 @@ if (chrome.proxy?.settings?.onChange?.addListener) {
     ) {
       appliedPac = null;
       lastGeneration = 0;
+      proxyConflict = true;
+      updateActionBadge();
+    } else if (details?.levelOfControl === "controlled_by_this_extension") {
+      proxyConflict = false;
+      updateActionBadge();
     }
   });
 }
@@ -603,6 +653,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       bootId: lastBootId,
       nmConnected: Boolean(nmPort),
       bypassCount: lastBypassSuffixes.length,
+      proxyConflict,
+      daemonReachable,
     });
     return false;
   }
