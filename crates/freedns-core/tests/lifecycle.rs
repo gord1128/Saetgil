@@ -282,3 +282,59 @@ fn corrupt_config_backs_up_and_starts_disabled() {
     assert_eq!(st["enabled"], false);
     assert!(cfg_path.with_extension("json.corrupt").exists());
 }
+
+#[test]
+fn test_proxy_with_inline_config_does_not_overwrite_saved_config() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let _d = home.daemon(&[]);
+
+    let saved = home.ctl_args(&[
+        "--json",
+        r#"{"cmd":"set_config","config":{"external_proxy_enabled":true,"external_proxy_url":"https://saved-proxy.example:8443","external_proxy_username":"saved-user"}}"#,
+    ]);
+    assert_eq!(saved["ok"], true);
+
+    let run_raw = |json: &str| -> (bool, Value) {
+        let out = Command::new(BIN)
+            .arg("ctl")
+            .args(["--json", json])
+            .arg("--run-dir")
+            .arg(home.run_dir())
+            .output()
+            .unwrap();
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.success(), val)
+    };
+
+    let (ok_status, tp) = run_raw(
+        r#"{"cmd":"test_proxy","config":{"external_proxy_enabled":true,"external_proxy_url":"http://public-plain.example:8080","external_proxy_username":"draft-user"}}"#,
+    );
+    assert!(!ok_status);
+    assert_eq!(tp["ok"], false);
+    assert!(
+        tp["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("public external proxy requires https://"),
+        "expected validation error for inline draft config, got: {tp:?}"
+    );
+
+    let after = home.ctl("get_config");
+    assert_eq!(after["ok"], true);
+    assert_eq!(
+        after["config"]["external_proxy_url"],
+        "https://saved-proxy.example:8443"
+    );
+    assert_eq!(after["config"]["external_proxy_username"], "saved-user");
+
+    let (ok_empty, tp_empty) = run_raw(
+        r#"{"cmd":"test_proxy","config":{"external_proxy_enabled":true,"external_proxy_url":""}}"#,
+    );
+    assert!(!ok_empty);
+    assert_eq!(tp_empty["ok"], false);
+    assert_eq!(
+        home.ctl("get_config")["config"]["external_proxy_url"],
+        "https://saved-proxy.example:8443"
+    );
+}

@@ -418,12 +418,16 @@ async fn handle_ipc_line(
                 let st = guard.status();
                 let allow_lb = guard.proxy_config.allow_test_loopback;
                 let doh = guard.proxy_config.doh.clone();
-                let parsed = guard
-                    .proxy_config
-                    .app_config
-                    .read()
-                    .unwrap()
-                    .parse_external_proxy(allow_lb);
+                let parsed = if let Some(draft_cfg) = req.config.as_ref() {
+                    draft_cfg.parse_external_proxy(allow_lb)
+                } else {
+                    guard
+                        .proxy_config
+                        .app_config
+                        .read()
+                        .unwrap()
+                        .parse_external_proxy(allow_lb)
+                };
                 (st, parsed, doh, allow_lb)
             };
             let resp = match parsed {
