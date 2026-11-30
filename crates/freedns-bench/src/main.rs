@@ -311,8 +311,7 @@ fn run_ctl(bin: &Path, run_dir: &Path, cmd: &str) -> io::Result<CtlReply> {
         .arg(cmd)
         .output()?;
     if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             format!("ctl {cmd} failed: {}", String::from_utf8_lossy(&out.stderr)),
         ));
     }
@@ -1916,8 +1915,7 @@ async fn curl_wan_timing(proxy_port: Option<u16>, url: &str) -> io::Result<(u16,
         cmd.arg(&url);
         let out = cmd.output()?;
         if !out.status.success() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 format!("curl failed: {}", String::from_utf8_lossy(&out.stderr)),
             ));
         }
@@ -1936,7 +1934,7 @@ async fn curl_wan_timing(proxy_port: Option<u16>, url: &str) -> io::Result<(u16,
         Ok((code, ver, ttfb_ms, total_ms))
     })
     .await
-    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+    .map_err(io::Error::other)?
 }
 
 async fn curl_wan_download(proxy_port: Option<u16>, url: &str) -> io::Result<(u16, u64, f64)> {
@@ -1958,8 +1956,7 @@ async fn curl_wan_download(proxy_port: Option<u16>, url: &str) -> io::Result<(u1
         cmd.arg(&url);
         let out = cmd.output()?;
         if !out.status.success() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 format!("curl download failed: {}", String::from_utf8_lossy(&out.stderr)),
             ));
         }
@@ -1977,7 +1974,7 @@ async fn curl_wan_download(proxy_port: Option<u16>, url: &str) -> io::Result<(u1
         Ok((code, bytes, secs))
     })
     .await
-    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+    .map_err(io::Error::other)?
 }
 
 async fn cdp_new_tab_info(cdp_port: u16, url: &str) -> io::Result<(String, String)> {
@@ -2116,8 +2113,7 @@ async fn cdp_eval_navigation_timing(cdp_port: u16, ws_path: &str) -> io::Result<
     }
     let hdr_str = String::from_utf8_lossy(&hdr);
     if !hdr_str.starts_with("HTTP/1.1 101") {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             format!("ws upgrade failed: {hdr_str}"),
         ));
     }

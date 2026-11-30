@@ -207,9 +207,11 @@ mod tests {
     fn test_config_0600_and_validation() {
         let dir = std::env::temp_dir().join(format!("freedns-cfg-test-{}", std::process::id()));
         let path = dir.join("config.json");
-        let mut cfg = AppConfig::default();
-        cfg.external_proxy_enabled = true;
-        cfg.external_proxy_url = "http://public-proxy.example:8080".into();
+        let mut cfg = AppConfig {
+            external_proxy_enabled: true,
+            external_proxy_url: "http://public-proxy.example:8080".into(),
+            ..Default::default()
+        };
         assert!(cfg.parse_external_proxy(false).is_err());
 
         cfg.external_proxy_url = "http://exit-peer.tail38cc57.ts.net:8080".into();

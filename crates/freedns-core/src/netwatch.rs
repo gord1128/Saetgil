@@ -120,6 +120,7 @@ pub fn detect_tailscale_exit_node() -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_netwatch(
     split_suffixes: Arc<RwLock<Vec<String>>>,
     cli_split_suffixes: Arc<Vec<String>>,
@@ -240,6 +241,7 @@ pub fn spawn_netwatch(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn refresh_network_state(
     split_suffixes: &Arc<RwLock<Vec<String>>>,
     cli_split_suffixes: &[String],

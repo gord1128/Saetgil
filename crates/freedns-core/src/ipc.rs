@@ -296,12 +296,12 @@ pub fn verify_peer(
         )
     };
     if token_data.is_null() {
-        return Err(io::Error::new(io::ErrorKind::Other, "CFDataCreate failed"));
+        return Err(io::Error::other("CFDataCreate failed"));
     }
     let _token_guard = CfGuard(token_data);
 
-    let key = unsafe { kSecGuestAttributeAudit } as *const c_void;
-    let val = token_data as *const c_void;
+    let key = unsafe { kSecGuestAttributeAudit };
+    let val = token_data;
     let attrs = unsafe {
         CFDictionaryCreate(
             kCFAllocatorDefault,
@@ -313,10 +313,7 @@ pub fn verify_peer(
         )
     };
     if attrs.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "CFDictionaryCreate failed",
-        ));
+        return Err(io::Error::other("CFDictionaryCreate failed"));
     }
     let _attrs_guard = CfGuard(attrs);
 
@@ -379,6 +376,7 @@ pub fn acquire_daemon_lock(run_dir: &Path) -> io::Result<fs::File> {
     let lock_path = run_dir.join("daemon.lock");
     let file = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)

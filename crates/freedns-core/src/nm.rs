@@ -178,7 +178,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
         Ok(())
     })
     .await
-    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    .map_err(io::Error::other)?;
 
     sub_task.abort();
     res

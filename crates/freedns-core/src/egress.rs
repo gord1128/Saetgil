@@ -65,7 +65,7 @@ fn record_circuit_failure() {
 
 pub enum ExitStream {
     Plain(TcpStream),
-    Tls(TlsStream<TcpStream>),
+    Tls(Box<TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for ExitStream {
@@ -206,7 +206,7 @@ async fn connect_exit_transport(
     .await
     .map_err(|_| "external proxy TLS handshake timeout".to_string())?
     .map_err(|e| format!("external proxy TLS error: {e}"))?;
-    Ok(ExitStream::Tls(tls))
+    Ok(ExitStream::Tls(Box::new(tls)))
 }
 
 /// Opens a Stage-2 external exit tunnel using an IP-literal CONNECT (preventing proxy-side SSRF).

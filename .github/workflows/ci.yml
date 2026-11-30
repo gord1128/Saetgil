@@ -15,8 +15,12 @@ jobs:
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Run extension tests
         run: node --test extension/tests/background.test.cjs
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run Rust workspace tests
         run: cargo test --locked --workspace -- --skip test_live_ip_literal_doh_lookup
       - name: Check diff whitespace
