@@ -1,6 +1,6 @@
 use crate::config::ParsedExternalProxy;
 use crate::doh::DohClient;
-use crate::guard::is_disallowed_public_dest_ip;
+use crate::guard::{is_disallowed_public_dest_ip, is_tailnet_ip};
 use crate::metrics::SessionMetrics;
 use crate::proxy::connect_happy_eyeballs_addrs;
 use base64::Engine;
@@ -136,34 +136,54 @@ async fn resolve_proxy_addrs(
         return Ok(vec![SocketAddr::new(ip, proxy.port)]);
     }
 
-    let sys_addrs: Vec<SocketAddr> = match lookup_host((proxy.host.as_str(), proxy.port)).await {
-        Ok(addrs) => addrs.collect(),
-        Err(err) => {
-            if proxy.is_tailnet {
+    if proxy.is_tailnet {
+        let lookup = tokio::time::timeout(Duration::from_secs(5), lookup_host((proxy.host.as_str(), proxy.port)));
+        let sys_addrs: Vec<SocketAddr> = match lookup.await {
+            Ok(Ok(addrs)) => addrs.collect(),
+            Ok(Err(err)) => {
                 metrics.exit_unreachable.fetch_add(1, Ordering::Relaxed);
                 return Err(err.to_string());
             }
-            Vec::new()
+            Err(_) => {
+                metrics.exit_unreachable.fetch_add(1, Ordering::Relaxed);
+                return Err("external proxy host lookup timeout".into());
+            }
+        };
+        if proxy.use_tls {
+            // WebPKI authenticates an https proxy wherever it resolved (e.g. Tailscale Funnel).
+            return Ok(sys_addrs);
         }
-    };
-
-    if proxy.is_tailnet {
-        return Ok(sys_addrs);
+        // Plain-http credentials are only acceptable inside the tailnet: a ts.net name that
+        // resolved anywhere else (MagicDNS down, a public resolver answering) must not get them.
+        let tailnet: Vec<SocketAddr> = sys_addrs
+            .into_iter()
+            .filter(|a| is_tailnet_ip(a.ip()) || (allow_test_loopback && a.ip().is_loopback()))
+            .collect();
+        if tailnet.is_empty() {
+            metrics.exit_unreachable.fetch_add(1, Ordering::Relaxed);
+            return Err("tailnet proxy host did not resolve to a tailnet address".into());
+        }
+        return Ok(tailnet);
     }
 
-    let usable: Vec<SocketAddr> = sys_addrs
-        .into_iter()
-        .filter(|a| (allow_test_loopback && a.ip().is_loopback()) || !is_disallowed_public_dest_ip(a.ip()))
-        .collect();
-    if !usable.is_empty() {
-        return Ok(usable);
+    let usable = |ip: IpAddr| (allow_test_loopback && ip.is_loopback()) || !is_disallowed_public_dest_ip(ip);
+    // The exit exists because system DNS here is not trusted: a poisoned public warning IP
+    // looks usable, so ask DoH first and fall back to the system answer only without it.
+    if let Ok(ips) = doh.lookup_public_ips(&proxy.host).await {
+        let addrs: Vec<SocketAddr> = ips
+            .into_iter()
+            .filter(|ip| usable(*ip))
+            .map(|ip| SocketAddr::new(ip, proxy.port))
+            .collect();
+        if !addrs.is_empty() {
+            return Ok(addrs);
+        }
     }
-
-    let doh_ips = doh.lookup_public_ips(&proxy.host).await?;
-    let addrs: Vec<SocketAddr> = doh_ips
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, proxy.port))
-        .collect();
+    let sys = tokio::time::timeout(Duration::from_secs(5), lookup_host((proxy.host.as_str(), proxy.port)))
+        .await
+        .map_err(|_| "external proxy host lookup timeout".to_string())?
+        .map_err(|e| e.to_string())?;
+    let addrs: Vec<SocketAddr> = sys.filter(|a| usable(a.ip())).collect();
     if addrs.is_empty() {
         Err("external proxy host resolved to no usable addresses".into())
     } else {
@@ -247,6 +267,20 @@ async fn open_exit_tunnel_inner(
     allow_test_loopback: bool,
 ) -> Result<ExitStream, String> {
     let mut stream = connect_exit_transport(proxy, metrics, doh, allow_test_loopback).await?;
+    let status_line = send_connect(&mut stream, target_ip, target_port, proxy).await?;
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return Err(format!("external proxy rejected CONNECT: {status_line}"));
+    }
+    Ok(stream)
+}
+
+/// Sends an IP-literal CONNECT (with Basic auth when configured) and returns the status line.
+async fn send_connect(
+    stream: &mut ExitStream,
+    target_ip: IpAddr,
+    target_port: u16,
+    proxy: &ParsedExternalProxy,
+) -> Result<String, String> {
     let authority = match target_ip {
         IpAddr::V4(v4) => format!("{v4}:{target_port}"),
         IpAddr::V6(v6) => format!("[{v6}]:{target_port}"),
@@ -290,13 +324,23 @@ async fn open_exit_tunnel_inner(
     }
 
     let head = String::from_utf8_lossy(&resp_buf);
-    let status_line = head.lines().next().unwrap_or("");
-    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
-        return Err(format!("external proxy rejected CONNECT: {status_line}"));
-    }
-
-    Ok(stream)
+    Ok(head.lines().next().unwrap_or("").to_string())
 }
+
+/// What a CONNECT probe's status says about the proxy itself.
+fn classify_probe_status(status_line: &str) -> Result<&'static str, String> {
+    let code = status_line.split_whitespace().nth(1).unwrap_or("");
+    match code {
+        "200" => Ok("연결 성공"),
+        "407" => Err("external proxy rejected CONNECT: 407 (check username/password)".into()),
+        // A proxy that refuses to reach the probe target still accepted our credentials.
+        "403" | "500" | "502" | "503" | "504" => Ok("인증 통과 (시험 대상 연결은 프록시가 거부)"),
+        _ => Err(format!("external proxy rejected CONNECT: {status_line} (not an HTTP CONNECT proxy?)")),
+    }
+}
+
+/// Probe target: a public anycast address any exit can reach without DNS.
+const PROBE_TARGET: (IpAddr, u16) = (IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443);
 
 pub async fn test_external_proxy(
     proxy: &ParsedExternalProxy,
@@ -305,10 +349,13 @@ pub async fn test_external_proxy(
     allow_test_loopback: bool,
 ) -> Result<String, String> {
     let started = Instant::now();
-    let _stream = connect_exit_transport(proxy, metrics, doh, allow_test_loopback).await?;
+    // TCP/TLS alone proves nothing about credentials or CONNECT support: send a real CONNECT.
+    let mut stream = connect_exit_transport(proxy, metrics, doh, allow_test_loopback).await?;
+    let status_line = send_connect(&mut stream, PROBE_TARGET.0, PROBE_TARGET.1, proxy).await?;
+    let verdict = classify_probe_status(&status_line)?;
     reset_circuit_breaker();
     let ms = started.elapsed().as_millis();
-    Ok(format!("연결 성공 ({ms}ms)"))
+    Ok(format!("{verdict} ({ms}ms)"))
 }
 
 #[cfg(test)]
@@ -379,6 +426,16 @@ mod tests {
         assert!(err.contains("407"));
         reset_circuit_breaker();
         let _ = server.await;
+    }
+
+    #[test]
+    fn probe_status_separates_auth_from_target_policy() {
+        assert!(classify_probe_status("HTTP/1.1 200 Connection established").is_ok());
+        assert!(classify_probe_status("HTTP/1.1 502 Bad Gateway").is_ok());
+        assert!(classify_probe_status("HTTP/1.0 500 Unable to connect").is_ok());
+        assert!(classify_probe_status("HTTP/1.1 407 Proxy Authentication Required").unwrap_err().contains("407"));
+        assert!(classify_probe_status("HTTP/1.1 405 Method Not Allowed").is_err());
+        assert!(classify_probe_status("HTTP/1.1 400 Bad Request").is_err());
     }
 
     #[tokio::test]
