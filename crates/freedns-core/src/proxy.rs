@@ -62,7 +62,7 @@ impl ProxyConfig {
         out
     }
 
-    fn parsed_external_proxy(&self) -> Option<ParsedExternalProxy> {
+    pub fn parsed_external_proxy(&self) -> Option<ParsedExternalProxy> {
         self.app_config
             .read()
             .unwrap()
@@ -373,11 +373,14 @@ async fn handle_inner(
         }
     };
     // A public hostname must not reach private space (blocks LNA bypass via e.g. *.nip.io).
-    // An all-private answer is treated as DNS poisoning and gets one DoH retry when recovery is on,
-    // except a 0.0.0.0/:: answer, which is the user's own DNS blocklist (ad/tracker blocking).
+    // An all-private or sinkhole answer is treated as DNS poisoning and gets one DoH retry when
+    // recovery is on, except a 0.0.0.0/:: answer, which is the user's own DNS blocklist.
     if !excluded {
-        if addrs.iter().any(|a| config.is_allowed_dest(a.ip())) {
-            addrs.retain(|a| config.is_allowed_dest(a.ip()));
+        // Sinkhole IPs only mean something to recovery; with it off, match CONNECT and use them.
+        let sinkholes = if config.auto_recover() { config.sinkhole_ips() } else { Vec::new() };
+        let usable = |ip: IpAddr| config.is_allowed_dest(ip) && !sinkholes.contains(&ip);
+        if addrs.iter().any(|a| usable(a.ip())) {
+            addrs.retain(|a| usable(a.ip()));
         } else {
             let t0 = Instant::now();
             let sys_ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
@@ -648,6 +651,7 @@ async fn handle_connect(
     }
 
     // CleanPublic: Stage-0 Happy Eyeballs direct connect
+    let connect_started = Instant::now();
     let connect_res = connect_happy_eyeballs_addrs_detailed(sys_addrs).await;
     match connect_res {
         Ok((upstream, connected_addr)) => {
@@ -730,6 +734,9 @@ async fn handle_connect(
                     }
                 }
                 config.record_recovery(&host, "refused", "fail", t0);
+            } else {
+                // Timeouts (silently dropped SYNs) get no recovery yet; logged to judge Stage-2.
+                config.record_recovery(&host, "connect_fail", "fail", connect_started);
             }
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -984,6 +991,23 @@ async fn probe_first_bytes<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Option<usize> {
     stream.write_all(payload).await.ok()?;
     stream.flush().await.ok()?;
+    read_first_bytes(stream, buf).await
+}
+
+/// Like `probe_first_bytes`, but sends the ClientHello split across two TLS records when it can.
+async fn probe_first_bytes_split<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    hello: &[u8],
+    buf: &mut [u8],
+) -> Option<usize> {
+    let Some((rec1, rec2)) = split_client_hello_records(hello) else {
+        return probe_first_bytes(stream, hello, buf).await;
+    };
+    write_split_records(stream, &rec1, &rec2).await.ok()?;
+    read_first_bytes(stream, buf).await
+}
+
+async fn read_first_bytes<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> Option<usize> {
     match tokio::time::timeout(SPLIT_RESPONSE_TIMEOUT, stream.read(buf)).await {
         Ok(Ok(n)) if n > 0 => Some(n),
         _ => None,
@@ -1086,14 +1110,18 @@ async fn try_recover_after_rst(
         }
     }
 
-    // 2. The IP itself may be blocked: retry on a DoH-resolved address.
+    // 2. The IP itself may be blocked (or was an ISP warning server): retry on a DoH-resolved
+    //    address. Korean blocking often pairs DNS answers with SNI DPI, so send the split form.
+    let mut doh_ip = None;
     if !already_recovered_via_doh {
         let prev_ips = vec![connected_addr.ip()];
         if let Some(new_addrs) =
             query_doh_new_addrs(&host, connected_addr.port(), &prev_ips, &config).await
         {
-            if let Ok((mut upstream2, _)) = connect_happy_eyeballs_addrs(new_addrs).await {
-                if let Some(n) = probe_first_bytes(&mut upstream2, &tee_buf, &mut ubuf).await {
+            doh_ip = new_addrs.first().map(|a| a.ip());
+            if let Ok((mut upstream2, connected2)) = connect_happy_eyeballs_addrs(new_addrs).await {
+                doh_ip = Some(connected2.ip());
+                if let Some(n) = probe_first_bytes_split(&mut upstream2, &tee_buf, &mut ubuf).await {
                     config.metrics.doh_recover_ok.fetch_add(1, Ordering::Relaxed);
                     config
                         .metrics
@@ -1116,10 +1144,11 @@ async fn try_recover_after_rst(
         }
     }
 
-    // 3. Stage-2 external exit, when configured.
+    // 3. Stage-2 external exit, when configured. Prefer the DoH address: the original one may
+    //    be the ISP's warning server.
     if let Some(ext_proxy) = config.parsed_external_proxy() {
         match open_exit_tunnel(
-            connected_addr.ip(),
+            doh_ip.unwrap_or(connected_addr.ip()),
             connected_addr.port(),
             &ext_proxy,
             &config.metrics,
@@ -1322,8 +1351,9 @@ async fn connect_happy_eyeballs_addrs_detailed(
     let mut in_flight = 1usize;
     let mut next_attempt_at = tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY;
 
-    let mut all_refused_no_timeout = true;
-    let mut saw_error = false;
+    // Err(true) only when every attempt that says anything about blocking was refused.
+    let mut saw_refused = false;
+    let mut saw_other_error = false;
 
     while in_flight > 0 || next_idx < candidates.len() {
         tokio::select! {
@@ -1338,9 +1368,14 @@ async fn connect_happy_eyeballs_addrs_detailed(
                         return Ok((stream, addr));
                     }
                     Err(kind) => {
-                        saw_error = true;
-                        if kind != io::ErrorKind::ConnectionRefused {
-                            all_refused_no_timeout = false;
+                        match kind {
+                            io::ErrorKind::ConnectionRefused => saw_refused = true,
+                            // An address family this network cannot route (IPv6 on an IPv4-only
+                            // Wi-Fi) says nothing about blocking; keep Rule 3 for the rest.
+                            io::ErrorKind::NetworkUnreachable
+                            | io::ErrorKind::HostUnreachable
+                            | io::ErrorKind::AddrNotAvailable => {}
+                            _ => saw_other_error = true,
                         }
                         // RFC 8305 §5: immediately advance to the next candidate on failure.
                         if next_idx < candidates.len() {
@@ -1360,7 +1395,7 @@ async fn connect_happy_eyeballs_addrs_detailed(
             }
         }
     }
-    Err(saw_error && all_refused_no_timeout)
+    Err(saw_refused && !saw_other_error)
 }
 
 #[cfg(test)]

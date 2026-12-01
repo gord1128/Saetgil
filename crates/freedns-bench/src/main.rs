@@ -320,6 +320,20 @@ fn run_ctl(bin: &Path, run_dir: &Path, cmd: &str) -> io::Result<CtlReply> {
     serde_json::from_slice(&out.stdout).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Reads the status port a daemon started with `--status-port 0` wrote to its run dir.
+async fn wait_for_status_port_file(path: &Path) -> io::Result<u16> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(port) = fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok()) {
+            return Ok(port);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "status.port was not written"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_for_status(status_port: u16) -> io::Result<StatusReply> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -874,71 +888,97 @@ async fn start_mock_dpi_server(
     let split_c = split_accepted.clone();
 
     let handle = tokio::spawn(async move {
-        let needle = sni.as_bytes();
-        loop {
-            let Ok((mut s, _)) = listener.accept().await else {
-                break;
-            };
-            let split_c = split_c.clone();
-            tokio::spawn(async move {
-                let mut first_chunk = vec![0u8; 4096];
-                let read = if mode == DpiMode::RstIdleClose {
-                    match tokio::time::timeout(Duration::from_millis(300), s.read(&mut first_chunk)).await {
-                        Ok(r) => r,
-                        Err(_) => return, // idle: close the socket
-                    }
-                } else {
-                    s.read(&mut first_chunk).await
-                };
-                let Ok(n1) = read else {
-                    return;
-                };
-                if n1 == 0 {
-                    return;
-                }
-                first_chunk.truncate(n1);
-
-                // Unsplit ClientHello -> full SNI visible in first read -> DPI injects TCP RST!
-                if first_chunk.windows(needle.len()).any(|w| w == needle) {
-                    if mode == DpiMode::Blackhole {
-                        // Swallow the handshake and never answer, holding the socket open.
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        drop(s);
-                    } else {
-                        send_tcp_rst(s);
-                    }
-                    return;
-                }
-
-                // Split ClientHello -> verify second TLS 0x16 record arrives separately
-                let mut second_chunk = vec![0u8; 4096];
-                let Ok(Ok(n2)) = tokio::time::timeout(Duration::from_secs(2), s.read(&mut second_chunk)).await else {
-                    return;
-                };
-                if n2 == 0 {
-                    return;
-                }
-                second_chunk.truncate(n2);
-
-                if first_chunk.len() > 5
-                    && second_chunk.len() > 5
-                    && first_chunk[0] == 0x16
-                    && second_chunk[0] == 0x16
-                {
-                    let mut reassembled = first_chunk[5..].to_vec();
-                    reassembled.extend_from_slice(&second_chunk[5..]);
-                    if reassembled.windows(needle.len()).any(|w| w == needle) {
-                        split_c.fetch_add(1, Ordering::Relaxed);
-                        let mut reply = vec![0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
-                        reply.extend_from_slice(b"OK-SPLIT");
-                        let _ = s.write_all(&reply).await;
-                        let _ = s.flush().await;
-                    }
-                }
-            });
+        while let Ok((s, _)) = listener.accept().await {
+            tokio::spawn(serve_mock_dpi_conn(s, sni.as_bytes(), mode, split_c.clone()));
         }
     });
     Ok((port, split_accepted, handle))
+}
+
+async fn serve_mock_dpi_conn(mut s: TcpStream, needle: &'static [u8], mode: DpiMode, split_c: Arc<AtomicU64>) {
+    let mut first_chunk = vec![0u8; 4096];
+    let read = if mode == DpiMode::RstIdleClose {
+        match tokio::time::timeout(Duration::from_millis(300), s.read(&mut first_chunk)).await {
+            Ok(r) => r,
+            Err(_) => return, // idle: close the socket
+        }
+    } else {
+        s.read(&mut first_chunk).await
+    };
+    let Ok(n1) = read else {
+        return;
+    };
+    if n1 == 0 {
+        return;
+    }
+    first_chunk.truncate(n1);
+
+    // Unsplit ClientHello -> full SNI visible in first read -> DPI injects TCP RST!
+    if first_chunk.windows(needle.len()).any(|w| w == needle) {
+        if mode == DpiMode::Blackhole {
+            // Swallow the handshake and never answer, holding the socket open.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(s);
+        } else {
+            send_tcp_rst(s);
+        }
+        return;
+    }
+
+    // Split ClientHello -> verify second TLS 0x16 record arrives separately
+    let mut second_chunk = vec![0u8; 4096];
+    let Ok(Ok(n2)) = tokio::time::timeout(Duration::from_secs(2), s.read(&mut second_chunk)).await else {
+        return;
+    };
+    if n2 == 0 {
+        return;
+    }
+    second_chunk.truncate(n2);
+
+    if first_chunk.len() > 5 && second_chunk.len() > 5 && first_chunk[0] == 0x16 && second_chunk[0] == 0x16 {
+        let mut reassembled = first_chunk[5..].to_vec();
+        reassembled.extend_from_slice(&second_chunk[5..]);
+        if reassembled.windows(needle.len()).any(|w| w == needle) {
+            split_c.fetch_add(1, Ordering::Relaxed);
+            let mut reply = vec![0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
+            reply.extend_from_slice(b"OK-SPLIT");
+            let _ = s.write_all(&reply).await;
+            let _ = s.flush().await;
+        }
+    }
+}
+
+/// Same port P on both loopbacks: 127.0.0.1:P plays an ISP warning server reached through a
+/// poisoned public answer (resets every handshake, split or not), and [::1]:P is the real
+/// origin behind SNI DPI, which only answers a split ClientHello.
+async fn start_warning_v4_dpi_v6_pair(
+    sni: &'static str,
+) -> io::Result<(u16, Arc<AtomicU64>, Vec<tokio::task::JoinHandle<()>>)> {
+    let splits = Arc::new(AtomicU64::new(0));
+    for _ in 0..20 {
+        let v4 = TcpListener::bind("127.0.0.1:0").await?;
+        let port = v4.local_addr()?.port();
+        let Ok(v6) = TcpListener::bind(("::1", port)).await else {
+            continue;
+        };
+        let warning_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = v4.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    send_tcp_rst(s);
+                });
+            }
+        });
+        let split_c = splits.clone();
+        let origin_task = tokio::spawn(async move {
+            while let Ok((s, _)) = v6.accept().await {
+                tokio::spawn(serve_mock_dpi_conn(s, sni.as_bytes(), DpiMode::Rst, split_c.clone()));
+            }
+        });
+        return Ok((port, splits, vec![warning_task, origin_task]));
+    }
+    Err(io::Error::new(io::ErrorKind::AddrInUse, "no port free on both 127.0.0.1 and ::1"))
 }
 
 async fn start_post_server_hello_rst_server() -> io::Result<(u16, tokio::task::JoinHandle<()>)> {
@@ -972,7 +1012,6 @@ async fn start_post_server_hello_rst_server() -> io::Result<(u16, tokio::task::J
 async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let t2_dir = base_dir.join("t2");
     fs::create_dir_all(&t2_dir)?;
-    let status_port: u16 = 43129;
 
     let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test", DpiMode::Rst).await?;
     let (blackhole_port, blackhole_splits, _blackhole_task) =
@@ -981,6 +1020,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         start_mock_dpi_server("stale.freedns.test", DpiMode::RstIdleClose).await?;
     let (post_sh_port, _post_sh_task) = start_post_server_hello_rst_server().await?;
     let (ip_block_port, _ip_block_tasks) = start_rst_v4_echo_v6_pair().await?;
+    let (warn_port, warn_splits, _warn_tasks) = start_warning_v4_dpi_v6_pair("warn.freedns.test").await?;
 
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")
@@ -988,8 +1028,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg(&t2_dir)
         .arg("--config")
         .arg(t2_dir.join("config.json"))
+        // OS-assigned status port (read back from status.port) so a live daemon or a parallel
+        // run can never collide with the bench.
         .arg("--status-port")
-        .arg(status_port.to_string())
+        .arg("0")
         .arg("--test-allow-loopback-dest")
         .arg("--test-resolve")
         .arg("he.freedns.test=::1,127.0.0.1")
@@ -1021,9 +1063,20 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("adblock.freedns.test=0.0.0.0,::")
         .arg("--test-doh-resolve")
         .arg("adblock.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("warn.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
+        .arg("warn.freedns.test=::1")
+        .arg("--sinkhole-ip")
+        .arg("127.0.0.9")
+        .arg("--test-resolve")
+        .arg("sinkhttp.freedns.test=127.0.0.9")
+        .arg("--test-doh-resolve")
+        .arg("sinkhttp.freedns.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
+    let status_port = wait_for_status_port_file(&t2_dir.join("status.port")).await?;
     let st = wait_for_status(status_port).await?;
     let proxy_port = st.proxy_port;
 
@@ -1105,9 +1158,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert!(String::from_utf8_lossy(&hbuf[..ipn]).starts_with("HTTP/1.1 200"));
         let ch_ip = build_pq_client_hello("ip-block.freedns.test", false);
         s_ip.write_all(&ch_ip).await?;
-        let mut echo_head = [0u8; 16];
+        let mut echo_head = [0u8; 3];
         tokio::time::timeout(Duration::from_secs(5), s_ip.read_exact(&mut echo_head)).await??;
-        assert_eq!(&echo_head[..], &ch_ip[..16], "DoH-recovered [::1] echo must return the ClientHello");
+        // The DoH address gets the split form, so the echo starts with a TLS handshake record.
+        assert_eq!(&echo_head[..], &ch_ip[..3], "DoH-recovered [::1] echo must return the ClientHello");
         drop(s_ip);
         let after_3b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_3b.local_split_fail - before_3b.local_split_fail, 1, "split is tried first and fails");
@@ -1217,6 +1271,41 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let after_ab = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_ab.doh_queries, before_ab.doh_queries, "DNS blocklist answers must not be bypassed via DoH");
         println!("[PASS] T2-9 DNS blocklist answer (0.0.0.0/::): CONNECT and plain HTTP 403, 0 DoH queries");
+
+        // Test 10: poisoned public answer (ISP warning server) + SNI DPI at the real origin:
+        // the DoH address must get the split ClientHello, or the DPI resets it again.
+        let before_warn = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let mut s_warn = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_warn = format!("CONNECT warn.freedns.test:{warn_port} HTTP/1.1\r\nHost: warn.freedns.test:{warn_port}\r\n\r\n");
+        s_warn.write_all(req_warn.as_bytes()).await?;
+        let wn = s_warn.read(&mut hbuf).await?;
+        assert!(String::from_utf8_lossy(&hbuf[..wn]).starts_with("HTTP/1.1 200"));
+        s_warn.write_all(&build_pq_client_hello("warn.freedns.test", false)).await?;
+        let mut warn_resp = [0u8; 64];
+        let warn_rn = tokio::time::timeout(Duration::from_secs(8), s_warn.read(&mut warn_resp)).await??;
+        assert!(warn_resp[..warn_rn].windows(8).any(|w| w == b"OK-SPLIT"), "DoH origin behind SNI DPI must get the split form");
+        drop(s_warn);
+        let after_warn = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_warn.local_split_fail - before_warn.local_split_fail, 1, "split on the warning IP fails");
+        assert_eq!(after_warn.doh_recover_ok - before_warn.doh_recover_ok, 1);
+        assert_eq!(warn_splits.load(Ordering::Relaxed), 1);
+        println!("[PASS] T2-10 Warning-IP answer + SNI DPI: split fails on 127.0.0.1 -> DoH [::1] with split ClientHello recovers");
+
+        // Test 11: plain HTTP honours configured sinkhole IPs (DoH retry instead of the sinkhole)
+        let before_sh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let mut s_sh = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_sh = format!("GET http://sinkhttp.freedns.test:{echo_port}/ HTTP/1.1\r\nHost: sinkhttp.freedns.test:{echo_port}\r\n\r\n");
+        s_sh.write_all(req_sh.as_bytes()).await?;
+        let shn = tokio::time::timeout(Duration::from_secs(5), s_sh.read(&mut hbuf)).await??;
+        assert!(
+            String::from_utf8_lossy(&hbuf[..shn]).starts_with("GET / HTTP/1.1"),
+            "request must reach the DoH address: {:?}",
+            String::from_utf8_lossy(&hbuf[..shn])
+        );
+        drop(s_sh);
+        let after_sh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_sh.doh_queries - before_sh.doh_queries, 1);
+        println!("[PASS] T2-11 Plain HTTP sinkhole answer -> DoH address (echo reached)");
 
         // Test 6: Split DNS /status sync
         println!("[PASS] T2-6 /status bypass_suffixes synced from scutil --dns: {:?}", st.bypass_suffixes);

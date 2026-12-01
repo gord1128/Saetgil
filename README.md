@@ -15,11 +15,14 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 
 ## 연결 판정·복구 사다리
 
-1. **제외 대역(Stage-0 직통)**: `localhost`, 단일 레이블 호스트, `.local`, `.ts.net`, IP 리터럴, 사설·Tailnet 대역, `scutil --dns` Supplemental/Scoped Split DNS 접미사 및 사용자 제외 도메인은 검사 없이 직접 연결합니다.
-2. **오염 판정 및 DoH 복구**: 시스템 DNS 응답이 사설/예약 대역(Tailnet CGNAT 제외) 또는 설정된 싱크홀 IP에 해당하면 `1.1.1.1`/`8.8.8.8` IP-literal DoH로 재조회해 검증된 공인 IP로 연결합니다(긍정 캐시 60s, 일시 오류 30s, 반복 무변화 120s).
-3. **ECONNREFUSED / TLS RST 복구**:
-   - 연결 시작 시 `tee_buf`에 ClientHello를 적재하고, RST 발생 시 DoH 재조회 → 실패 시 SNI 기준 2-레코드 로컬 분할(`LOCAL_SPLIT`) 1회 재시도(0-RTT `early_data` 제외) → 실패 시 외부 출구(`Stage-2`) 순으로 복구합니다.
-4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 출구로 우회합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
+1. **제외 대역(Stage-0 직통)**: `localhost`/`*.localhost`, 단일 레이블 호스트, `.local`, `.ts.net`, IP 리터럴, 사설·Tailnet 대역, `scutil --dns` 기본 섹션의 Supplemental/Scoped Split DNS 접미사 및 사용자 제외 도메인은 검사 없이 직접 연결합니다.
+2. **오염 판정 및 DoH 복구**: 시스템 DNS 응답이 사설/예약 대역(Tailnet CGNAT 제외) 또는 설정된 싱크홀 IP에 해당하면 `1.1.1.1`/`8.8.8.8`(실패 시 `9.9.9.9`) IP-literal DoH로 재조회해 검증된 공인 IP로 연결합니다(긍정 캐시 60s, 일시 오류 30s, 반복 무변화 120s). 응답이 전부 `0.0.0.0`/`::`이면 사용자 DNS 차단 목록으로 보고 DoH로 우회하지 않고 403을 돌려줍니다. 공인 도메인이 사설 IP로만 풀리는 평문 HTTP도 같은 규칙(DoH 재시도, 아니면 403)을 따릅니다.
+3. **ECONNREFUSED / TLS RST·무응답 복구**:
+   - 연결 시작 시 `tee_buf`에 ClientHello를 적재합니다. RST가 오거나 완전한 ClientHello에 4초간 응답이 없으면(blackhole) 같은 IP에 SNI 기준 2-레코드 분할(`LOCAL_SPLIT`) → DoH로 찾은 새 IP에 분할 ClientHello → 외부 출구(`Stage-2`, DoH 주소 우선) 순으로 복구합니다. 0-RTT `early_data`는 복구하지 않습니다.
+   - 분할이 통한 호스트는 20분간 기억(`known_split_hosts`, 최대 512개)해 다음 연결부터 처음부터 분할해 보냅니다. 네트워크 변경·세션 초기화 시 비웁니다.
+   - 모든 후보가 ECONNREFUSED이면(라우팅 불가한 주소 계열은 무시) DoH 재조회 → Stage-2 순으로 복구합니다.
+   - 복구 사건은 `~/Library/Logs/FreeDNS/recovery.log`에 `ts host trigger result ms` 한 줄씩 남습니다(0600, 512KB 넘으면 `.1` 1세대 회전).
+4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 출구로 우회합니다. 외부 출구가 설정돼 있지 않으면 등록을 거부합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
 
 ## 보안 및 상태 계약
 
