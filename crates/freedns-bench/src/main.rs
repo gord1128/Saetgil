@@ -31,6 +31,7 @@ struct MetricsSnapshot {
     http_451_fail: u64,
     econnrefused: u64,
     tls_rst: u64,
+    blackhole_timeout: u64,
     exit_node_active_events: u64,
     exit_unreachable: u64,
     #[allow(dead_code)]
@@ -253,7 +254,8 @@ fn spawn_daemon(bin: &Path, run_dir: &Path, status_port: u16, test_resolve: Opti
         .arg("--config")
         .arg(run_dir.join("config.json"))
         .arg("--status-port")
-        .arg(status_port.to_string());
+        .arg(status_port.to_string())
+        .arg("--test-allow-loopback-dest");
     if let Some(tr) = test_resolve {
         cmd.arg("--test-resolve").arg(tr);
     }
@@ -849,7 +851,23 @@ fn build_pq_client_hello(sni: &str, include_early_data: bool) -> Vec<u8> {
     rec
 }
 
-async fn start_mock_dpi_server(sni: &'static str) -> io::Result<(u16, Arc<AtomicU64>, tokio::task::JoinHandle<()>)> {
+#[derive(Clone, Copy, PartialEq)]
+enum DpiMode {
+    /// Unsplit ClientHello -> TCP RST.
+    Rst,
+    /// Unsplit ClientHello -> silence while holding the socket open.
+    Blackhole,
+    /// Like `Rst`, but a connection that stays silent for 300 ms is closed (server idle
+    /// timeout), so a browser preconnect socket goes stale before its ClientHello.
+    RstIdleClose,
+}
+
+/// Mock SNI DPI: an unsplit ClientHello carrying `sni` is blocked per `mode`;
+/// a ClientHello split across two TLS records gets `OK-SPLIT`.
+async fn start_mock_dpi_server(
+    sni: &'static str,
+    mode: DpiMode,
+) -> io::Result<(u16, Arc<AtomicU64>, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let split_accepted = Arc::new(AtomicU64::new(0));
@@ -864,7 +882,15 @@ async fn start_mock_dpi_server(sni: &'static str) -> io::Result<(u16, Arc<Atomic
             let split_c = split_c.clone();
             tokio::spawn(async move {
                 let mut first_chunk = vec![0u8; 4096];
-                let Ok(n1) = s.read(&mut first_chunk).await else {
+                let read = if mode == DpiMode::RstIdleClose {
+                    match tokio::time::timeout(Duration::from_millis(300), s.read(&mut first_chunk)).await {
+                        Ok(r) => r,
+                        Err(_) => return, // idle: close the socket
+                    }
+                } else {
+                    s.read(&mut first_chunk).await
+                };
+                let Ok(n1) = read else {
                     return;
                 };
                 if n1 == 0 {
@@ -874,7 +900,13 @@ async fn start_mock_dpi_server(sni: &'static str) -> io::Result<(u16, Arc<Atomic
 
                 // Unsplit ClientHello -> full SNI visible in first read -> DPI injects TCP RST!
                 if first_chunk.windows(needle.len()).any(|w| w == needle) {
-                    send_tcp_rst(s);
+                    if mode == DpiMode::Blackhole {
+                        // Swallow the handshake and never answer, holding the socket open.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        drop(s);
+                    } else {
+                        send_tcp_rst(s);
+                    }
                     return;
                 }
 
@@ -942,13 +974,20 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     fs::create_dir_all(&t2_dir)?;
     let status_port: u16 = 43129;
 
-    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test").await?;
+    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test", DpiMode::Rst).await?;
+    let (blackhole_port, blackhole_splits, _blackhole_task) =
+        start_mock_dpi_server("blackhole.freedns.test", DpiMode::Blackhole).await?;
+    let (stale_port, stale_splits, _stale_task) =
+        start_mock_dpi_server("stale.freedns.test", DpiMode::RstIdleClose).await?;
     let (post_sh_port, _post_sh_task) = start_post_server_hello_rst_server().await?;
+    let (ip_block_port, _ip_block_tasks) = start_rst_v4_echo_v6_pair().await?;
 
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")
         .arg("--run-dir")
         .arg(&t2_dir)
+        .arg("--config")
+        .arg(t2_dir.join("config.json"))
         .arg("--status-port")
         .arg(status_port.to_string())
         .arg("--test-allow-loopback-dest")
@@ -966,6 +1005,18 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("post-sh.freedns.test=127.0.0.1")
         .arg("--test-doh-resolve")
         .arg("post-sh.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("blackhole.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
+        .arg("blackhole.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("ip-block.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
+        .arg("ip-block.freedns.test=::1")
+        .arg("--test-resolve")
+        .arg("stale.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
+        .arg("stale.freedns.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -1005,7 +1056,8 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(m2.doh_recover_ok, 1);
         println!("[PASS] T2-2 Rule 1 DNS Poisoning (10.255.255.1 -> DoH 127.0.0.1): doh_recover_ok=1");
 
-        // Test 3: Same-IP negative cache + layer-independent 1850B PQ ClientHello SNI LOCAL_SPLIT (Run #1 cold, Run #2 warm)
+        // Test 3: 1850B PQ ClientHello SNI LOCAL_SPLIT on the same IP first (no DoH). Run #1 eats the
+        // RST and learns the host; run #2 sends the split ClientHello up front (no RST at all).
         for run_idx in 1..=2 {
             let before = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
             let mut s_dpi = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
@@ -1028,15 +1080,36 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
             drop(s_dpi);
 
             let after = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
-            if run_idx == 1 {
-                assert_eq!(after.doh_queries - before.doh_queries, 1, "cold cache must query DoH once");
-            } else {
-                assert_eq!(after.doh_queries - before.doh_queries, 0, "warm negative cache must skip DoH");
-            }
-            assert_eq!(after.local_split_ok - before.local_split_ok, 1, "LOCAL_SPLIT must succeed regardless of negative cache");
+            assert_eq!(after.doh_queries - before.doh_queries, 0, "split must be tried before DoH");
+            assert_eq!(after.local_split_ok - before.local_split_ok, 1, "LOCAL_SPLIT must succeed");
+            let expected_rst = if run_idx == 1 { 1 } else { 0 };
+            assert_eq!(
+                after.tls_rst - before.tls_rst,
+                expected_rst,
+                "run #{run_idx}: known split host must skip the RST round trip"
+            );
         }
         assert_eq!(dpi_splits.load(Ordering::Relaxed), 2);
-        println!("[PASS] T2-3 PQ ClientHello (1850B+) SNI LOCAL_SPLIT + Negative Cache layer independence (cold DoH=1, warm DoH=0, split_ok=2)");
+        println!("[PASS] T2-3 PQ ClientHello (1850B+) SNI LOCAL_SPLIT before DoH (DoH=0, split_ok=2) + known split host skips RST on run #2");
+
+        // Test 3b: split fails on the same IP (IP-level block) -> DoH new IP recovers
+        let before_3b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let mut s_ip = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_ip = format!("CONNECT ip-block.freedns.test:{ip_block_port} HTTP/1.1\r\nHost: ip-block.freedns.test:{ip_block_port}\r\n\r\n");
+        s_ip.write_all(req_ip.as_bytes()).await?;
+        let ipn = s_ip.read(&mut hbuf).await?;
+        assert!(String::from_utf8_lossy(&hbuf[..ipn]).starts_with("HTTP/1.1 200"));
+        let ch_ip = build_pq_client_hello("ip-block.freedns.test", false);
+        s_ip.write_all(&ch_ip).await?;
+        let mut echo_head = [0u8; 16];
+        tokio::time::timeout(Duration::from_secs(5), s_ip.read_exact(&mut echo_head)).await??;
+        assert_eq!(&echo_head[..], &ch_ip[..16], "DoH-recovered [::1] echo must return the ClientHello");
+        drop(s_ip);
+        let after_3b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_3b.local_split_fail - before_3b.local_split_fail, 1, "split is tried first and fails");
+        assert_eq!(after_3b.doh_queries - before_3b.doh_queries, 1);
+        assert_eq!(after_3b.doh_recover_ok - before_3b.doh_recover_ok, 1);
+        println!("[PASS] T2-3b IP-level block: split fails on 127.0.0.1 -> DoH new IP [::1] recovers (doh_recover_ok=1)");
 
         // Test 4: 0-RTT early_data (0x002a) exclusion
         let m_before_0rtt = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
@@ -1072,6 +1145,55 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(m_after_post.local_split_ok, m_before_post.local_split_ok);
         assert_eq!(m_after_post.local_split_fail, m_before_post.local_split_fail);
         println!("[PASS] T2-5 Post-ServerHello RST exclusion: 0 DoH / 0 split retries");
+
+        // Test 7: blackholed ClientHello (no RST, no reply) -> 4s first-byte timeout -> split recovers
+        let before_bh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let t_bh = Instant::now();
+        let mut s_bh = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_bh = format!("CONNECT blackhole.freedns.test:{blackhole_port} HTTP/1.1\r\nHost: blackhole.freedns.test:{blackhole_port}\r\n\r\n");
+        s_bh.write_all(req_bh.as_bytes()).await?;
+        let bhn = s_bh.read(&mut hbuf).await?;
+        assert!(String::from_utf8_lossy(&hbuf[..bhn]).starts_with("HTTP/1.1 200"));
+        s_bh.write_all(&build_pq_client_hello("blackhole.freedns.test", false)).await?;
+        let mut bh_resp = [0u8; 64];
+        let bh_rn = tokio::time::timeout(Duration::from_secs(8), s_bh.read(&mut bh_resp)).await??;
+        let bh_elapsed = t_bh.elapsed();
+        assert!(bh_resp[..bh_rn].windows(8).any(|w| w == b"OK-SPLIT"), "blackhole must recover via split");
+        assert!(bh_elapsed >= Duration::from_millis(3500), "recovery must wait for the first-byte timeout, took {bh_elapsed:?}");
+        drop(s_bh);
+        let after_bh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_bh.blackhole_timeout - before_bh.blackhole_timeout, 1);
+        assert_eq!(after_bh.local_split_ok - before_bh.local_split_ok, 1);
+        assert_eq!(after_bh.doh_queries - before_bh.doh_queries, 0);
+        assert_eq!(blackhole_splits.load(Ordering::Relaxed), 1);
+        println!("[PASS] T2-7 Blackholed ClientHello: first-byte timeout -> LOCAL_SPLIT in {:.1}s", bh_elapsed.as_secs_f64());
+
+        // Test 8: known split host behind a stale preconnect. Learn the host first, then open a
+        // tunnel and stay idle past the server's idle close before sending the ClientHello.
+        let ch_stale = build_pq_client_hello("stale.freedns.test", false);
+        let before_stale = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        for idle in [Duration::ZERO, Duration::from_millis(800)] {
+            let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+            let req = format!("CONNECT stale.freedns.test:{stale_port} HTTP/1.1\r\nHost: stale.freedns.test:{stale_port}\r\n\r\n");
+            s.write_all(req.as_bytes()).await?;
+            let n = s.read(&mut hbuf).await?;
+            assert!(String::from_utf8_lossy(&hbuf[..n]).starts_with("HTTP/1.1 200"));
+            tokio::time::sleep(idle).await;
+            s.write_all(&ch_stale).await?;
+            let mut resp = [0u8; 64];
+            let rn = tokio::time::timeout(Duration::from_secs(3), s.read(&mut resp)).await??;
+            assert!(
+                resp[..rn].windows(8).any(|w| w == b"OK-SPLIT"),
+                "idle {idle:?}: expected OK-SPLIT, got {:?}",
+                &resp[..rn]
+            );
+        }
+        let after_stale = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_stale.local_split_ok - before_stale.local_split_ok, 2);
+        assert_eq!(after_stale.local_split_fail, before_stale.local_split_fail, "stale preconnect must not count as a split failure");
+        assert_eq!(after_stale.tls_rst - before_stale.tls_rst, 1, "only the learning connection eats an RST");
+        assert_eq!(stale_splits.load(Ordering::Relaxed), 2);
+        println!("[PASS] T2-8 Stale preconnect to a known split host: one reconnect, split sent up front (no RST, no split_fail)");
 
         // Test 6: Split DNS /status sync
         println!("[PASS] T2-6 /status bypass_suffixes synced from scutil --dns: {:?}", st.bypass_suffixes);
@@ -1208,6 +1330,41 @@ async fn start_always_rst_server() -> io::Result<(u16, tokio::task::JoinHandle<(
         }
     });
     Ok((port, handle))
+}
+
+/// Same port P on both loopbacks: 127.0.0.1:P resets every connection (an IP-level block,
+/// split or not) while [::1]:P echoes, so a DoH answer of ::1 is a working new IP.
+async fn start_rst_v4_echo_v6_pair() -> io::Result<(u16, Vec<tokio::task::JoinHandle<()>>)> {
+    for _ in 0..20 {
+        let v4 = TcpListener::bind("127.0.0.1:0").await?;
+        let port = v4.local_addr()?.port();
+        let Ok(v6) = TcpListener::bind(("::1", port)).await else {
+            continue;
+        };
+        let rst_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = v4.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    send_tcp_rst(s);
+                });
+            }
+        });
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = v6.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        return Ok((port, vec![rst_task, echo_task]));
+    }
+    Err(io::Error::new(io::ErrorKind::AddrInUse, "no port free on both 127.0.0.1 and ::1"))
 }
 
 async fn start_exit_server_hello_server() -> io::Result<(u16, tokio::task::JoinHandle<()>)> {
@@ -1628,6 +1785,7 @@ var cases = [
   ["ws://example.com/ws", "example.com", "DIRECT"],
   ["wss://example.com/ws", "example.com", "DIRECT"],
   ["http://localhost:8080/", "localhost", "DIRECT"],
+  ["http://app.localhost:3000/", "app.localhost", "DIRECT"],
   ["http://nas/", "nas", "DIRECT"],
   ["http://printer.local/", "printer.local", "DIRECT"],
   ["https://mac.tail38cc57.ts.net/", "mac.tail38cc57.ts.net", "DIRECT"],
@@ -2577,7 +2735,7 @@ async fn run_t5_suite(
     fs::create_dir_all(&sc07_dir)?;
     let sc07_cfg_path = sc07_dir.join("config.json");
 
-    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test").await?;
+    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test", DpiMode::Rst).await?;
     let (hard_dpi_port, _hard_task) = start_always_rst_server().await?;
     let (exit_sh_port, _exit_sh_task) = start_exit_server_hello_server().await?;
     let (direct_451_port, exit_451_port, hits451, _h451) = start_451_origin_pair().await?;
@@ -2895,9 +3053,12 @@ async fn run_t5_suite(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bin = PathBuf::from("/Applications/FreeDNS.app/Contents/MacOS/freednsd");
+    // FREEDNS_BENCH_BIN points the bench at a staged build instead of the installed app.
+    let bin = std::env::var_os("FREEDNS_BENCH_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/Applications/FreeDNS.app/Contents/MacOS/freednsd"));
     if !bin.exists() {
-        return Err("missing /Applications/FreeDNS.app/Contents/MacOS/freednsd; run scripts/build-app.sh first".into());
+        return Err(format!("missing {}; run scripts/build-app.sh first", bin.display()).into());
     }
 
     let base_dir = std::env::temp_dir().join(format!("freedns-t1-bench-{}", std::process::id()));
