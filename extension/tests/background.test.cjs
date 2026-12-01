@@ -145,6 +145,16 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       }
     },
     allowSet: () => { setError = false; },
+    // Fires the pending native reconnect timer (any timer other than the 3s RPC timeout).
+    fireReconnect() {
+      for (const [id, { fn, delay }] of timers) {
+        if (delay === 3000) continue;
+        timers.delete(id);
+        fn();
+        return delay;
+      }
+      return null;
+    },
   };
 }
 
@@ -180,6 +190,22 @@ test('PAC sends localhost and *.localhost DIRECT but public hosts through the pr
   assert.equal(route('http://localhost:3000/', 'localhost'), 'DIRECT');
   assert.equal(route('http://app.localhost:3000/', 'app.localhost'), 'DIRECT');
   assert.equal(route('https://notlocalhost.com/', 'notlocalhost.com'), 'PROXY 127.0.0.1:60501; DIRECT');
+});
+
+test('native host reconnects fast after an update and backs off while it keeps failing', async () => {
+  const ext = boot({ respond: () => null });
+  await ext.sync();
+  const delays = [];
+  for (let i = 0; i < 4; i++) {
+    await ext.disconnect();
+    delays.push(ext.fireReconnect());
+  }
+  assert.deepEqual(delays, [500, 2000, 5000, 5000]);
+
+  // A live state message means the host works again: the next drop retries quickly.
+  await ext.state(on(60501));
+  await ext.disconnect();
+  assert.equal(ext.fireReconnect(), 500);
 });
 
 test('an in-flight HTTP response cannot restore PAC after a newer offline event', async () => {

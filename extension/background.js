@@ -20,6 +20,9 @@ let daemonReachable = false;
 
 let nmPort = null;
 let nmReconnectTimer = null;
+// A host that exits after an app update is back in ~0.5s; a host that keeps failing backs off.
+const NM_RECONNECT_DELAYS_MS = [500, 2000, 5000];
+let nmReconnectAttempt = 0;
 let proxyErrorDebounce = null;
 let nextNmReqId = 1;
 const nmWaiters = new Map();
@@ -243,6 +246,7 @@ function ensureNmPort() {
       if (msg?.event === "state" || msg?.event === "offline") {
         const wasUnavailable = !nativeState;
         nativeRevision++;
+        if (msg.event === "state") nmReconnectAttempt = 0;
         if (msg.event === "state" && typeof msg.status_token === "string" && msg.status_token.length > 0) {
           knownStatusToken = msg.status_token;
           persistSessionState();
@@ -281,10 +285,12 @@ function ensureNmPort() {
       // Probe again without starting another native session or using a pre-disconnect response.
       lastDisconnectSync = syncHttpStatus(nativeRevision);
       if (!nmReconnectTimer) {
+        const delay = NM_RECONNECT_DELAYS_MS[Math.min(nmReconnectAttempt, NM_RECONNECT_DELAYS_MS.length - 1)];
+        nmReconnectAttempt++;
         nmReconnectTimer = setTimeout(() => {
           nmReconnectTimer = null;
           ensureNmPort();
-        }, 5000);
+        }, delay);
       }
     });
     nmPort = port;

@@ -938,9 +938,18 @@ final class DaemonClient: ObservableObject {
     /// single owner), otherwise by spawning the bundled binary. Runs off the main thread.
     private func ensureDaemonRunningIfBundled(completion: @escaping () -> Void) {
         lifecycleQueue.async {
-            let target = "gui/\(getuid())/\(Self.daemonLabel)"
+            let uid = getuid()
+            let target = "gui/\(uid)/\(Self.daemonLabel)"
             if Self.runLaunchctl(["print", target]) == 0 {
                 Self.runLaunchctl(["kickstart", "-k", target])
+                // quitAll() boots the watchdog out but leaves its plist installed; bring it back
+                // with the daemon, or hangs go unnoticed until the next login.
+                let watchdogPlist = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/LaunchAgents/\(Self.watchdogLabel).plist").path
+                if FileManager.default.fileExists(atPath: watchdogPlist),
+                   Self.runLaunchctl(["print", "gui/\(uid)/\(Self.watchdogLabel)"]) != 0 {
+                    _ = Self.bootstrapWithRetry(domain: "gui/\(uid)", plistPath: watchdogPlist)
+                }
             } else {
                 Self.spawnBundledDaemon()
             }
