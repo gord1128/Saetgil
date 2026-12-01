@@ -263,7 +263,12 @@ fn second_daemon_cannot_steal_sockets_of_running_daemon() {
         .args(["--status-port", "0"])
         .output()
         .unwrap();
-    assert!(!second.status.success(), "second daemon must fail to acquire lock");
+    // Losing the lock exits 0 so launchd's KeepAlive{SuccessfulExit=false} does not respawn it.
+    assert!(second.status.success(), "second daemon must exit cleanly without the lock");
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("already running"),
+        "second daemon must report the lock conflict"
+    );
 
     let st = home.ctl("status");
     assert_eq!(st["ok"], true);

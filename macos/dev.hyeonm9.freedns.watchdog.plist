@@ -14,6 +14,8 @@
         <string>2000</string>
         <string>--max-failures</string>
         <string>2</string>
+        <string>--kickstart-label</string>
+        <string>dev.hyeonm9.freedns.daemon</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

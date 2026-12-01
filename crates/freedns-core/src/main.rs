@@ -7,6 +7,7 @@ mod metrics;
 mod netwatch;
 mod nm;
 mod proxy;
+mod recovery_log;
 mod session451;
 mod status;
 mod tls;
@@ -22,7 +23,10 @@ use crate::ipc::{
 use crate::metrics::SessionMetrics;
 use crate::netwatch::{refresh_network_state, spawn_netwatch};
 use crate::nm::{run_nm_host, should_run_as_nm_host};
-use crate::proxy::{bind_ephemeral_listener, spawn_accept_loop, ProxyConfig, ProxyState};
+use crate::proxy::{
+    bind_ephemeral_listener, spawn_accept_loop, KnownSplitHosts, ProxyConfig, ProxyState,
+};
+use crate::recovery_log::RecoveryLog;
 use crate::session451::Session451Table;
 use crate::status::{bind_status_listener, spawn_status_server, PROTOCOL_VERSION};
 use std::collections::HashMap;
@@ -351,6 +355,7 @@ async fn handle_ipc_line(
                 doh,
                 negative_cache,
                 session451,
+                known_split_hosts,
                 state_tx,
                 allow_lb,
             ) = {
@@ -370,6 +375,7 @@ async fn handle_ipc_line(
                     guard.proxy_config.doh.clone(),
                     guard.proxy_config.negative_cache.clone(),
                     guard.proxy_config.session451.clone(),
+                    guard.proxy_config.known_split_hosts.clone(),
                     guard.state_tx.clone(),
                     guard.proxy_config.allow_test_loopback,
                 )
@@ -393,6 +399,7 @@ async fn handle_ipc_line(
                     &doh,
                     &negative_cache,
                     &session451,
+                    &known_split_hosts,
                     &metrics_c,
                     &state_tx_c,
                     true,
@@ -450,6 +457,7 @@ async fn handle_ipc_line(
             guard.proxy_config.doh.flush_cache();
             guard.proxy_config.negative_cache.flush_all();
             guard.proxy_config.session451.clear_all();
+            guard.proxy_config.known_split_hosts.clear();
             crate::egress::reset_circuit_breaker();
             metrics.reset_counters();
             (simple_resp(st, true, None), false)
@@ -549,7 +557,25 @@ struct DaemonOptions {
 
 async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     ensure_secure_run_dir(&opts.run_dir)?;
-    let _daemon_lock = acquire_daemon_lock(&opts.run_dir)?;
+    let mut lock_attempts = 0;
+    let _daemon_lock = loop {
+        match acquire_daemon_lock(&opts.run_dir) {
+            Ok(lock) => break lock,
+            // A daemon that was just asked to quit releases the lock only after its sockets
+            // are gone, so a successor started in that window waits briefly instead of losing.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && lock_attempts < 10 => {
+                lock_attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            // Another daemon owns the run dir. Exit 0 so launchd (KeepAlive SuccessfulExit=false)
+            // does not respawn us every 10s while the app-started daemon keeps running.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                eprintln!("freednsd: {err}; exiting");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let (self_cdhash, app_bundle) = self_cdhash_and_app_bundle()?;
 
     let cfg = load_config(&opts.config_path);
@@ -584,6 +610,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let _reaper = session451.spawn_reaper();
     let metrics = Arc::new(SessionMetrics::default());
     let doh = Arc::new(DohClient::new(opts.allow_test_loopback, opts.test_doh_resolve));
+    let known_split_hosts = Arc::new(KnownSplitHosts::default());
 
     spawn_netwatch(
         split_suffixes.clone(),
@@ -592,6 +619,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         doh.clone(),
         negative_cache.clone(),
         session451.clone(),
+        known_split_hosts.clone(),
         metrics.clone(),
         state_tx.clone(),
     );
@@ -606,6 +634,10 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         cli_sinkhole_ips: opts.sinkhole_ips,
         test_resolve: opts.test_resolve,
         allow_test_loopback: opts.allow_test_loopback,
+        known_split_hosts,
+        // Only the real daemon logs; scratch run dirs (tests, bench) stay out of the user's log.
+        recovery_log: (opts.run_dir == default_run_dir())
+            .then(|| RecoveryLog::new(RecoveryLog::default_path())),
     });
 
     let mut controller = DaemonController {
@@ -745,6 +777,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut interval_ms = 2000u64;
     let mut timeout_ms = 2000u64;
     let mut max_failures = 2u32;
+    let mut kickstart_label: Option<String> = None;
     let mut ctl_json: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
@@ -802,6 +835,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_failures = args[i + 1].parse()?;
                 i += 2;
             }
+            "--kickstart-label" if i + 1 < args.len() => {
+                kickstart_label = Some(args[i + 1].clone());
+                i += 2;
+            }
             val => {
                 positional.push(val.to_string());
                 i += 1;
@@ -825,7 +862,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?
         }
-        "watchdog" => watchdog::run_watchdog(&run_dir, interval_ms, timeout_ms, max_failures).await?,
+        "watchdog" => {
+            watchdog::run_watchdog(
+                &run_dir,
+                interval_ms,
+                timeout_ms,
+                max_failures,
+                kickstart_label.as_deref(),
+            )
+            .await?
+        }
         "ctl" => {
             let resp = if let Some(raw_json) = ctl_json {
                 send_ctl_raw(&run_dir.join("ui.sock"), &raw_json).await?

@@ -2,18 +2,20 @@ use crate::config::{AppConfig, ParsedExternalProxy};
 use crate::doh::{DohClient, NegativeDnsCache};
 use crate::egress::open_exit_tunnel;
 use crate::guard::{
-    classify_local_dns_poisoning, is_disallowed_public_dest_ip, is_excluded_host, DnsVerdict,
+    classify_local_dns_poisoning, is_disallowed_public_dest_ip, is_excluded_host,
+    is_private_or_reserved_non_tailnet_ip, DnsVerdict,
 };
 use crate::metrics::SessionMetrics;
+use crate::recovery_log::RecoveryLog;
 use crate::session451::Session451Table;
 use crate::tls::{parse_client_hello, split_client_hello_records, MAX_CLIENT_HELLO_TEE};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
@@ -35,11 +37,19 @@ pub struct ProxyConfig {
     pub cli_sinkhole_ips: Vec<IpAddr>,
     pub test_resolve: HashMap<String, Vec<IpAddr>>,
     pub allow_test_loopback: bool,
+    pub known_split_hosts: Arc<KnownSplitHosts>,
+    pub recovery_log: Option<RecoveryLog>,
 }
 
 impl ProxyConfig {
     fn auto_recover(&self) -> bool {
         self.app_config.read().unwrap().auto_recover
+    }
+
+    fn record_recovery(&self, host: &str, trigger: &str, result: &str, started: Instant) {
+        if let Some(log) = &self.recovery_log {
+            log.record(host, trigger, result, started.elapsed());
+        }
     }
 
     fn sinkhole_ips(&self) -> Vec<IpAddr> {
@@ -60,12 +70,70 @@ impl ProxyConfig {
             .ok()
             .flatten()
     }
+
+    /// Destinations a proxied request may reach: anything except private/reserved space
+    /// (Tailnet stays allowed; loopback only in test mode).
+    fn is_allowed_dest(&self, ip: IpAddr) -> bool {
+        (self.allow_test_loopback && ip.is_loopback()) || !is_private_or_reserved_non_tailnet_ip(ip)
+    }
+}
+
+const KNOWN_SPLIT_TTL: Duration = Duration::from_secs(20 * 60);
+const MAX_KNOWN_SPLIT_HOSTS: usize = 512;
+
+/// Hosts whose TLS handshake recently needed a split ClientHello. New tunnels to them
+/// send the split form up front instead of eating an RST first.
+#[derive(Default)]
+pub struct KnownSplitHosts {
+    entries: Mutex<HashMap<String, Instant>>,
+}
+
+impl KnownSplitHosts {
+    fn key(host: &str) -> String {
+        host.trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    pub fn contains(&self, host: &str) -> bool {
+        let key = Self::key(host);
+        let mut map = self.entries.lock().unwrap();
+        match map.get(&key) {
+            Some(at) if at.elapsed() < KNOWN_SPLIT_TTL => true,
+            Some(_) => {
+                map.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn insert(&self, host: &str) {
+        let key = Self::key(host);
+        let mut map = self.entries.lock().unwrap();
+        if !map.contains_key(&key) && map.len() >= MAX_KNOWN_SPLIT_HOSTS {
+            if let Some(oldest) = map.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, Instant::now());
+    }
+
+    pub fn remove(&self, host: &str) {
+        self.entries.lock().unwrap().remove(&Self::key(host));
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+    }
 }
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SPLIT_PACING: Duration = Duration::from_millis(2);
 const SPLIT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A ClientHello that gets no reply at all within this window is treated as blackholed.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long to wait for the rest of a ClientHello once its first bytes arrived.
+const CLIENT_HELLO_BUFFER_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 
@@ -212,7 +280,7 @@ async fn handle_inner(
         return handle_connect(client, host, port, leftover, my_generation, state_rx, config).await;
     }
 
-    let Ok((host, port, origin_path)) = parse_http_proxy_target(target, lines.clone()) else {
+    let Ok((host, port, origin_path)) = parse_http_proxy_target(target) else {
         let _ = client
             .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
             .await;
@@ -295,7 +363,7 @@ async fn handle_inner(
         }
     }
 
-    let addrs = match resolve_system_addrs(&host, port, &config).await {
+    let mut addrs = match resolve_system_addrs(&host, port, &config).await {
         Ok(a) => a,
         Err(_) => {
             let _ = client
@@ -304,6 +372,30 @@ async fn handle_inner(
             return Ok(());
         }
     };
+    // A public hostname must not reach private space (blocks LNA bypass via e.g. *.nip.io).
+    // An all-private answer is treated as DNS poisoning and gets one DoH retry when recovery is on.
+    if !excluded {
+        if addrs.iter().any(|a| config.is_allowed_dest(a.ip())) {
+            addrs.retain(|a| config.is_allowed_dest(a.ip()));
+        } else {
+            let t0 = Instant::now();
+            let sys_ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
+            let recovered = if config.auto_recover() {
+                query_doh_new_addrs(&host, port, &sys_ips, &config).await
+            } else {
+                None
+            };
+            let Some(doh_addrs) = recovered else {
+                config.record_recovery(&host, "http_private", "blocked", t0);
+                let _ = client
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    .await;
+                return Ok(());
+            };
+            config.record_recovery(&host, "http_private", "doh", t0);
+            addrs = doh_addrs;
+        }
+    }
 
     let mut upstream = match connect_happy_eyeballs_addrs(addrs).await {
         Ok((s, _)) => s,
@@ -439,7 +531,22 @@ async fn handle_connect(
 
     // Pure Stage-0 path for excluded hosts (Tailnet / Split DNS / LAN / IP literals)
     if excluded || verdict == DnsVerdict::TailnetExcluded {
-        let mut upstream = match connect_happy_eyeballs_addrs(sys_addrs).await {
+        // A public name that merely includes a Tailnet address must not smuggle in loopback/LAN ones.
+        let direct_addrs: Vec<SocketAddr> = if excluded {
+            sys_addrs
+        } else {
+            sys_addrs
+                .into_iter()
+                .filter(|a| config.is_allowed_dest(a.ip()))
+                .collect()
+        };
+        if direct_addrs.is_empty() {
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
+        let mut upstream = match connect_happy_eyeballs_addrs(direct_addrs).await {
             Ok((s, _)) => s,
             Err(_) => {
                 let _ = client
@@ -465,8 +572,19 @@ async fn handle_connect(
     }
 
     if !config.auto_recover() {
+        // Without recovery the system answer is used as is, but never a private address.
+        let public: Vec<SocketAddr> = sys_addrs
+            .into_iter()
+            .filter(|a| config.is_allowed_dest(a.ip()))
+            .collect();
+        if public.is_empty() {
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                .await;
+            return Ok(());
+        }
         let mut direct_kill = config.session451.subscribe_direct_kill(&host);
-        let Ok((mut upstream, _)) = connect_happy_eyeballs_addrs(sys_addrs).await else {
+        let Ok((mut upstream, _)) = connect_happy_eyeballs_addrs(public).await else {
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 .await;
@@ -495,6 +613,7 @@ async fn handle_connect(
                     .metrics
                     .recovery_total_ms
                     .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                config.record_recovery(&host, "dns_poison", "doh", t0);
                 return start_tunnel_with_tee(
                     client,
                     upstream,
@@ -510,6 +629,7 @@ async fn handle_connect(
             }
         }
         config.metrics.doh_recover_fail.fetch_add(1, Ordering::Relaxed);
+        config.record_recovery(&host, "dns_poison", "fail", t0);
         let _ = client
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             .await;
@@ -547,6 +667,7 @@ async fn handle_connect(
                             .metrics
                             .recovery_total_ms
                             .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        config.record_recovery(&host, "refused", "doh", t0);
                         return start_tunnel_with_tee(
                             client,
                             upstream,
@@ -578,6 +699,7 @@ async fn handle_connect(
                         .await
                         {
                             config.metrics.stage2_ok.fetch_add(1, Ordering::Relaxed);
+                            config.record_recovery(&host, "refused", "stage2", t0);
                             client
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                                 .await?;
@@ -596,6 +718,7 @@ async fn handle_connect(
                         config.metrics.stage2_fail.fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                config.record_recovery(&host, "refused", "fail", t0);
             }
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
@@ -623,76 +746,261 @@ async fn start_tunnel_with_tee(
         .await?;
 
     let mut tee_buf = Vec::with_capacity(2048);
-    if !leftover.is_empty() {
+    let mut sent_split = false;
+    let mut write_failed = false;
+    if config.known_split_hosts.contains(&host) {
+        let Some(hello) = buffer_client_hello(
+            &mut client,
+            &mut upstream,
+            leftover,
+            &mut state_rx,
+            my_generation,
+            &mut direct_kill,
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        if hello.upstream_closed {
+            // The preconnected socket went stale while the browser sat idle: reconnect once.
+            match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(connected_addr)).await {
+                Ok(Ok(fresh)) => {
+                    let _ = fresh.set_nodelay(true);
+                    upstream = fresh;
+                }
+                _ => write_failed = true,
+            }
+        }
+        if !write_failed {
+            let split = if hello.server_first {
+                None
+            } else {
+                split_client_hello_records(&hello.bytes)
+            };
+            let write_res = match split {
+                Some((rec1, rec2)) => {
+                    sent_split = true;
+                    write_split_records(&mut upstream, &rec1, &rec2).await
+                }
+                None => upstream.write_all(&hello.bytes).await,
+            };
+            write_failed = write_res.is_err();
+        }
+        tee_buf = hello.bytes;
+    } else if !leftover.is_empty() {
         upstream.write_all(&leftover).await?;
         let take = leftover.len().min(MAX_CLIENT_HELLO_TEE);
         tee_buf.extend_from_slice(&leftover[..take]);
     }
 
+    // The blackhole timer only runs once a complete ClientHello went upstream, so idle
+    // preconnected sockets are never torn down. It is skipped when a timeout could only
+    // kill a slow but working connection: 0-RTT (never recovered) or no recovery step left.
+    let can_escalate =
+        !sent_split || !already_recovered_via_doh || config.parsed_external_proxy().is_some();
+    let mut hello_seen = false;
+    let mut first_byte_deadline = None;
+    if let Some((info, _)) = parse_client_hello(&tee_buf) {
+        hello_seen = true;
+        if can_escalate && !info.has_early_data {
+            first_byte_deadline = Some(tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT);
+        }
+    }
     let mut cbuf = [0u8; 4096];
     let mut ubuf = [0u8; 8192];
 
-    loop {
-        tokio::select! {
-            _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut direct_kill) => {
-                return Ok(());
-            }
-            c_res = client.read(&mut cbuf) => {
-                match c_res {
-                    Ok(0) | Err(_) => return Ok(()),
-                    Ok(n) => {
-                        if tee_buf.len() < MAX_CLIENT_HELLO_TEE {
-                            let rem = MAX_CLIENT_HELLO_TEE - tee_buf.len();
-                            tee_buf.extend_from_slice(&cbuf[..n.min(rem)]);
-                        }
-                        if upstream.write_all(&cbuf[..n]).await.is_err() {
-                            return try_recover_after_rst(
-                                client,
-                                tee_buf,
-                                host,
-                                connected_addr,
-                                my_generation,
-                                state_rx,
-                                config,
-                                already_recovered_via_doh,
-                            ).await;
+    let blackholed = if write_failed {
+        false
+    } else {
+        loop {
+            tokio::select! {
+                _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut direct_kill) => {
+                    return Ok(());
+                }
+                c_res = client.read(&mut cbuf) => {
+                    match c_res {
+                        Ok(0) | Err(_) => return Ok(()),
+                        Ok(n) => {
+                            if tee_buf.len() < MAX_CLIENT_HELLO_TEE {
+                                let rem = MAX_CLIENT_HELLO_TEE - tee_buf.len();
+                                tee_buf.extend_from_slice(&cbuf[..n.min(rem)]);
+                                if !hello_seen {
+                                    if let Some((info, _)) = parse_client_hello(&tee_buf) {
+                                        hello_seen = true;
+                                        if can_escalate && !info.has_early_data {
+                                            first_byte_deadline =
+                                                Some(tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT);
+                                        }
+                                    }
+                                }
+                            }
+                            if upstream.write_all(&cbuf[..n]).await.is_err() {
+                                break false;
+                            }
                         }
                     }
                 }
-            }
-            u_res = upstream.read(&mut ubuf) => {
-                match u_res {
-                    Ok(n) if n > 0 => {
-                        drop(tee_buf);
-                        client.write_all(&ubuf[..n]).await?;
-                        client.flush().await?;
-                        tokio::select! {
-                            _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, COPY_BUF_SIZE, COPY_BUF_SIZE) => {}
-                            _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut direct_kill) => {}
+                u_res = upstream.read(&mut ubuf) => {
+                    match u_res {
+                        Ok(n) if n > 0 => {
+                            if sent_split {
+                                config.metrics.local_split_ok.fetch_add(1, Ordering::Relaxed);
+                                config.known_split_hosts.insert(&host);
+                            }
+                            drop(tee_buf);
+                            return relay_after_first_bytes(
+                                client,
+                                upstream,
+                                &ubuf[..n],
+                                &mut state_rx,
+                                my_generation,
+                                &mut direct_kill,
+                            )
+                            .await;
                         }
-                        return Ok(());
+                        Ok(_) | Err(_) => break false,
                     }
-                    Ok(_) | Err(_) => {
-                        return try_recover_after_rst(
-                            client,
-                            tee_buf,
-                            host,
-                            connected_addr,
-                            my_generation,
-                            state_rx,
-                            config,
-                            already_recovered_via_doh,
-                        ).await;
-                    }
+                }
+                _ = tokio::time::sleep_until(first_byte_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if first_byte_deadline.is_some() => {
+                    break true;
                 }
             }
         }
+    };
+
+    drop(upstream);
+    if blackholed {
+        config.metrics.blackhole_timeout.fetch_add(1, Ordering::Relaxed);
+    }
+    if sent_split {
+        // The remembered split stopped working for this host: forget it and escalate.
+        config.known_split_hosts.remove(&host);
+        config.metrics.local_split_fail.fetch_add(1, Ordering::Relaxed);
+    }
+    try_recover_after_rst(
+        client,
+        tee_buf,
+        host,
+        connected_addr,
+        my_generation,
+        state_rx,
+        config,
+        already_recovered_via_doh,
+        sent_split,
+        blackholed,
+    )
+    .await
+}
+
+struct BufferedHello {
+    bytes: Vec<u8>,
+    /// The server spoke first: not a TLS client-first stream, so relay it unchanged.
+    server_first: bool,
+    /// The upstream closed while waiting (stale preconnect); the caller reconnects once.
+    upstream_closed: bool,
+}
+
+/// Reads until a complete ClientHello is buffered (or the stream is clearly not TLS,
+/// the tee cap is hit, or the client stalls mid-hello). `None` means the client went away.
+/// The upstream is watched without consuming it; once it closes it is not polled again, so
+/// a peer that resets every connection cannot cause a reconnect spin while the client idles.
+async fn buffer_client_hello(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    leftover: Vec<u8>,
+    state_rx: &mut watch::Receiver<ProxyState>,
+    my_generation: u64,
+    kill_rx: &mut watch::Receiver<u64>,
+) -> Option<BufferedHello> {
+    let mut buf = leftover;
+    let mut tmp = [0u8; 4096];
+    let mut peek_buf = [0u8; 1];
+    let mut upstream_closed = false;
+    let mut deadline =
+        (!buf.is_empty()).then(|| tokio::time::Instant::now() + CLIENT_HELLO_BUFFER_TIMEOUT);
+    loop {
+        if !buf.is_empty()
+            && (buf[0] != 0x16
+                || buf.len() >= MAX_CLIENT_HELLO_TEE
+                || parse_client_hello(&buf).is_some())
+        {
+            break;
+        }
+        tokio::select! {
+            _ = wait_for_kill_or_host(state_rx, my_generation, kill_rx) => return None,
+            res = client.read(&mut tmp) => match res {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + CLIENT_HELLO_BUFFER_TIMEOUT);
+                }
+            },
+            res = upstream.peek(&mut peek_buf), if !upstream_closed => match res {
+                Ok(n) if n > 0 => {
+                    return Some(BufferedHello { bytes: buf, server_first: true, upstream_closed: false });
+                }
+                _ => upstream_closed = true,
+            },
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if deadline.is_some() => break,
+        }
+    }
+    Some(BufferedHello {
+        bytes: buf,
+        server_first: false,
+        upstream_closed,
+    })
+}
+
+async fn write_split_records<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    rec1: &[u8],
+    rec2: &[u8],
+) -> io::Result<()> {
+    stream.write_all(rec1).await?;
+    stream.flush().await?;
+    tokio::time::sleep(SPLIT_PACING).await;
+    stream.write_all(rec2).await?;
+    stream.flush().await
+}
+
+/// Sends `payload` on `stream` and waits for the first response bytes.
+async fn probe_first_bytes<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    payload: &[u8],
+    buf: &mut [u8],
+) -> Option<usize> {
+    stream.write_all(payload).await.ok()?;
+    stream.flush().await.ok()?;
+    match tokio::time::timeout(SPLIT_RESPONSE_TIMEOUT, stream.read(buf)).await {
+        Ok(Ok(n)) if n > 0 => Some(n),
+        _ => None,
     }
 }
 
+async fn relay_after_first_bytes<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: TcpStream,
+    mut upstream: S,
+    first: &[u8],
+    state_rx: &mut watch::Receiver<ProxyState>,
+    my_generation: u64,
+    kill_rx: &mut watch::Receiver<u64>,
+) -> io::Result<()> {
+    client.write_all(first).await?;
+    client.flush().await?;
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, COPY_BUF_SIZE, COPY_BUF_SIZE) => {}
+        _ = wait_for_kill_or_host(state_rx, my_generation, kill_rx) => {}
+    }
+    Ok(())
+}
+
+/// Recovery ladder after a TLS handshake was reset or blackholed:
+/// split ClientHello on the same IP (no DNS needed) -> DoH-resolved new IP -> Stage-2 exit.
 #[allow(clippy::too_many_arguments)]
 async fn try_recover_after_rst(
-    mut client: TcpStream,
+    client: TcpStream,
     tee_buf: Vec<u8>,
     host: String,
     connected_addr: SocketAddr,
@@ -700,6 +1008,8 @@ async fn try_recover_after_rst(
     mut state_rx: watch::Receiver<ProxyState>,
     config: Arc<ProxyConfig>,
     already_recovered_via_doh: bool,
+    split_already_tried: bool,
+    blackholed: bool,
 ) -> io::Result<()> {
     let Some((info, _)) = parse_client_hello(&tee_buf) else {
         return Ok(());
@@ -708,73 +1018,36 @@ async fn try_recover_after_rst(
         return Ok(());
     }
 
-    config.metrics.tls_rst.fetch_add(1, Ordering::Relaxed);
+    // A blackhole was already counted by the caller; count resets separately.
+    if !blackholed {
+        config.metrics.tls_rst.fetch_add(1, Ordering::Relaxed);
+    }
     if config.metrics.exit_node_active.load(Ordering::Relaxed) {
         config
             .metrics
             .exit_node_active_events
             .fetch_add(1, Ordering::Relaxed);
     }
+    let trigger = match (split_already_tried, blackholed) {
+        (true, true) => "known_split_blackhole",
+        (true, false) => "known_split_rst",
+        (false, true) => "blackhole",
+        (false, false) => "rst",
+    };
 
     let t0 = Instant::now();
+    let mut ubuf = [0u8; 8192];
 
-    // Layer-independent Rule 3 DoH check
-    if !already_recovered_via_doh {
-        let prev_ips = vec![connected_addr.ip()];
-        if let Some(new_addrs) =
-            query_doh_new_addrs(&host, connected_addr.port(), &prev_ips, &config).await
-        {
-            if let Ok((mut upstream2, _)) = connect_happy_eyeballs_addrs(new_addrs).await {
-                if upstream2.write_all(&tee_buf).await.is_ok() {
-                    let mut ubuf = [0u8; 8192];
-                    if let Ok(Ok(n)) =
-                        tokio::time::timeout(SPLIT_RESPONSE_TIMEOUT, upstream2.read(&mut ubuf)).await
-                    {
-                        if n > 0 {
-                            config.metrics.doh_recover_ok.fetch_add(1, Ordering::Relaxed);
-                            config
-                                .metrics
-                                .recovery_total_ms
-                                .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            let mut direct_kill = config.session451.subscribe_direct_kill(&host);
-                            client.write_all(&ubuf[..n]).await?;
-                            client.flush().await?;
-                            tokio::select! {
-                                _ = tokio::io::copy_bidirectional_with_sizes(
-                                    &mut client,
-                                    &mut upstream2,
-                                    COPY_BUF_SIZE,
-                                    COPY_BUF_SIZE,
-                                ) => {}
-                                _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut direct_kill) => {}
-                            }
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            config.metrics.doh_recover_fail.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    // 1x no-reload LOCAL_SPLIT on the same target IP
-    let mut split_failed = false;
-    if let Some((rec1, rec2)) = split_client_hello_records(&tee_buf) {
-        if let Ok(Ok(mut split_stream)) =
-            tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(connected_addr)).await
-        {
-            let _ = split_stream.set_nodelay(true);
-            if split_stream.write_all(&rec1).await.is_ok()
-                && split_stream.flush().await.is_ok()
+    // 1. Split ClientHello on the same IP: defeats SNI DPI without any DNS round trip.
+    if !split_already_tried {
+        if let Some((rec1, rec2)) = split_client_hello_records(&tee_buf) {
+            if let Ok(Ok(mut split_stream)) =
+                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(connected_addr)).await
             {
-                tokio::time::sleep(SPLIT_PACING).await;
-                if split_stream.write_all(&rec2).await.is_ok()
-                    && split_stream.flush().await.is_ok()
-                {
-                    let mut ubuf = [0u8; 8192];
+                let _ = split_stream.set_nodelay(true);
+                if write_split_records(&mut split_stream, &rec1, &rec2).await.is_ok() {
                     if let Ok(Ok(n)) =
-                        tokio::time::timeout(SPLIT_RESPONSE_TIMEOUT, split_stream.read(&mut ubuf))
-                            .await
+                        tokio::time::timeout(SPLIT_RESPONSE_TIMEOUT, split_stream.read(&mut ubuf)).await
                     {
                         if n > 0 {
                             config.metrics.local_split_ok.fetch_add(1, Ordering::Relaxed);
@@ -782,80 +1055,95 @@ async fn try_recover_after_rst(
                                 .metrics
                                 .recovery_total_ms
                                 .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            config.known_split_hosts.insert(&host);
+                            config.record_recovery(&host, trigger, "split", t0);
                             let mut direct_kill = config.session451.subscribe_direct_kill(&host);
-                            client.write_all(&ubuf[..n]).await?;
-                            client.flush().await?;
-                            tokio::select! {
-                                _ = tokio::io::copy_bidirectional_with_sizes(
-                                    &mut client,
-                                    &mut split_stream,
-                                    COPY_BUF_SIZE,
-                                    COPY_BUF_SIZE,
-                                ) => {}
-                                _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut direct_kill) => {}
-                            }
-                            return Ok(());
+                            return relay_after_first_bytes(
+                                client,
+                                split_stream,
+                                &ubuf[..n],
+                                &mut state_rx,
+                                my_generation,
+                                &mut direct_kill,
+                            )
+                            .await;
                         }
                     }
                 }
             }
+            config.metrics.local_split_fail.fetch_add(1, Ordering::Relaxed);
         }
-        split_failed = true;
-        config.metrics.local_split_fail.fetch_add(1, Ordering::Relaxed);
     }
 
-    // Stage-2 fallback if LOCAL_SPLIT failed and external proxy is configured
-    if split_failed {
-        if let Some(ext_proxy) = config.parsed_external_proxy() {
-            match open_exit_tunnel(
-                connected_addr.ip(),
-                connected_addr.port(),
-                &ext_proxy,
-                &config.metrics,
-                &config.doh,
-                config.allow_test_loopback,
-            )
-            .await
-            {
-                Ok(mut exit_stream) => {
-                    if exit_stream.write_all(&tee_buf).await.is_ok()
-                        && exit_stream.flush().await.is_ok()
-                    {
-                        let mut ubuf = [0u8; 8192];
-                        if let Ok(Ok(n)) =
-                            tokio::time::timeout(SPLIT_RESPONSE_TIMEOUT, exit_stream.read(&mut ubuf))
-                                .await
-                        {
-                            if n > 0 {
-                                config.metrics.stage2_ok.fetch_add(1, Ordering::Relaxed);
-                                config
-                                    .metrics
-                                    .recovery_total_ms
-                                    .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
-                                let mut exit_kill = config.session451.subscribe_exit_kill(&host);
-                                client.write_all(&ubuf[..n]).await?;
-                                client.flush().await?;
-                                tokio::select! {
-                                    _ = tokio::io::copy_bidirectional_with_sizes(
-                                        &mut client,
-                                        &mut exit_stream,
-                                        COPY_BUF_SIZE,
-                                        COPY_BUF_SIZE,
-                                    ) => {}
-                                    _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut exit_kill) => {}
-                                }
-                                return Ok(());
-                            }
-                        }
-                    }
-                    config.metrics.stage2_fail.fetch_add(1, Ordering::Relaxed);
+    // 2. The IP itself may be blocked: retry on a DoH-resolved address.
+    if !already_recovered_via_doh {
+        let prev_ips = vec![connected_addr.ip()];
+        if let Some(new_addrs) =
+            query_doh_new_addrs(&host, connected_addr.port(), &prev_ips, &config).await
+        {
+            if let Ok((mut upstream2, _)) = connect_happy_eyeballs_addrs(new_addrs).await {
+                if let Some(n) = probe_first_bytes(&mut upstream2, &tee_buf, &mut ubuf).await {
+                    config.metrics.doh_recover_ok.fetch_add(1, Ordering::Relaxed);
+                    config
+                        .metrics
+                        .recovery_total_ms
+                        .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    config.record_recovery(&host, trigger, "doh", t0);
+                    let mut direct_kill = config.session451.subscribe_direct_kill(&host);
+                    return relay_after_first_bytes(
+                        client,
+                        upstream2,
+                        &ubuf[..n],
+                        &mut state_rx,
+                        my_generation,
+                        &mut direct_kill,
+                    )
+                    .await;
                 }
-                Err(_) => {
-                    config.metrics.stage2_fail.fetch_add(1, Ordering::Relaxed);
+            }
+            config.metrics.doh_recover_fail.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // 3. Stage-2 external exit, when configured.
+    if let Some(ext_proxy) = config.parsed_external_proxy() {
+        match open_exit_tunnel(
+            connected_addr.ip(),
+            connected_addr.port(),
+            &ext_proxy,
+            &config.metrics,
+            &config.doh,
+            config.allow_test_loopback,
+        )
+        .await
+        {
+            Ok(mut exit_stream) => {
+                if let Some(n) = probe_first_bytes(&mut exit_stream, &tee_buf, &mut ubuf).await {
+                    config.metrics.stage2_ok.fetch_add(1, Ordering::Relaxed);
+                    config
+                        .metrics
+                        .recovery_total_ms
+                        .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    config.record_recovery(&host, trigger, "stage2", t0);
+                    let mut exit_kill = config.session451.subscribe_exit_kill(&host);
+                    return relay_after_first_bytes(
+                        client,
+                        exit_stream,
+                        &ubuf[..n],
+                        &mut state_rx,
+                        my_generation,
+                        &mut exit_kill,
+                    )
+                    .await;
                 }
+                config.metrics.stage2_fail.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                config.metrics.stage2_fail.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
+    config.record_recovery(&host, trigger, "fail", t0);
     Ok(())
 }
 
@@ -953,33 +1241,21 @@ fn split_host_port(authority: &str, default_port: u16) -> io::Result<(String, u1
     Ok((authority.to_string(), default_port))
 }
 
-fn parse_http_proxy_target<'a, I>(target: &str, headers: I) -> io::Result<(String, u16, String)>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    if let Some(rest) = target.strip_prefix("http://") {
-        let (authority, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        };
-        let (host, port) = split_host_port(authority, 80)?;
-        return Ok((host, port, path.to_string()));
-    }
-
-    for line in headers {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("host") {
-                let (host, port) = split_host_port(v.trim(), 80)?;
-                let path = if target.is_empty() { "/" } else { target };
-                return Ok((host, port, path.to_string()));
-            }
-        }
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "unsupported proxy request target",
-    ))
+/// Proxies only receive absolute-form targets. Origin-form (`GET / HTTP/1.1` with a Host
+/// header) is a direct request to the proxy port itself and would loop back into it.
+fn parse_http_proxy_target(target: &str) -> io::Result<(String, u16, String)> {
+    let Some(rest) = target.strip_prefix("http://") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported proxy request target",
+        ));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = split_host_port(authority, 80)?;
+    Ok((host, port, path.to_string()))
 }
 
 fn interleave_v6_v4(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -1101,5 +1377,33 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "expected immediate fallback without 250ms delay, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_proxy_target_requires_absolute_form() {
+        let (host, port, path) = parse_http_proxy_target("http://Example.com:8080/a?b").unwrap();
+        assert_eq!((host.as_str(), port, path.as_str()), ("Example.com", 8080, "/a?b"));
+        assert!(parse_http_proxy_target("/").is_err());
+        assert!(parse_http_proxy_target("").is_err());
+    }
+
+    #[test]
+    fn test_known_split_hosts_normalizes_and_evicts_oldest() {
+        let hosts = KnownSplitHosts::default();
+        hosts.insert("Blocked.Example.");
+        assert!(hosts.contains("blocked.example"));
+        hosts.remove("BLOCKED.example");
+        assert!(!hosts.contains("blocked.example"));
+
+        hosts.insert("h0.example");
+        std::thread::sleep(Duration::from_millis(2));
+        for i in 1..MAX_KNOWN_SPLIT_HOSTS {
+            hosts.insert(&format!("h{i}.example"));
+        }
+        hosts.insert("newest.example");
+        assert!(!hosts.contains("h0.example"), "oldest entry must be evicted at capacity");
+        assert!(hosts.contains("h1.example") && hosts.contains("newest.example"));
+        hosts.clear();
+        assert!(!hosts.contains("newest.example"));
     }
 }

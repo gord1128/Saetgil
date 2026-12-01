@@ -34,6 +34,7 @@ pub async fn run_watchdog(
     interval_ms: u64,
     timeout_ms: u64,
     max_failures: u32,
+    kickstart_label: Option<&str>,
 ) -> std::io::Result<()> {
     let pid_file = run_dir.join("daemon.pid");
     let port_file = run_dir.join("status.port");
@@ -82,11 +83,30 @@ pub async fn run_watchdog(
                         "[watchdog] daemon pid={pid} missed {consecutive_failures} probes; sending SIGKILL"
                     );
                     unsafe { libc::kill(pid, libc::SIGKILL) };
+                    if let Some(label) = kickstart_label {
+                        kickstart_launchd_job(label).await;
+                    }
                 }
                 consecutive_failures = 0;
                 last_pid = None;
             }
         }
+    }
+}
+
+/// The killed daemon may not be the launchd-managed one (an app-spawned daemon made the
+/// launchd instance exit 0 on the lock), in which case launchd would never restart it.
+/// `kickstart` without `-k` is a no-op for a job that is already running or restarting.
+async fn kickstart_launchd_job(label: &str) {
+    let target = format!("gui/{}/{label}", unsafe { libc::getuid() });
+    let res = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/bin/launchctl")
+            .args(["kickstart", &target])
+            .status()
+    })
+    .await;
+    if !matches!(res, Ok(Ok(status)) if status.success()) {
+        eprintln!("[watchdog] launchctl kickstart {label} failed: {res:?}");
     }
 }
 

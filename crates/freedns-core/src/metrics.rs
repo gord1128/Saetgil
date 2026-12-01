@@ -16,6 +16,7 @@ pub struct SessionMetrics {
     pub http_451_fail: AtomicU64,
     pub econnrefused: AtomicU64,
     pub tls_rst: AtomicU64,
+    pub blackhole_timeout: AtomicU64,
     pub exit_node_active_events: AtomicU64,
     pub exit_unreachable: AtomicU64,
     pub recovery_total_ms: AtomicU64,
@@ -37,6 +38,7 @@ pub struct MetricsSnapshot {
     pub http_451_fail: u64,
     pub econnrefused: u64,
     pub tls_rst: u64,
+    pub blackhole_timeout: u64,
     pub exit_node_active_events: u64,
     pub exit_unreachable: u64,
     pub recovery_total_ms: u64,
@@ -70,6 +72,7 @@ impl SessionMetrics {
         self.http_451_fail.store(0, Ordering::Relaxed);
         self.econnrefused.store(0, Ordering::Relaxed);
         self.tls_rst.store(0, Ordering::Relaxed);
+        self.blackhole_timeout.store(0, Ordering::Relaxed);
         self.exit_node_active_events.store(0, Ordering::Relaxed);
         self.exit_unreachable.store(0, Ordering::Relaxed);
         self.recovery_total_ms.store(0, Ordering::Relaxed);
@@ -91,6 +94,7 @@ impl SessionMetrics {
             http_451_fail: self.http_451_fail.load(Ordering::Relaxed),
             econnrefused: self.econnrefused.load(Ordering::Relaxed),
             tls_rst: self.tls_rst.load(Ordering::Relaxed),
+            blackhole_timeout: self.blackhole_timeout.load(Ordering::Relaxed),
             exit_node_active_events: self.exit_node_active_events.load(Ordering::Relaxed),
             exit_unreachable: self.exit_unreachable.load(Ordering::Relaxed),
             recovery_total_ms: self.recovery_total_ms.load(Ordering::Relaxed),

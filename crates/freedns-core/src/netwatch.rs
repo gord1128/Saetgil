@@ -1,12 +1,14 @@
 use crate::doh::{DohClient, NegativeDnsCache};
 use crate::guard::parse_scutil_dns_output;
 use crate::metrics::SessionMetrics;
-use crate::proxy::ProxyState;
+use crate::proxy::{KnownSplitHosts, ProxyState};
 use crate::session451::Session451Table;
 use std::ffi::{c_char, c_void, CString};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -93,19 +95,52 @@ pub fn read_split_dns_suffixes() -> Vec<String> {
     parse_scutil_dns_output(&String::from_utf8_lossy(&out.stdout))
 }
 
+const TAILSCALE_CLI_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs a CLI and returns its stdout if it exits successfully within `timeout`;
+/// a hung CLI is killed so it can never stall startup or network refresh.
+fn run_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain concurrently: `status --json` can exceed the pipe buffer.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    exited_ok.then_some(out)
+}
+
 pub fn detect_tailscale_exit_node() -> bool {
     let candidates = [
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         "tailscale",
     ];
     for bin in candidates {
-        let Ok(out) = Command::new(bin).args(["status", "--json"]).output() else {
+        let Some(stdout) = run_with_timeout(bin, &["status", "--json"], TAILSCALE_CLI_TIMEOUT)
+        else {
             continue;
         };
-        if !out.status.success() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&stdout) {
             if let Some(exit_status) = val.get("ExitNodeStatus") {
                 if !exit_status.is_null() {
                     return exit_status
@@ -128,6 +163,7 @@ pub fn spawn_netwatch(
     doh: Arc<DohClient>,
     negative_cache: Arc<NegativeDnsCache>,
     session451: Arc<Session451Table>,
+    known_split_hosts: Arc<KnownSplitHosts>,
     metrics: Arc<SessionMetrics>,
     state_tx: watch::Sender<ProxyState>,
 ) {
@@ -138,6 +174,7 @@ pub fn spawn_netwatch(
         &doh,
         &negative_cache,
         &session451,
+        &known_split_hosts,
         &metrics,
         &state_tx,
         false,
@@ -221,6 +258,7 @@ pub fn spawn_netwatch(
             let doh = doh.clone();
             let negative_cache = negative_cache.clone();
             let session451 = session451.clone();
+            let known_split_hosts = known_split_hosts.clone();
             let metrics = metrics.clone();
             let state_tx = state_tx.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -231,6 +269,7 @@ pub fn spawn_netwatch(
                     &doh,
                     &negative_cache,
                     &session451,
+                    &known_split_hosts,
                     &metrics,
                     &state_tx,
                     true,
@@ -249,6 +288,7 @@ pub fn refresh_network_state(
     doh: &DohClient,
     negative_cache: &Arc<NegativeDnsCache>,
     session451: &Arc<Session451Table>,
+    known_split_hosts: &KnownSplitHosts,
     metrics: &Arc<SessionMetrics>,
     state_tx: &watch::Sender<ProxyState>,
     bump_gen_on_change: bool,
@@ -279,6 +319,7 @@ pub fn refresh_network_state(
     metrics.exit_node_active.store(exit_active, Ordering::Relaxed);
     doh.flush_cache();
     negative_cache.flush_all();
+    known_split_hosts.clear();
     if bump_gen_on_change {
         session451.clear_all();
     }
