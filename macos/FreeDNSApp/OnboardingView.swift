@@ -318,12 +318,102 @@ private struct ExtensionDragTile: View {
             )
         )
         .contentShape(shape)
-        .onHover { isHovered = $0 }
-        .onDrag {
-            guard let folderURL else { return NSItemProvider() }
-            return NSItemProvider(object: folderURL as NSURL)
-        }
+        // Hover and tooltip live in the AppKit drag view: it sits on top and receives the mouse.
+        .overlay(FileURLDragSource(
+            url: folderURL,
+            help: folderURL?.path ?? "확장 폴더를 찾을 수 없습니다",
+            onHover: { isHovered = $0 }
+        ))
         .opacity(folderURL == nil ? 0.5 : 1)
-        .help(folderURL?.path ?? "확장 폴더를 찾을 수 없습니다")
+    }
+}
+
+/// Drags the folder itself as a `public.file-url`. SwiftUI's `.onDrag` hands file URLs to the
+/// drop target as a copy under ~/Library/Caches/com.apple.SwiftUI.Drag-*, so Aside would load
+/// that throwaway copy instead of the folder the app keeps in sync.
+private struct FileURLDragSource: NSViewRepresentable {
+    let url: URL?
+    let help: String
+    let onHover: (Bool) -> Void
+
+    func makeNSView(context: Context) -> DragView {
+        let view = DragView()
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: DragView, context: Context) {
+        view.url = url
+        view.toolTip = help
+        view.onHover = onHover
+    }
+
+    final class DragView: NSView, NSDraggingSource {
+        var url: URL?
+        var onHover: (Bool) -> Void = { _ in }
+        private var mouseDownEvent: NSEvent?
+        private static let dragThreshold: CGFloat = 3
+
+        // The onboarding window moves by its background; the tile must start a drag instead.
+        override var mouseDownCanMoveWindow: Bool { url == nil }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { url != nil }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self
+            ))
+        }
+
+        override func mouseEntered(with event: NSEvent) { onHover(true) }
+        override func mouseExited(with event: NSEvent) { onHover(false) }
+
+        override func mouseDown(with event: NSEvent) {
+            guard url != nil else {
+                super.mouseDown(with: event)
+                return
+            }
+            mouseDownEvent = event
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            mouseDownEvent = nil
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let url, let down = mouseDownEvent else { return }
+            let dx = event.locationInWindow.x - down.locationInWindow.x
+            let dy = event.locationInWindow.y - down.locationInWindow.y
+            guard hypot(dx, dy) >= Self.dragThreshold else { return }
+            mouseDownEvent = nil
+            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let side = min(bounds.height, 32)
+            let origin = convert(down.locationInWindow, from: nil)
+            item.setDraggingFrame(
+                NSRect(x: origin.x - side / 2, y: origin.y - side / 2, width: side, height: side),
+                contents: NSWorkspace.shared.icon(forFile: url.path)
+            )
+            beginDraggingSession(with: [item], event: down, source: self)
+        }
+
+        func draggingSession(
+            _ session: NSDraggingSession,
+            sourceOperationMaskFor context: NSDraggingContext
+        ) -> NSDragOperation {
+            context == .outsideApplication ? [.copy, .link, .generic] : []
+        }
+
+        func draggingSession(
+            _ session: NSDraggingSession,
+            endedAt screenPoint: NSPoint,
+            operation: NSDragOperation
+        ) {
+            // The pointer usually ends outside the tile; mouseExited is not delivered during a drag.
+            onHover(false)
+        }
     }
 }
