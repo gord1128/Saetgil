@@ -17,6 +17,8 @@ let nativeRevision = 0;
 let nativeState;
 let proxyConflict = false;
 let daemonReachable = false;
+// A worker restart starts from defaults, so status replies must wait for one real check.
+let statusChecked = false;
 
 let nmPort = null;
 let nmReconnectTimer = null;
@@ -456,6 +458,7 @@ function syncStatus() {
   if (!syncInFlight) {
     syncInFlight = syncStatusImpl().finally(() => {
       syncInFlight = null;
+      statusChecked = true;
     });
   }
   return syncInFlight;
@@ -653,7 +656,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg && msg.type === "freedns_status") {
-    sendResponse({
+    const status = () => ({
       active: Boolean(appliedPac),
       statusPort: lastStatusPort,
       generation: lastGeneration,
@@ -663,6 +666,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       proxyConflict,
       daemonReachable,
     });
+    if (!statusChecked) {
+      syncStatus().catch(() => {}).then(() => sendResponse(status()));
+      return true;
+    }
+    sendResponse(status());
     return false;
   }
 });

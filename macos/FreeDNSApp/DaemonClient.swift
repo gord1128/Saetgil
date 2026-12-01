@@ -410,8 +410,20 @@ final class DaemonClient: ObservableObject {
             || msg.contains("CONNECT read timeout") {
             return "외부 프록시 응답 시간이 초과되었습니다"
         }
+        if msg.contains("rejected CONNECT: 407") {
+            return "외부 프록시가 계정·비밀번호를 거부했습니다"
+        }
+        if msg.contains("not an HTTP CONNECT proxy") {
+            return "이 주소는 HTTP CONNECT 프록시가 아닌 것 같습니다 (주소·포트 확인)"
+        }
         if msg.contains("rejected CONNECT") {
             return "외부 프록시 인증 또는 연결이 거부되었습니다 (계정·비밀번호 확인)"
+        }
+        if msg.contains("did not resolve to a tailnet address") {
+            return "Tailnet 프록시 주소가 Tailnet IP로 확인되지 않습니다 (Tailscale 연결 확인)"
+        }
+        if msg.contains("host lookup timeout") {
+            return "프록시 서버 주소 조회 시간이 초과되었습니다"
         }
         if msg.contains("external proxy TLS error") {
             return "외부 프록시 TLS 연결에 실패했습니다 (인증서·주소 확인)"
@@ -632,7 +644,8 @@ final class DaemonClient: ObservableObject {
         draft.external_proxy_password = password
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let res = self.send(IpcRequest(cmd: "test_proxy", config: draft), timeoutSecs: 20)
+            // DoH + system DNS fallback + TLS + a real CONNECT can together exceed 20 s on a bad network.
+            let res = self.send(IpcRequest(cmd: "test_proxy", config: draft), timeoutSecs: 35)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isTestingProxy = false
@@ -881,6 +894,21 @@ final class DaemonClient: ObservableObject {
             return
         }
         NSWorkspace.shared.activateFileViewerSelecting([folder])
+    }
+
+    /// Opens recovery.log (one line per recovery: time, host, trigger, result) in the default
+    /// log viewer, so "why didn't this site open?" has an answer without a terminal.
+    func openRecoveryLog() {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/FreeDNS")
+        let log = dir.appendingPathComponent("recovery.log")
+        if FileManager.default.fileExists(atPath: log.path) {
+            NSWorkspace.shared.open(log)
+        } else {
+            // Nothing recovered yet: show the folder (created on first recovery, so make it now).
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
     }
 
     @discardableResult

@@ -193,11 +193,11 @@ struct MainWindowView: View {
             } else {
                 HStack(spacing: 6) {
                     StatusDot(
-                        color: client.metrics.ext_connected ? FreeDNSTheme.statusGreen : FreeDNSTheme.textSecondary,
+                        color: extLive ? FreeDNSTheme.statusGreen : FreeDNSTheme.textSecondary,
                         size: 6,
-                        activeHalo: client.metrics.ext_connected
+                        activeHalo: extLive
                     )
-                    Text(client.metrics.ext_connected ? "Aside 연결됨" : "Aside 대기")
+                    Text(!client.reachable ? "Aside 확인 불가" : client.metrics.ext_connected ? "Aside 연결됨" : "Aside 대기")
                         .font(FreeDNSTheme.suitMedium(12))
                 }
             }
@@ -206,7 +206,7 @@ struct MainWindowView: View {
                 .fill(Color.primary.opacity(0.18))
                 .frame(width: 1, height: 11)
 
-            Text("오늘 복구 \(client.todayRecoveryCount)건")
+            Text("세션 복구 \(client.todayRecoveryCount)건")
                 .font(FreeDNSTheme.suitMedium(12).monospacedDigit())
                 .foregroundColor(FreeDNSTheme.textSecondary)
         }
@@ -302,10 +302,10 @@ struct MainWindowView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Aside 확장")
                                         .font(FreeDNSTheme.suitMedium(13))
-                                    Text(client.metrics.ext_connected ? "연결됨" : "연결 대기")
+                                    Text(!client.reachable ? "확인 불가" : client.metrics.ext_connected ? "연결됨" : "연결 대기")
                                         .font(FreeDNSTheme.suitRegular(11))
                                         .foregroundColor(
-                                            client.metrics.ext_connected
+                                            extLive
                                                 ? FreeDNSTheme.statusGreen
                                                 : FreeDNSTheme.textSecondary
                                         )
@@ -416,7 +416,8 @@ struct MainWindowView: View {
                                         .buttonStyle(PrimaryPillButtonStyle(compact: true))
 
                                         Spacer()
-                                        if proxyDirty && client.proxyTestResult == nil && proxySaveFeedback == nil {
+                                        // A passing test proves the draft works, not that it was saved.
+                                        if proxyDirty && proxySaveFeedback == nil {
                                             Text("저장 필요")
                                                 .font(FreeDNSTheme.suitMedium(11))
                                                 .foregroundColor(FreeDNSTheme.statusAmber)
@@ -534,6 +535,12 @@ struct MainWindowView: View {
                             .font(FreeDNSTheme.suitRegular(12))
                             .foregroundColor(FreeDNSTheme.textSecondary)
 
+                            Button("복구 기록 열기") {
+                                client.openRecoveryLog()
+                            }
+                            .buttonStyle(.plain)
+                            .font(FreeDNSTheme.suitRegular(12))
+                            .foregroundColor(FreeDNSTheme.textSecondary)
                             if let resetMsg = sessionResetFeedback {
                                 Text(resetMsg)
                                     .font(FreeDNSTheme.suitMedium(11))
@@ -662,6 +669,9 @@ struct MainWindowView: View {
         advancedDirty = false
     }
 
+    /// Last known extension state is meaningless once the daemon stopped answering.
+    private var extLive: Bool { client.reachable && client.metrics.ext_connected }
+
     private func isValidIPAddress(_ s: String) -> Bool {
         var addr4 = in_addr()
         var addr6 = in6_addr()
@@ -671,10 +681,23 @@ struct MainWindowView: View {
     }
 
     private func applyAdvancedNetworkSettings() {
-        let suffixes = splitSuffixesDraft
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
+        // Accept what people paste: `*.corp.internal`, `.corp.internal`, a URL, or a full-width
+        // comma all mean the domain itself; the matcher only compares plain suffixes.
+        var suffixes: [String] = []
+        for raw in splitSuffixesDraft.split(whereSeparator: { $0 == "," || $0 == "，" || $0.isNewline }) {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let schemeEnd = s.range(of: "://") { s = String(s[schemeEnd.upperBound...]) }
+            if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
+            while s.hasPrefix("*.") || s.hasPrefix(".") { s.removeFirst(s.hasPrefix("*.") ? 2 : 1) }
+            while s.hasSuffix(".") { s.removeLast() }
+            if s.isEmpty { continue }
+            if s.contains(where: { $0 == "*" || $0.isWhitespace || $0 == ":" }) || s.contains("..") {
+                advancedFeedbackIsError = true
+                advancedFeedback = "도메인 형식이 아닙니다: \(raw.trimmingCharacters(in: .whitespaces))"
+                return
+            }
+            if !suffixes.contains(s) { suffixes.append(s) }
+        }
         let ips = sinkholeIpsDraft
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

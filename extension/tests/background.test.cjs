@@ -133,6 +133,9 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       });
       return reply;
     },
+    getStatusAsync: () => new Promise((resolve) => {
+      runtime.onMessage.fire({ type: 'freedns_status' }, {}, resolve);
+    }),
     fireProxyChange: (nextLevel) => {
       levelOfControl = nextLevel;
       vm.runInContext(`chrome.proxy.settings.onChange`, context).fire({ levelOfControl: nextLevel });
@@ -465,4 +468,16 @@ test('proxy conflict and daemon reachability are reported in status and badge', 
   await ext.state(null);
   st = ext.getStatus();
   assert.equal(st.daemonReachable, false);
+});
+
+test('first status reply after a worker restart waits for the initial sync', async () => {
+  // The worker boots with daemonReachable=false; the popup may ask before its first sync settles.
+  const ext = boot({ respond: () => on(60501) });
+  const st = await ext.getStatusAsync();
+  assert.equal(st.daemonReachable, true);
+  assert.equal(st.active, true);
+  assert.match(ext.value().pacScript.data, /:60501;/);
+
+  // Later replies stay synchronous once a check has completed.
+  assert.equal(ext.getStatus().daemonReachable, true);
 });

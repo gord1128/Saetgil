@@ -53,13 +53,13 @@ struct MenuPopoverView: View {
                         .font(FreeDNSTheme.suitRegular(12.5))
                         .foregroundColor(FreeDNSTheme.textSecondary)
                     Spacer()
-                    Text(client.metrics.ext_connected ? "연결됨" : "대기")
+                    Text(!client.reachable ? "확인 불가" : client.metrics.ext_connected ? "연결됨" : "대기")
                         .font(FreeDNSTheme.suitMedium(12.5))
                         .foregroundColor(FreeDNSTheme.textPrimary)
                 }
 
                 HStack {
-                    Text("오늘 복구")
+                    Text("세션 복구")
                         .font(FreeDNSTheme.suitRegular(12.5))
                         .foregroundColor(FreeDNSTheme.textSecondary)
                     Spacer()
