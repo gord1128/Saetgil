@@ -25,7 +25,18 @@ APP_PATH="${APP_PATH%/}"
 # only ever holds a complete, signed bundle and a failed build leaves the old install intact.
 STAGE_ROOT="$(dirname "$APP_PATH")/.freedns-staging.$$"
 STAGE_PATH="$STAGE_ROOT/$(basename "$APP_PATH")"
-trap 'rm -rf "$STAGE_ROOT"' EXIT
+# Hidden sibling (same volume) holding the previous bundle while the new one is swapped in.
+BACKUP_ROOT="$(dirname "$APP_PATH")/.freedns-backup.$$"
+BACKUP_PATH=""
+cleanup() {
+  rm -rf "$STAGE_ROOT"
+  # Interrupted mid-swap: never leave the destination empty when the old bundle still exists.
+  if [[ -n "$BACKUP_PATH" && -e "$BACKUP_PATH" && ! -e "$APP_PATH" ]]; then
+    mv "$BACKUP_PATH" "$APP_PATH" || echo "Restore failed: the previous bundle is at $BACKUP_PATH" >&2
+  fi
+  [[ -e "$APP_PATH" ]] && rm -rf "$BACKUP_ROOT" || true
+}
+trap cleanup EXIT
 
 MACOS_DIR="$STAGE_PATH/Contents/MacOS"
 RES_DIR="$STAGE_PATH/Contents/Resources"
@@ -77,55 +88,122 @@ wait_gone() {
 
 APP_BIN="$APP_PATH/Contents/MacOS/FreeDNS"
 DAEMON_BIN="$APP_PATH/Contents/MacOS/freednsd"
+
+# Stops the app or daemon at APP_PATH; returns 1 if it is still running. Callers that must abort
+# check the result, since a live process would keep the replaced binaries mapped.
+stop_app() {
+  osascript -e 'tell application id "dev.hyeonm9.freedns" to quit' >/dev/null 2>&1 || true
+  if ! wait_gone -fx "$APP_BIN"; then
+    pkill -TERM -fx "$APP_BIN" || true
+    wait_gone -fx "$APP_BIN" || return 1
+  fi
+  return 0
+}
+
+stop_daemon() {
+  # Both a clean quit and SIGTERM exit 0, so a LaunchAgent (SuccessfulExit=false) stays stopped
+  # until a kickstart restarts it.
+  "$DAEMON_BIN" ctl quit >/dev/null 2>&1 || true
+  if ! wait_gone -f "$DAEMON_BIN daemon"; then
+    pkill -TERM -f "$DAEMON_BIN daemon" || true
+    wait_gone -f "$DAEMON_BIN daemon" || return 1
+  fi
+  return 0
+}
+
 APP_WAS_RUNNING=0
 DAEMON_WAS_RUNNING=0
 LAUNCHAGENT_LOADED=0
+WATCHDOG_LOADED=0
 uid="$(id -u)"
 if [[ "$APP_PATH" == "$DEFAULT_APP_PATH" ]]; then
   # Installing over the live app: stop the old app and daemon so nothing keeps running the
   # replaced binaries (the daemon refuses native hosts whose code no longer matches).
   echo "[6/6] Stopping the running FreeDNS and installing..."
   launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && LAUNCHAGENT_LOADED=1
+  launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1 && WATCHDOG_LOADED=1
   if pgrep -fx "$APP_BIN" >/dev/null; then
     APP_WAS_RUNNING=1
-    osascript -e 'tell application id "dev.hyeonm9.freedns" to quit' >/dev/null 2>&1 || true
-    if ! wait_gone -fx "$APP_BIN"; then
-      pkill -TERM -fx "$APP_BIN" || true
-      wait_gone -fx "$APP_BIN" || { echo "FreeDNS app did not quit; aborting before install" >&2; exit 1; }
-    fi
+    stop_app || { echo "FreeDNS app did not quit; aborting before install" >&2; exit 1; }
   fi
   if pgrep -f "$DAEMON_BIN daemon" >/dev/null; then
     DAEMON_WAS_RUNNING=1
-    # Both a clean quit and SIGTERM exit 0, so a LaunchAgent (SuccessfulExit=false) stays stopped
-    # until the kickstart below.
-    "$DAEMON_BIN" ctl quit >/dev/null 2>&1 || true
-    if ! wait_gone -f "$DAEMON_BIN daemon"; then
-      pkill -TERM -f "$DAEMON_BIN daemon" || true
-      wait_gone -f "$DAEMON_BIN daemon" || { echo "freednsd did not stop; aborting before install" >&2; exit 1; }
-    fi
+    stop_daemon || { echo "freednsd did not stop; aborting before install" >&2; exit 1; }
   fi
 else
   echo "[6/6] Installing..."
 fi
 
-rm -rf "$APP_PATH"
-mv "$STAGE_PATH" "$APP_PATH"
+# Brings back whatever was running before the stop above, on whatever bundle is now installed.
+restart_previous() {
+  if (( DAEMON_WAS_RUNNING && LAUNCHAGENT_LOADED )); then
+    launchctl kickstart -k "gui/$uid/$DAEMON_LABEL" || true
+  fi
+  if (( WATCHDOG_LOADED )); then
+    launchctl kickstart -k "gui/$uid/$WATCHDOG_LABEL" || true
+  fi
+  # Without a LaunchAgent the app owns the daemon, so relaunching the app also respawns it.
+  if (( APP_WAS_RUNNING || (DAEMON_WAS_RUNNING && !LAUNCHAGENT_LOADED) )); then
+    echo "Relaunching $APP_PATH..."
+    open "$APP_PATH" || true
+  fi
+}
+
+# Puts the previous bundle back (if there was one) and restarts what was running.
+roll_back() {
+  rm -rf "$APP_PATH" || true
+  if [[ -n "$BACKUP_PATH" ]]; then
+    if ! mv "$BACKUP_PATH" "$APP_PATH"; then
+      echo "Rollback failed: the previous bundle is at $BACKUP_PATH" >&2
+      exit 1
+    fi
+    BACKUP_PATH=""
+    restart_previous
+  fi
+  exit 1
+}
+
+# Move the old bundle aside before swapping in the staged one, so a failed swap or a new daemon
+# that never answers can be undone instead of leaving $APP_PATH empty or broken.
+if [[ -e "$APP_PATH" ]]; then
+  rm -rf "$BACKUP_ROOT"
+  mkdir -p "$BACKUP_ROOT"
+  BACKUP_PATH="$BACKUP_ROOT/$(basename "$APP_PATH")"
+  mv "$APP_PATH" "$BACKUP_PATH"
+fi
+if ! mv "$STAGE_PATH" "$APP_PATH"; then
+  echo "Install failed: cannot move $STAGE_PATH into $APP_PATH" >&2
+  roll_back
+fi
 echo "Built and signed: $APP_PATH"
 
+# Only a LaunchAgent restart brings the daemon up before the app relaunch (an app-owned daemon
+# starts with the app), so that is the case that must answer before we commit to the new build.
 if (( DAEMON_WAS_RUNNING && LAUNCHAGENT_LOADED )); then
   echo "Restarting LaunchAgent daemon and watchdog on the new binaries..."
-  launchctl kickstart -k "gui/$uid/$DAEMON_LABEL"
-  if launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$uid/$WATCHDOG_LABEL"
+  launchctl kickstart -k "gui/$uid/$DAEMON_LABEL" || true
+  # The watchdog is restarted too, or it keeps watching the deleted old binary's process.
+  if (( WATCHDOG_LOADED )); then
+    launchctl kickstart -k "gui/$uid/$WATCHDOG_LABEL" || true
   fi
   # Let the daemon answer before the app starts, or the app's reconnect would kickstart it again.
+  STATUS_OK=0
   for _ in $(seq 1 50); do
-    "$DAEMON_BIN" ctl status >/dev/null 2>&1 && break
+    "$DAEMON_BIN" ctl status >/dev/null 2>&1 && { STATUS_OK=1; break; }
     sleep 0.1
   done
+  if (( STATUS_OK == 0 )); then
+    echo "freednsd did not answer ctl status on the new binaries; rolling back" >&2
+    stop_daemon || true
+    roll_back
+  fi
+  if (( APP_WAS_RUNNING )); then
+    echo "Relaunching $APP_PATH..."
+    open "$APP_PATH" || true
+  fi
+else
+  restart_previous
 fi
-# Without a LaunchAgent the app owns the daemon, so relaunching the app also respawns the daemon.
-if (( APP_WAS_RUNNING || (DAEMON_WAS_RUNNING && !LAUNCHAGENT_LOADED) )); then
-  echo "Relaunching $APP_PATH..."
-  open "$APP_PATH"
-fi
+
+rm -rf "$BACKUP_ROOT" || echo "Warning: could not remove the previous bundle at $BACKUP_ROOT" >&2
+BACKUP_PATH=""
