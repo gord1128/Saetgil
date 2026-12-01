@@ -180,6 +180,54 @@ fn native_host_reports_daemon_loss_and_reconnects() {
 }
 
 #[test]
+fn native_host_exits_after_its_binary_is_replaced() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let mut d = home.daemon(&[]);
+    // A private copy stands in for the installed binary that an app update swaps out.
+    let exe = home.0.join("freednsd-copy");
+    fs::copy(BIN, &exe).unwrap();
+    let mut nm = Process(
+        Command::new(&exe)
+            .arg("nm")
+            .arg("--run-dir")
+            .arg(home.run_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stream = nm.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut size = [0; 4];
+        while stream.read_exact(&mut size).is_ok() {
+            let mut bytes = vec![0; u32::from_le_bytes(size) as usize];
+            if stream.read_exact(&mut bytes).is_err() {
+                break;
+            }
+            if tx.send(serde_json::from_slice::<Value>(&bytes).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let first = rx.recv_timeout(TIMEOUT).expect("native message deadline");
+    assert_eq!(first["enabled"], true);
+
+    // Mid-install the binary is briefly missing: the host must keep retrying, not exit.
+    fs::remove_file(&exe).unwrap();
+    d.0.kill().unwrap();
+    d.0.wait().unwrap();
+    assert_eq!(rx.recv_timeout(TIMEOUT).expect("offline event")["event"], "offline");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(nm.0.try_wait().unwrap().is_none(), "host exited while the binary was missing");
+
+    // Once the new binary lands at the same path, the stale host exits for the extension to respawn.
+    fs::copy(BIN, &exe).unwrap();
+    nm.wait_success();
+}
+
+#[test]
 fn split_dns_update_preserves_live_proxy_listener() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let home = Scratch::new();

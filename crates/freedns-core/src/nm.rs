@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -79,6 +80,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
     // Background real-time state push subscriber over nm.sock
     let sub_sock = sock_path.clone();
     let sub_out = stdout.clone();
+    let started_exe = exe_identity();
     let sub_task = tokio::spawn(async move {
         let mut reported_offline = false;
         loop {
@@ -108,6 +110,18 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
                     return;
                 }
                 reported_offline = true;
+            }
+            // After an app update the daemon rejects this host forever (its running code no
+            // longer matches the binary on disk). Exit so the extension's reconnect spawns the
+            // new binary; a binary that is merely missing (mid-install) keeps us retrying.
+            let now_exe = exe_identity();
+            let replaced = match (started_exe, now_exe) {
+                (Some(old), Some(now)) => old != now,
+                (None, Some(_)) => true, // the file was swapped before we could record it
+                (_, None) => false,
+            };
+            if replaced {
+                std::process::exit(0);
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -182,6 +196,13 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
 
     sub_task.abort();
     res
+}
+
+/// Identity of the executable file on disk; an app update replaces the file (new inode)
+/// and re-signing rewrites it (new size/mtime), so any change means the binary was swapped.
+fn exe_identity() -> Option<(u64, u64, u64, i64, i64)> {
+    let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+    Some((meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec()))
 }
 
 async fn forward_to_nm_sock(sock_path: &Path, line: &str) -> io::Result<Vec<u8>> {
