@@ -320,6 +320,8 @@ pub fn refresh_network_state(
     doh.flush_cache();
     negative_cache.flush_all();
     known_split_hosts.clear();
+    // Exit failures on the previous network say nothing about this one.
+    crate::egress::reset_circuit_breaker();
     if bump_gen_on_change {
         session451.clear_all();
     }

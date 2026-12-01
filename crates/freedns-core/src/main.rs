@@ -36,7 +36,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{watch, Mutex};
 
@@ -222,6 +222,10 @@ fn spawn_ipc_listener(
                     if role == SocketRole::Nm {
                         if let Ok(req) = serde_json::from_str::<IpcRequest>(trimmed) {
                             if req.cmd == "subscribe" {
+                                // Held while the extension's native host stays subscribed, so
+                                // ext_connected flips as soon as the host comes or goes.
+                                let _subscriber = metrics.nm_subscriber();
+                                let mut probe = [0u8; 64];
                                 loop {
                                     let st = *sub_rx.borrow_and_update();
                                     let suffixes = sub_suffixes.read().unwrap().clone();
@@ -242,7 +246,18 @@ fn spawn_ipc_listener(
                                     {
                                         return;
                                     }
-                                    if sub_rx.changed().await.is_err() {
+                                    // The host never writes after `subscribe`; EOF means it exited.
+                                    let closed = loop {
+                                        tokio::select! {
+                                            changed = sub_rx.changed() => break changed.is_err(),
+                                            read = reader.read(&mut probe) => {
+                                                if matches!(read, Ok(0) | Err(_)) {
+                                                    break true;
+                                                }
+                                            }
+                                        }
+                                    };
+                                    if closed {
                                         return;
                                     }
                                 }
@@ -406,7 +421,6 @@ async fn handle_ipc_line(
                     *app_config.write().unwrap() = new_cfg.clone();
                 }
                 *extra_split_suffixes.write().unwrap() = new_cfg.extra_split_suffixes.clone();
-                crate::egress::reset_circuit_breaker();
                 refresh_network_state(
                     &split_suffixes,
                     &cli_split_suffixes,

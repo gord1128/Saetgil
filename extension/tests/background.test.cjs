@@ -155,6 +155,20 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       }
       return null;
     },
+    fireTimer(delay) {
+      for (const [id, t] of timers) {
+        if (t.delay !== delay) continue;
+        timers.delete(id);
+        t.fn();
+        return true;
+      }
+      return false;
+    },
+    fireProxyError: (details) => vm.runInContext('chrome.proxy.onProxyError', context).fire(details),
+    settle: async () => {
+      await vm.runInContext('syncInFlight ?? Promise.resolve()', context);
+      await vm.runInContext('stateApplyChain', context);
+    },
   };
 }
 
@@ -189,7 +203,18 @@ test('PAC sends localhost and *.localhost DIRECT but public hosts through the pr
   const route = (url, host) => vm.runInContext(`FindProxyForURL(${JSON.stringify(url)}, ${JSON.stringify(host)})`, sandbox);
   assert.equal(route('http://localhost:3000/', 'localhost'), 'DIRECT');
   assert.equal(route('http://app.localhost:3000/', 'app.localhost'), 'DIRECT');
+  // 0.0.0.0 reaches local services on macOS: keep it out of the proxy like other local ranges.
+  assert.equal(route('http://0.0.0.0:11434/', '0.0.0.0'), 'DIRECT');
   assert.equal(route('https://notlocalhost.com/', 'notlocalhost.com'), 'PROXY 127.0.0.1:60501; DIRECT');
+});
+
+test('a fatal proxy error right after a worker restart still re-checks the daemon', async () => {
+  // Fresh worker: appliedPac is unknown, but the persisted PAC is still routing traffic.
+  const ext = boot({ value: pac('old'), respond: () => null });
+  ext.fireProxyError({ fatal: true });
+  assert.equal(ext.fireTimer(2000), true, 'proxy error must schedule a status sync');
+  await ext.settle();
+  assert.deepEqual(ext.mutations, ['clear']);
 });
 
 test('native host reconnects fast after an update and backs off while it keeps failing', async () => {

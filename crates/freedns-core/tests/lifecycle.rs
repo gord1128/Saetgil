@@ -298,6 +298,59 @@ fn register_451_is_refused_without_an_external_proxy() {
 }
 
 #[test]
+fn ext_connected_follows_the_native_host_subscription() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let _d = home.daemon(&[]);
+    let ext_connected = || home.ctl("metrics")["metrics"]["ext_connected"].as_bool().unwrap();
+    let wait_for = |want: bool| {
+        let start = Instant::now();
+        while ext_connected() != want {
+            assert!(start.elapsed() < TIMEOUT, "ext_connected never became {want}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert!(!ext_connected());
+
+    // No ext_ping is ever sent: the subscription alone marks the extension connected.
+    let nm = Process(
+        Command::new(BIN)
+            .arg("nm")
+            .arg("--run-dir")
+            .arg(home.run_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(true);
+    drop(nm);
+    wait_for(false);
+}
+
+#[test]
+fn proxy_refuses_loopback_and_lan_ip_literals() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let _d = home.daemon(&[]);
+    let proxy_port = home.ctl("status")["proxy_port"].as_u64().unwrap() as u16;
+    let first_line = |request: String| {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        s.set_read_timeout(Some(TIMEOUT)).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        line
+    };
+    for target in ["0.0.0.0:9", "127.0.0.1:9", "[::ffff:127.0.0.1]:9", "[::1]:9", "192.168.1.1:9"] {
+        let line = first_line(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"));
+        assert!(line.starts_with("HTTP/1.1 403"), "CONNECT {target}: {line:?}");
+    }
+    let line = first_line("GET http://0.0.0.0:9/ HTTP/1.1\r\nHost: 0.0.0.0:9\r\n\r\n".into());
+    assert!(line.starts_with("HTTP/1.1 403"), "GET 0.0.0.0: {line:?}");
+}
+
+#[test]
 fn split_dns_update_preserves_live_proxy_listener() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let home = Scratch::new();

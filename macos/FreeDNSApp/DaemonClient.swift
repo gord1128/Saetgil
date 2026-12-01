@@ -304,6 +304,12 @@ final class DaemonClient: ObservableObject {
         syncBundledExtensionFolder()
         refreshAll()
         schedulePollTimer()
+        // With every window closed the next poll can be 15 s away; after sleep, ask right away.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refreshStatusAndMetrics()
+        }
     }
 
     deinit {

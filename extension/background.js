@@ -1,6 +1,6 @@
 const STATUS_PORTS = [43127, 43128, 43129];
 const NM_HOST_NAME = "dev.hyeonm9.freedns";
-const PRIVATE_OR_TAILNET_RE = /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)/;
+const PRIVATE_OR_TAILNET_RE = /^(0\.|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)/;
 
 let lastGeneration = 0;
 let lastBootId = null;
@@ -203,7 +203,7 @@ function buildPacScript(proxyPort, statusPort, bypassSuffixes) {
   const suffixesJson = JSON.stringify(Array.isArray(bypassSuffixes) ? bypassSuffixes : []);
   return `
 var BYPASS_SUFFIXES = ${suffixesJson};
-var PRIVATE_OR_TAILNET_RE = /^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.)/;
+var PRIVATE_OR_TAILNET_RE = /^(0\\.|127\\.|10\\.|192\\.168\\.|169\\.254\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.)/;
 var IPV6_LOCAL_RE = /^\\[(::1|fd7a:115c:a1e0:|fe80:|fc|fd)/i;
 
 function endsWithDomain(host, suffix) {
@@ -598,7 +598,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 if (chrome.proxy?.onProxyError?.addListener) {
   chrome.proxy.onProxyError.addListener((details) => {
-    if (!appliedPac || !details?.fatal) return;
+    // undefined (worker just restarted) may still hold a PAC: only a confirmed clear skips.
+    if (appliedPac === null || !details?.fatal) return;
     if (proxyErrorDebounce) return;
     proxyErrorDebounce = setTimeout(() => {
       proxyErrorDebounce = null;

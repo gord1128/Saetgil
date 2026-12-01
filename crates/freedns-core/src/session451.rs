@@ -17,7 +17,13 @@ pub struct Session451Table {
     entries: Mutex<HashMap<String, Session451Entry>>,
     direct_kill: Mutex<HashMap<String, watch::Sender<u64>>>,
     exit_kill: Mutex<HashMap<String, watch::Sender<u64>>>,
+    /// Wakes the reaper when the first entry is registered; it sleeps while the table is empty.
+    registered: tokio::sync::Notify,
 }
+
+/// Reaper cadence while entries can expire, and the kill-channel GC period while idle.
+const REAP_ACTIVE: Duration = Duration::from_millis(500);
+const REAP_IDLE: Duration = Duration::from_secs(30);
 
 pub struct ExitSlotGuard {
     table: Arc<Session451Table>,
@@ -39,6 +45,7 @@ impl Session451Table {
             entries: Mutex::new(HashMap::new()),
             direct_kill: Mutex::new(HashMap::new()),
             exit_kill: Mutex::new(HashMap::new()),
+            registered: tokio::sync::Notify::new(),
         })
     }
 
@@ -64,6 +71,7 @@ impl Session451Table {
                 },
             );
         }
+        self.registered.notify_one();
         // Immediately terminate all open Stage-0 direct tunnels for this host before ACK.
         Self::bump_signal(&self.direct_kill, &key);
     }
@@ -133,40 +141,49 @@ impl Session451Table {
     pub fn spawn_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let table = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(500));
             loop {
-                interval.tick().await;
-                let now = Instant::now();
-                let expired: Vec<String> = {
-                    let mut map = table.entries.lock().unwrap();
-                    let keys: Vec<String> = map
-                        .iter()
-                        .filter(|(_, e)| now >= e.expires_at)
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for k in &keys {
-                        map.remove(k);
-                    }
-                    keys
-                };
-                for k in expired {
-                    Self::bump_signal(&table.exit_kill, &k);
+                // No timed wakeups for a table that is almost always empty (no Stage-2 exit).
+                if table.entries.lock().unwrap().is_empty() {
+                    let _ = tokio::time::timeout(REAP_IDLE, table.registered.notified()).await;
+                } else {
+                    tokio::time::sleep(REAP_ACTIVE).await;
                 }
-                let active_keys: std::collections::HashSet<String> = {
-                    table.entries.lock().unwrap().keys().cloned().collect()
-                };
-                table
-                    .direct_kill
-                    .lock()
-                    .unwrap()
-                    .retain(|k, tx| tx.receiver_count() > 0 || active_keys.contains(k));
-                table
-                    .exit_kill
-                    .lock()
-                    .unwrap()
-                    .retain(|k, tx| tx.receiver_count() > 0 || active_keys.contains(k));
+                table.reap_expired();
+                table.prune_unused_kill_channels();
             }
         })
+    }
+
+    fn reap_expired(&self) {
+        let now = Instant::now();
+        let expired: Vec<String> = {
+            let mut map = self.entries.lock().unwrap();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, e)| now >= e.expires_at)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &keys {
+                map.remove(k);
+            }
+            keys
+        };
+        for k in expired {
+            Self::bump_signal(&self.exit_kill, &k);
+        }
+    }
+
+    fn prune_unused_kill_channels(&self) {
+        let active_keys: std::collections::HashSet<String> =
+            self.entries.lock().unwrap().keys().cloned().collect();
+        self.direct_kill
+            .lock()
+            .unwrap()
+            .retain(|k, tx| tx.receiver_count() > 0 || active_keys.contains(k));
+        self.exit_kill
+            .lock()
+            .unwrap()
+            .retain(|k, tx| tx.receiver_count() > 0 || active_keys.contains(k));
     }
 
     fn subscribe_signal(
@@ -204,25 +221,26 @@ mod tests {
         let exit_rx = table.subscribe_exit_kill("legal.example");
         let _slot = table.try_acquire_exit_slot("legal.example").unwrap();
         tokio::time::sleep(Duration::from_millis(2600)).await;
-        assert!(!table.is_active("legal.example"));
+        // The idle reaper was woken by register() and expired the entry on its own.
         assert!(exit_rx.has_changed().unwrap());
+        assert!(!table.is_active("legal.example"));
     }
 
     #[tokio::test]
-    async fn test_reaper_prunes_unused_kill_channels() {
+    async fn test_prune_drops_unused_kill_channels() {
         let table = Session451Table::new();
-        let _reaper = table.spawn_reaper();
 
         let direct_rx = table.subscribe_direct_kill("stale.example");
         let exit_rx = table.subscribe_exit_kill("stale.example");
-        assert_eq!(table.direct_kill.lock().unwrap().len(), 1);
+        let _live = table.subscribe_direct_kill("live.example");
+        table.prune_unused_kill_channels();
+        assert_eq!(table.direct_kill.lock().unwrap().len(), 2);
         assert_eq!(table.exit_kill.lock().unwrap().len(), 1);
 
         drop(direct_rx);
         drop(exit_rx);
-
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        assert!(table.direct_kill.lock().unwrap().is_empty());
+        table.prune_unused_kill_channels();
+        assert_eq!(table.direct_kill.lock().unwrap().keys().collect::<Vec<_>>(), ["live.example"]);
         assert!(table.exit_kill.lock().unwrap().is_empty());
     }
 }

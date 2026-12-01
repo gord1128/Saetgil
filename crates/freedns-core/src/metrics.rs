@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
@@ -22,6 +23,8 @@ pub struct SessionMetrics {
     pub recovery_total_ms: AtomicU64,
     pub exit_node_active: AtomicBool,
     pub ext_last_seen_unix: AtomicU64,
+    /// Open `subscribe` streams on nm.sock, i.e. live extension native hosts.
+    pub nm_subscribers: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -53,7 +56,21 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Counts one live nm.sock subscription for as long as it is held.
+pub struct NmSubscriberGuard(Arc<SessionMetrics>);
+
+impl Drop for NmSubscriberGuard {
+    fn drop(&mut self) {
+        self.0.nm_subscribers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl SessionMetrics {
+    pub fn nm_subscriber(self: &Arc<Self>) -> NmSubscriberGuard {
+        self.nm_subscribers.fetch_add(1, Ordering::Relaxed);
+        NmSubscriberGuard(self.clone())
+    }
+
     pub fn mark_ext_seen(&self) {
         self.ext_last_seen_unix
             .store(now_unix_secs(), Ordering::Relaxed);
@@ -79,8 +96,11 @@ impl SessionMetrics {
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
+        // A subscribed native host is the extension itself; the ping only covers the gap
+        // while a host reconnects.
         let last = self.ext_last_seen_unix.load(Ordering::Relaxed);
-        let ext_connected = last > 0 && now_unix_secs().saturating_sub(last) <= 45;
+        let ext_connected = self.nm_subscribers.load(Ordering::Relaxed) > 0
+            || (last > 0 && now_unix_secs().saturating_sub(last) <= 45);
         MetricsSnapshot {
             proxy_total_conns: self.proxy_total_conns.load(Ordering::Relaxed),
             doh_queries: self.doh_queries.load(Ordering::Relaxed),
