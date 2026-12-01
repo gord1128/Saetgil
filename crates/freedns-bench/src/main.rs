@@ -1093,6 +1093,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("refused.freedns.test=127.0.0.1")
         .arg("--test-doh-resolve")
         .arg("refused.freedns.test=::1")
+        .arg("--test-resolve")
+        .arg("mixed6.freedns.test=::,127.0.0.1")
+        .arg("--test-resolve")
+        .arg("mixedpriv.freedns.test=10.255.255.1,127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -1363,6 +1367,24 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(after_rf.econnrefused - before_rf.econnrefused, 1);
         assert_eq!(after_rf.stage2_ok - before_rf.stage2_ok, 1);
         println!("[PASS] T2-12 All-refused + DoH address refused -> Stage-2 CONNECT [::1] (DoH), not the system answer");
+
+        // Test 13: a stray `::` (IPv6 suppression) or private record next to a usable address is
+        // filtered, not treated as poisoning (DoH would return the same set and end in a 502).
+        for mixed in ["mixed6.freedns.test", "mixedpriv.freedns.test"] {
+            let before_mx = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+            let mut s_mx = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+            let req_mx = format!("CONNECT {mixed}:{echo_port} HTTP/1.1\r\nHost: {mixed}:{echo_port}\r\n\r\n");
+            s_mx.write_all(req_mx.as_bytes()).await?;
+            let mxn = tokio::time::timeout(Duration::from_secs(5), s_mx.read(&mut hbuf)).await??;
+            assert!(String::from_utf8_lossy(&hbuf[..mxn]).starts_with("HTTP/1.1 200"), "{mixed}");
+            s_mx.write_all(b"ping-mixed").await?;
+            let mut mx_echo = [0u8; 10];
+            tokio::time::timeout(Duration::from_secs(5), s_mx.read_exact(&mut mx_echo)).await??;
+            assert_eq!(&mx_echo, b"ping-mixed", "{mixed}");
+            let after_mx = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+            assert_eq!(after_mx.doh_queries, before_mx.doh_queries, "{mixed}: no DoH for a usable answer");
+        }
+        println!("[PASS] T2-13 Mixed answers (`::`+public, private+public): stray record filtered, direct, 0 DoH");
 
         // Test 6: Split DNS /status sync
         println!("[PASS] T2-6 /status bypass_suffixes synced from scutil --dns: {:?}", st.bypass_suffixes);

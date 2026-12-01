@@ -3,7 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsVerdict {
     TailnetExcluded,
-    /// Every answer is 0.0.0.0/:: — the user's DNS blocklist, not ISP poisoning.
+    /// The user's DNS blocklist answer (all 0.0.0.0/::, or an A-only 0.0.0.0 block), not ISP
+    /// poisoning.
     UserBlocked,
     Poisoned,
     CleanPublic,
@@ -82,12 +83,13 @@ pub fn is_disallowed_public_dest_ip(ip: IpAddr) -> bool {
 }
 
 pub fn ends_with_domain(host: &str, suffix: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    let s = suffix.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
-    if s.is_empty() {
+    let h = host.trim_end_matches('.').as_bytes();
+    let s = suffix.trim_start_matches('.').trim_end_matches('.').as_bytes();
+    if s.is_empty() || h.len() < s.len() {
         return false;
     }
-    h == s || (h.len() > s.len() && h.ends_with(&format!(".{s}")))
+    let tail = &h[h.len() - s.len()..];
+    tail.eq_ignore_ascii_case(s) && (h.len() == s.len() || h[h.len() - s.len() - 1] == b'.')
 }
 
 pub fn is_excluded_host(host: &str, split_dns_suffixes: &[String]) -> bool {
@@ -170,6 +172,11 @@ pub fn parse_scutil_dns_output(output: &str) -> Vec<String> {
     domains
 }
 
+/// Verdict on a system DNS answer. Poisoning is an answer with no usable public address, a
+/// sinkhole IP, or A records that are all unusable (an A-only poisoning next to a real AAAA
+/// would otherwise strand IPv4-only networks). One stray private or `::` record next to real
+/// public ones of the same family (IPv6 suppression, sloppy round-robin) is filtered out by the
+/// caller instead of failing over to DoH, which would return the same set and end in a 502.
 pub fn classify_local_dns_poisoning(
     ips: &[IpAddr],
     sinkhole_ips: &[IpAddr],
@@ -181,21 +188,36 @@ pub fn classify_local_dns_poisoning(
     if ips.iter().any(|ip| is_tailnet_ip(*ip)) {
         return DnsVerdict::TailnetExcluded;
     }
-    for &ip in ips {
-        if allow_test_loopback && ip.is_loopback() {
-            continue;
-        }
-        if is_private_or_reserved_non_tailnet_ip(ip) || sinkhole_ips.contains(&ip) {
-            return DnsVerdict::Poisoned;
-        }
+    if ips.iter().any(|ip| sinkhole_ips.contains(ip)) {
+        return DnsVerdict::Poisoned;
     }
-    DnsVerdict::CleanPublic
+    let usable = |ip: &IpAddr| (allow_test_loopback && ip.is_loopback()) || !is_private_or_reserved_non_tailnet_ip(*ip);
+    let has_v4 = ips.iter().any(IpAddr::is_ipv4);
+    if has_v4 && !ips.iter().any(|ip| ip.is_ipv4() && usable(ip)) {
+        return DnsVerdict::Poisoned;
+    }
+    if ips.iter().any(usable) {
+        DnsVerdict::CleanPublic
+    } else {
+        DnsVerdict::Poisoned
+    }
 }
 
 /// Ad/tracker-blocking resolvers answer blocked names with 0.0.0.0 and/or `::`; Korean ISP
 /// poisoning points at a warning-page IP instead. Such an answer is respected, not bypassed.
+/// A 0.0.0.0 A record next to a real AAAA is a blocklist that only filters A, so it counts too;
+/// a `::` next to a real A is IPv6 suppression, not a block.
 pub fn is_user_dns_block(ips: &[IpAddr]) -> bool {
-    !ips.is_empty() && ips.iter().all(|ip| ip.is_unspecified())
+    if ips.is_empty() {
+        return false;
+    }
+    if ips.iter().all(|ip| ip.is_unspecified()) {
+        return true;
+    }
+    // Only an A-only block: no real A record may sit next to the 0.0.0.0, nor a private one.
+    let zero_a = ips.iter().any(|ip| matches!(ip, IpAddr::V4(v4) if v4.is_unspecified()));
+    let real_a = ips.iter().any(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_unspecified()));
+    zero_a && !real_a && !ips.iter().any(|ip| !ip.is_unspecified() && is_private_or_reserved_non_tailnet_ip(*ip))
 }
 
 #[cfg(test)]
@@ -331,9 +353,43 @@ resolver #1
             ),
             DnsVerdict::Poisoned
         );
+        // A-only blocklist: 0.0.0.0 next to the real AAAA is still the user's block.
+        assert_eq!(
+            classify_local_dns_poisoning(
+                &["0.0.0.0".parse().unwrap(), "2404:6800:400a:1000::5f".parse().unwrap()],
+                &sinkhole,
+                false
+            ),
+            DnsVerdict::UserBlocked
+        );
+        // IPv6 suppression (`::` AAAA) or a stray private record next to a public A is usable.
+        for mixed in [["::", "93.184.216.34"], ["10.0.0.1", "93.184.216.34"], ["0.0.0.0", "93.184.216.34"]] {
+            let ips: Vec<IpAddr> = mixed.iter().map(|s| s.parse().unwrap()).collect();
+            assert_eq!(classify_local_dns_poisoning(&ips, &sinkhole, false), DnsVerdict::CleanPublic, "{mixed:?}");
+        }
+        // A-only poisoning next to a real AAAA: IPv4-only networks need the DoH A records.
+        let a_poisoned: Vec<IpAddr> = vec!["10.0.0.1".parse().unwrap(), "2606:4700::1".parse().unwrap()];
+        assert_eq!(classify_local_dns_poisoning(&a_poisoned, &sinkhole, false), DnsVerdict::Poisoned);
+        assert_eq!(
+            classify_local_dns_poisoning(&["2606:4700::1".parse().unwrap()], &sinkhole, false),
+            DnsVerdict::CleanPublic
+        );
+        // A warning-page IP among public ones is still poisoning.
+        assert_eq!(
+            classify_local_dns_poisoning(
+                &["121.189.57.82".parse().unwrap(), "93.184.216.34".parse().unwrap()],
+                &sinkhole,
+                false
+            ),
+            DnsVerdict::Poisoned
+        );
         assert_eq!(
             classify_local_dns_poisoning(&["93.184.216.34".parse().unwrap()], &sinkhole, false),
             DnsVerdict::CleanPublic
         );
+        assert!(ends_with_domain("Mail.Example.COM.", ".example.com"));
+        assert!(ends_with_domain("example.com", "example.com"));
+        assert!(!ends_with_domain("badexample.com", "example.com"));
+        assert!(!ends_with_domain("com", "example.com"));
     }
 }

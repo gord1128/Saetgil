@@ -3,7 +3,7 @@ use crate::doh::{DohClient, NegativeDnsCache};
 use crate::egress::open_exit_tunnel;
 use crate::guard::{
     classify_local_dns_poisoning, is_disallowed_public_dest_ip, is_excluded_host,
-    is_private_or_reserved_non_tailnet_ip, is_user_dns_block, DnsVerdict,
+    is_private_or_reserved_non_tailnet_ip, DnsVerdict,
 };
 use crate::metrics::SessionMetrics;
 use crate::recovery_log::RecoveryLog;
@@ -286,6 +286,12 @@ async fn handle_inner(
             .await;
         return Ok(());
     };
+    if forbidden_ip_literal(&host, &config) {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    }
     let excluded = {
         let suffixes = config.split_suffixes.read().unwrap();
         is_excluded_host(&host, &suffixes)
@@ -372,35 +378,40 @@ async fn handle_inner(
             return Ok(());
         }
     };
-    // A public hostname must not reach private space (blocks LNA bypass via e.g. *.nip.io).
-    // An all-private or sinkhole answer is treated as DNS poisoning and gets one DoH retry when
-    // recovery is on, except a 0.0.0.0/:: answer, which is the user's own DNS blocklist.
+    // Same verdict as CONNECT. A public hostname must not reach private space (blocks LNA
+    // bypass via e.g. *.nip.io); poisoning gets one DoH retry when recovery is on, and the
+    // user's own 0.0.0.0 blocklist answer is respected.
     if !excluded {
+        let sys_ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
         // Sinkhole IPs only mean something to recovery; with it off, match CONNECT and use them.
         let sinkholes = if config.auto_recover() { config.sinkhole_ips() } else { Vec::new() };
-        let usable = |ip: IpAddr| config.is_allowed_dest(ip) && !sinkholes.contains(&ip);
-        if addrs.iter().any(|a| usable(a.ip())) {
-            addrs.retain(|a| usable(a.ip()));
-        } else {
-            let t0 = Instant::now();
-            let sys_ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
-            let user_blocked = is_user_dns_block(&sys_ips);
-            let recovered = if config.auto_recover() && !user_blocked {
-                query_doh_new_addrs(&host, port, &sys_ips, &config).await
-            } else {
-                None
-            };
-            let Some(doh_addrs) = recovered else {
-                if !user_blocked {
-                    config.record_recovery(&host, "http_private", "blocked", t0);
-                }
+        match classify_local_dns_poisoning(&sys_ips, &sinkholes, config.allow_test_loopback) {
+            DnsVerdict::UserBlocked => {
                 let _ = client
                     .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                     .await;
                 return Ok(());
-            };
-            config.record_recovery(&host, "http_private", "doh", t0);
-            addrs = doh_addrs;
+            }
+            DnsVerdict::Poisoned => {
+                let t0 = Instant::now();
+                let recovered = if config.auto_recover() {
+                    query_doh_new_addrs(&host, port, &sys_ips, &config).await
+                } else {
+                    None
+                };
+                let Some(doh_addrs) = recovered else {
+                    config.record_recovery(&host, "http_private", "blocked", t0);
+                    let _ = client
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return Ok(());
+                };
+                config.record_recovery(&host, "http_private", "doh", t0);
+                addrs = doh_addrs;
+            }
+            DnsVerdict::CleanPublic | DnsVerdict::TailnetExcluded => {
+                addrs.retain(|a| config.is_allowed_dest(a.ip()));
+            }
         }
     }
 
@@ -470,6 +481,12 @@ async fn handle_connect(
     mut state_rx: watch::Receiver<ProxyState>,
     config: Arc<ProxyConfig>,
 ) -> io::Result<()> {
+    if forbidden_ip_literal(&host, &config) {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    }
     let excluded = {
         let suffixes = config.split_suffixes.read().unwrap();
         is_excluded_host(&host, &suffixes)
@@ -650,7 +667,11 @@ async fn handle_connect(
         return Ok(());
     }
 
-    // CleanPublic: Stage-0 Happy Eyeballs direct connect
+    // CleanPublic: Stage-0 Happy Eyeballs direct connect, minus stray private/`::` records.
+    let sys_addrs: Vec<SocketAddr> = sys_addrs
+        .into_iter()
+        .filter(|a| config.is_allowed_dest(a.ip()))
+        .collect();
     let connect_started = Instant::now();
     let connect_res = connect_happy_eyeballs_addrs_detailed(sys_addrs).await;
     match connect_res {
@@ -1244,6 +1265,12 @@ async fn query_doh_new_addrs(
     } else {
         Some(diff)
     }
+}
+
+/// IP literals skip the DNS checks, not the destination policy: a page must not reach
+/// loopback/LAN (e.g. `0.0.0.0`, `[::ffff:127.0.0.1]`) through the proxy. Tailnet stays allowed.
+fn forbidden_ip_literal(host: &str, config: &ProxyConfig) -> bool {
+    host.parse::<IpAddr>().is_ok_and(|ip| !config.is_allowed_dest(ip))
 }
 
 async fn resolve_system_addrs(
