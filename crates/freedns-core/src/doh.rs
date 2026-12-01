@@ -104,6 +104,8 @@ impl DohClient {
 
     pub fn flush_cache(&self) {
         self.positive_cache.lock().unwrap().clear();
+        self.resolver.clear_cache();
+        self.secondary_resolver.clear_cache();
     }
 
     pub async fn lookup_public_ips(&self, host: &str) -> Result<Vec<IpAddr>, String> {

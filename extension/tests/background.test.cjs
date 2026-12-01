@@ -171,6 +171,17 @@ test('daemon offline and recovery events clear and replace the PAC immediately',
   assert.deepEqual(ext.mutations, ['pac_script', 'clear', 'pac_script', 'clear']);
 });
 
+test('PAC sends localhost and *.localhost DIRECT but public hosts through the proxy', async () => {
+  const ext = boot({ respond: () => on(60501) });
+  await ext.sync();
+  const sandbox = vm.createContext({ isPlainHostName: (h) => !h.includes('.') });
+  vm.runInContext(ext.value().pacScript.data, sandbox);
+  const route = (url, host) => vm.runInContext(`FindProxyForURL(${JSON.stringify(url)}, ${JSON.stringify(host)})`, sandbox);
+  assert.equal(route('http://localhost:3000/', 'localhost'), 'DIRECT');
+  assert.equal(route('http://app.localhost:3000/', 'app.localhost'), 'DIRECT');
+  assert.equal(route('https://notlocalhost.com/', 'notlocalhost.com'), 'PROXY 127.0.0.1:60501; DIRECT');
+});
+
 test('an in-flight HTTP response cannot restore PAC after a newer offline event', async () => {
   let finish;
   const ext = boot({ respond: () => new Promise((resolve) => { finish = resolve; }) });

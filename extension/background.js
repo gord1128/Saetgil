@@ -190,9 +190,9 @@ function endsWithDomain(host, suffix) {
 
 function isLocalOrExcluded(host) {
   const h = (host || "").toLowerCase();
-  if (!h || h === "localhost" || !h.includes(".")) return true;
+  if (!h || !h.includes(".")) return true;
   if (PRIVATE_OR_TAILNET_RE.test(h) || h.startsWith("[")) return true;
-  if (endsWithDomain(h, "local") || endsWithDomain(h, "ts.net")) return true;
+  if (endsWithDomain(h, "local") || endsWithDomain(h, "localhost") || endsWithDomain(h, "ts.net")) return true;
   return lastBypassSuffixes.some((s) => endsWithDomain(h, s));
 }
 
@@ -218,7 +218,7 @@ function FindProxyForURL(url, host) {
   if (h === "127.0.0.1" && url.indexOf("127.0.0.1:${statusPort}/") !== -1) {
     return "DIRECT";
   }
-  if (h === "localhost" || isPlainHostName(h) || endsWithDomain(h, "local") || endsWithDomain(h, "ts.net")) {
+  if (isPlainHostName(h) || endsWithDomain(h, "localhost") || endsWithDomain(h, "local") || endsWithDomain(h, "ts.net")) {
     return "DIRECT";
   }
   if (PRIVATE_OR_TAILNET_RE.test(h) || IPV6_LOCAL_RE.test(h)) {

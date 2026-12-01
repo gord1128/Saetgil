@@ -1,12 +1,24 @@
-use std::net::{IpAddr, Ipv6Addr};
-#[cfg(test)]
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsVerdict {
     TailnetExcluded,
     Poisoned,
     CleanPublic,
+}
+
+/// IPv4 carried inside an IPv6 address (IPv4-mapped `::ffff:a.b.c.d` or NAT64 `64:ff9b::/96`);
+/// such addresses are judged by the embedded IPv4 everywhere.
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let s = v6.segments();
+    if s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let [_, _, _, _, _, _, _, _, _, _, _, _, a, b, c, d] = v6.octets();
+        return Some(Ipv4Addr::new(a, b, c, d));
+    }
+    None
 }
 
 /// Tailscale CGNAT (100.64.0.0/10) and Tailscale IPv6 ULA (fd7a:115c:a1e0::/48).
@@ -18,6 +30,9 @@ pub fn is_tailnet_ip(ip: IpAddr) -> bool {
             a == 100 && (64..=127).contains(&b)
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = embedded_ipv4(v6) {
+                return is_tailnet_ip(IpAddr::V4(v4));
+            }
             let s = v6.segments();
             s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
         }
@@ -31,21 +46,21 @@ pub fn is_private_or_reserved_non_tailnet_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, c, _] = v4.octets();
-            v4.is_unspecified()
+            a == 0 // 0.0.0.0/8 "this network"
                 || v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_multicast()
                 || v4.is_broadcast()
-                || (a == 192 && b == 0)
+                || (a == 192 && b == 0 && (c == 0 || c == 2)) // 192.0.0.0/24, TEST-NET-1
                 || (a == 198 && (b == 18 || b == 19))
                 || (a == 198 && b == 51 && c == 100)
                 || (a == 203 && b == 0 && c == 113)
                 || a >= 240
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_private_or_reserved_non_tailnet_ip(IpAddr::V4(mapped));
+            if let Some(v4) = embedded_ipv4(v6) {
+                return is_private_or_reserved_non_tailnet_ip(IpAddr::V4(v4));
             }
             let s = v6.segments();
             v6.is_unspecified()
@@ -54,7 +69,6 @@ pub fn is_private_or_reserved_non_tailnet_ip(ip: IpAddr) -> bool {
                 || s[0] == 0x2002 // 6to4
                 || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
-                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // NAT64
                 || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA (non-Tailnet)
                 || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
         }
@@ -76,14 +90,17 @@ pub fn ends_with_domain(host: &str, suffix: &str) -> bool {
 
 pub fn is_excluded_host(host: &str, split_dns_suffixes: &[String]) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if h.is_empty() || h == "localhost" || !h.contains('.') {
+    if h.is_empty() || !h.contains('.') {
         // Plain hostnames (no dot) include MagicDNS short names and local host aliases.
         return true;
     }
     if h.parse::<IpAddr>().is_ok() {
         return true;
     }
-    if ends_with_domain(&h, "local") || ends_with_domain(&h, "ts.net") {
+    if ends_with_domain(&h, "local")
+        || ends_with_domain(&h, "localhost")
+        || ends_with_domain(&h, "ts.net")
+    {
         return true;
     }
     split_dns_suffixes.iter().any(|s| ends_with_domain(&h, s))
@@ -204,6 +221,23 @@ mod tests {
         assert!(is_disallowed_public_dest_ip("64:ff9b::1".parse().unwrap()));
         assert!(is_disallowed_public_dest_ip("2001:db8::1".parse().unwrap()));
         assert!(!is_disallowed_public_dest_ip("93.184.216.34".parse().unwrap()));
+
+        // Only 192.0.0.0/24 and 192.0.2.0/24 are reserved; the rest of 192.0/16 is public
+        // (e.g. WordPress.com on 192.0.78.x).
+        assert!(!is_disallowed_public_dest_ip("192.0.78.9".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("192.0.0.170".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("192.0.2.1".parse().unwrap()));
+        // IPv4-mapped and NAT64 addresses are judged by the embedded IPv4, Tailnet included.
+        assert!(is_disallowed_public_dest_ip("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(!is_disallowed_public_dest_ip("64:ff9b::5db8:d822".parse().unwrap()));
+        assert!(is_tailnet_ip("::ffff:100.64.0.1".parse().unwrap()));
+        assert!(is_tailnet_ip("64:ff9b::6440:1".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("::ffff:100.64.0.1".parse().unwrap()));
+        assert!(is_disallowed_public_dest_ip("64:ff9b::6440:1".parse().unwrap()));
+
+        assert!(is_excluded_host("localhost", &[]));
+        assert!(is_excluded_host("App.Localhost.", &[]));
+        assert!(!is_excluded_host("notlocalhost.com", &[]));
     }
 
     #[test]
