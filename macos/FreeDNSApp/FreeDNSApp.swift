@@ -104,6 +104,58 @@ struct MenuPopoverView: View {
         }
         .frame(width: 268)
         .background(.ultraThinMaterial)
+        .background(WindowVisibilityReporter { client.setMenuVisible($0) })
+    }
+}
+
+/// Reports whether the hosting NSWindow (the MenuBarExtra panel) is on screen.
+private struct WindowVisibilityReporter: NSViewRepresentable {
+    let onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> ReporterView {
+        let view = ReporterView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ nsView: ReporterView, context: Context) {
+        nsView.onChange = onChange
+    }
+
+    final class ReporterView: NSView {
+        var onChange: (Bool) -> Void = { _ in }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            if let window {
+                for name in [
+                    NSWindow.didChangeOcclusionStateNotification,
+                    NSWindow.didBecomeKeyNotification,
+                    NSWindow.didResignKeyNotification,
+                    NSWindow.willCloseNotification,
+                ] {
+                    center.addObserver(self, selector: #selector(windowStateChanged), name: name, object: window)
+                }
+            }
+            report()
+        }
+
+        @objc private func windowStateChanged(_ notification: Notification) {
+            // Re-read after AppKit finishes ordering the panel in or out.
+            DispatchQueue.main.async { [weak self] in
+                self?.report()
+            }
+        }
+
+        private func report() {
+            guard let window else {
+                onChange(false)
+                return
+            }
+            onChange(window.isVisible && window.occlusionState.contains(.visible))
+        }
     }
 }
 

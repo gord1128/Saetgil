@@ -220,7 +220,29 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
             if !mOpen && !oOpen {
                 NSApp.setActivationPolicy(.accessory)
             }
+            self.reportVisibility()
         }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        reportVisibility()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        reportVisibility()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        reportVisibility()
+    }
+
+    /// Drives DaemonClient's adaptive poll interval (fast while a FreeDNS window is on screen).
+    private func reportVisibility() {
+        let visible = [mainWindow, onboardingWindow].contains { win in
+            guard let win else { return false }
+            return win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
+        }
+        DaemonClient.shared.setWindowsVisible(visible)
     }
 }
 
@@ -234,6 +256,8 @@ final class DaemonClient: ObservableObject {
     @Published var reachable: Bool = false
     @Published var hasCompletedInitialCheck: Bool = false
     @Published var isReconnecting: Bool = false
+    /// True while setLaunchAtLogin swaps the daemon owner; the toggle is disabled meanwhile.
+    @Published private(set) var isUpdatingLaunchAtLogin: Bool = false
     @Published var metrics = MetricsSnapshot()
     @Published var config = AppConfig()
     @Published var launchAtLogin: Bool = false
@@ -247,32 +271,80 @@ final class DaemonClient: ObservableObject {
 
     private var timer: Timer?
     private let runDir: String
-    private var activityToken: NSObjectProtocol?
+    /// Serializes state-changing/config IPC so requests reach the daemon in user order.
+    private let ipcQueue = DispatchQueue(label: "dev.hyeonm9.freedns.app.ipc", qos: .userInitiated)
+    /// Serializes launchctl/process lifecycle work. May hop to `ipcQueue` asynchronously;
+    /// `ipcQueue` must never call into this queue synchronously.
+    private let lifecycleQueue = DispatchQueue(label: "dev.hyeonm9.freedns.app.lifecycle", qos: .userInitiated)
     private var didCheckOnboarding = false
     private var didAutoStartDaemon = false
     private var toggleInFlightCount = 0
+    private var pollInFlight = false
+    private var pollRequestedWhileInFlight = false
+    private var configLoaded = false
+    private var configLoadInFlight = false
+    private var reconnectInFlight = false
+    private var reconnectRefreshRequested = false
+    /// Bumped when a toggle starts or its reply is applied; polls dispatched under an older
+    /// epoch must not overwrite enabled/proxy state.
+    private var stateEpoch: UInt64 = 0
+    private var windowsVisible = false
+    private var menuVisible = false
+
+    private static let daemonLabel = "dev.hyeonm9.freedns.daemon"
+    private static let watchdogLabel = "dev.hyeonm9.freedns.watchdog"
+    private static let visiblePollInterval: TimeInterval = 2
+    private static let hiddenPollInterval: TimeInterval = 15
 
     private init() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         self.runDir = "\(home)/Library/Application Support/FreeDNS/run"
-        self.activityToken = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "FreeDNS menu bar and main window control"
-        )
         self.launchAtLogin = Self.isLaunchAgentInstalled()
         installNativeMessagingManifestIfBundled()
         syncBundledExtensionFolder()
         refreshAll()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refreshStatusAndMetrics()
-        }
+        schedulePollTimer()
     }
 
     deinit {
         timer?.invalidate()
-        if let token = activityToken {
-            ProcessInfo.processInfo.endActivity(token)
+    }
+
+    private var isUIVisible: Bool { windowsVisible || menuVisible }
+
+    /// Main thread. Reports whether any FreeDNS window (main/settings/onboarding) is on screen.
+    func setWindowsVisible(_ visible: Bool) {
+        let wasVisible = isUIVisible
+        windowsVisible = visible
+        uiVisibilityChanged(from: wasVisible)
+    }
+
+    /// Main thread. Reports whether the menu bar popover is on screen.
+    func setMenuVisible(_ visible: Bool) {
+        let wasVisible = isUIVisible
+        menuVisible = visible
+        uiVisibilityChanged(from: wasVisible)
+    }
+
+    private func uiVisibilityChanged(from wasVisible: Bool) {
+        let visible = isUIVisible
+        guard visible != wasVisible else { return }
+        schedulePollTimer()
+        if visible {
+            refreshStatusAndMetrics()
         }
+    }
+
+    private func schedulePollTimer() {
+        timer?.invalidate()
+        let interval = isUIVisible ? Self.visiblePollInterval : Self.hiddenPollInterval
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self, !self.pollInFlight else { return }
+            self.refreshStatusAndMetrics()
+        }
+        t.tolerance = interval * 0.2
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     var effectiveState: EffectiveConnectionState {
@@ -359,32 +431,58 @@ final class DaemonClient: ObservableObject {
     }
 
     func refreshStatusAndMetrics() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        if pollInFlight {
+            pollRequestedWhileInFlight = true
+            return
+        }
+        pollInFlight = true
+        let epoch = stateEpoch
+        let completesReconnect = reconnectRefreshRequested
+        reconnectRefreshRequested = false
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let stRes = self.send(IpcRequest(cmd: "status"))
-            let mRes = self.send(IpcRequest(cmd: "metrics"))
+            let res = self.send(IpcRequest(cmd: "metrics"))
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                switch stRes {
+                self.pollInFlight = false
+                if completesReconnect {
+                    self.reconnectInFlight = false
+                }
+                let isCurrent = epoch == self.stateEpoch
+                switch res {
                 case .success(let st):
                     self.reachable = true
                     self.hasCompletedInitialCheck = true
                     self.isReconnecting = false
-                    self.enabled = st.enabled
-                    if self.toggleInFlightCount == 0 {
-                        self.desiredEnabled = st.enabled
+                    if isCurrent {
+                        self.enabled = st.enabled
+                        if self.toggleInFlightCount == 0 {
+                            self.desiredEnabled = st.enabled
+                        }
+                        self.proxyPort = st.proxy_port
+                        self.generation = st.generation
                     }
-                    self.proxyPort = st.proxy_port
-                    self.generation = st.generation
+                    if let snap = st.metrics {
+                        self.metrics = snap
+                    }
                     if self.lastErrorMessage == "프록시 서버에 연결할 수 없음" {
                         self.lastErrorMessage = nil
                     }
+                    if !self.configLoaded {
+                        self.loadConfig()
+                    }
                 case .failure:
                     self.reachable = false
-                    self.enabled = false
-                    self.proxyPort = 0
+                    if isCurrent {
+                        self.enabled = false
+                        self.proxyPort = 0
+                    }
                     self.lastErrorMessage = "프록시 서버에 연결할 수 없음"
-                    if !self.didAutoStartDaemon {
+                    if self.isUpdatingLaunchAtLogin || self.reconnectInFlight {
+                        // Daemon owner swap or reconnect in progress: keep showing "connecting",
+                        // and never respawn here (it would steal the single-instance lock).
+                        self.isReconnecting = true
+                    } else if !self.didAutoStartDaemon {
                         self.didAutoStartDaemon = true
                         self.reconnectDaemon()
                     } else {
@@ -392,20 +490,28 @@ final class DaemonClient: ObservableObject {
                         self.isReconnecting = false
                     }
                 }
-                if case .success(let m) = mRes, let snap = m.metrics {
-                    self.metrics = snap
+                if self.pollRequestedWhileInFlight {
+                    self.pollRequestedWhileInFlight = false
+                    // During a reconnect only its own delayed refresh may run; others would just fail.
+                    if !self.reconnectInFlight || self.reconnectRefreshRequested {
+                        self.refreshStatusAndMetrics()
+                    }
                 }
             }
         }
     }
 
     func loadConfig() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard !configLoadInFlight else { return }
+        configLoadInFlight = true
+        ipcQueue.async { [weak self] in
             guard let self else { return }
             let res = self.send(IpcRequest(cmd: "get_config"))
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.configLoadInFlight = false
                 if case .success(let reply) = res, let cfg = reply.config {
+                    self.configLoaded = true
                     self.config = cfg
                     if !self.didCheckOnboarding && !cfg.onboarding_done {
                         self.didCheckOnboarding = true
@@ -423,7 +529,7 @@ final class DaemonClient: ObservableObject {
     ) {
         let previousConfig = self.config
         self.config = newCfg
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        ipcQueue.async { [weak self] in
             guard let self else { return }
             let res = self.send(IpcRequest(cmd: "set_config", config: newCfg))
             DispatchQueue.main.async { [weak self] in
@@ -461,13 +567,15 @@ final class DaemonClient: ObservableObject {
     func toggle(_ on: Bool) {
         desiredEnabled = on
         toggleInFlightCount += 1
+        stateEpoch &+= 1
         let cmd = on ? "enable" : "disable"
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        ipcQueue.async { [weak self] in
             guard let self else { return }
             let res = self.send(IpcRequest(cmd: cmd))
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.toggleInFlightCount = max(0, self.toggleInFlightCount - 1)
+                self.stateEpoch &+= 1
                 switch res {
                 case .success(let st):
                     self.reachable = true
@@ -482,8 +590,10 @@ final class DaemonClient: ObservableObject {
                     self.lastErrorMessage = st.error.map(Self.localizeDaemonError)
                 case .failure:
                     self.reachable = false
-                    self.hasCompletedInitialCheck = true
-                    self.isReconnecting = false
+                    if !self.reconnectInFlight {
+                        self.hasCompletedInitialCheck = true
+                        self.isReconnecting = false
+                    }
                     self.lastErrorMessage = "프록시 서버에 연결할 수 없음"
                 }
             }
@@ -491,10 +601,16 @@ final class DaemonClient: ObservableObject {
     }
 
     func reconnectDaemon() {
+        guard !isUpdatingLaunchAtLogin, !reconnectInFlight else { return }
+        reconnectInFlight = true
         isReconnecting = true
-        ensureDaemonRunningIfBundled()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.refreshAll()
+        ensureDaemonRunningIfBundled { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                guard let self else { return }
+                // reconnectInFlight clears when the poll carrying this request completes.
+                self.reconnectRefreshRequested = true
+                self.refreshAll()
+            }
         }
     }
 
@@ -531,7 +647,7 @@ final class DaemonClient: ObservableObject {
     }
 
     func resetSession(completion: ((Bool) -> Void)? = nil) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        ipcQueue.async { [weak self] in
             guard let self else { return }
             let res = self.send(IpcRequest(cmd: "reset_session"))
             let ok = (try? res.get().ok) ?? false
@@ -543,15 +659,17 @@ final class DaemonClient: ObservableObject {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        guard !isUpdatingLaunchAtLogin else { return }
+        isUpdatingLaunchAtLogin = true
         launchAtLogin = enabled
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         let agentsDir = "\(home)/Library/LaunchAgents"
         let logsDir = "\(home)/Library/Logs/FreeDNS"
         let uid = getuid()
-        let labels = ["dev.hyeonm9.freedns.daemon", "dev.hyeonm9.freedns.watchdog"]
+        let labels = [Self.daemonLabel, Self.watchdogLabel]
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        lifecycleQueue.async { [weak self] in
             var allSucceeded = true
             if enabled {
                 do {
@@ -594,7 +712,12 @@ final class DaemonClient: ObservableObject {
                         }
                         try outData.write(to: URL(fileURLWithPath: dst), options: .atomic)
                         _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
-                        let rc = Self.runLaunchctl(["bootstrap", "gui/\(uid)", dst])
+                        if label == Self.daemonLabel {
+                            // A daemon spawned by the app would keep the single-instance lock, so the
+                            // launchd instance would exit 0 and never be restarted (SuccessfulExit=false).
+                            self?.stopReachableDaemon()
+                        }
+                        let rc = Self.bootstrapWithRetry(domain: "gui/\(uid)", plistPath: dst)
                         if rc != 0 {
                             allSucceeded = false
                         }
@@ -614,10 +737,22 @@ final class DaemonClient: ObservableObject {
                         }
                     }
                 }
+                // bootout killed the launchd-managed daemon; keep protection on with a bundled one.
+                if self?.waitForDaemon(answering: false) == true {
+                    Self.spawnBundledDaemon()
+                }
+            }
+            if self?.waitForDaemon(answering: true) != true {
+                allSucceeded = false
             }
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.isUpdatingLaunchAtLogin = false
+                if !self.reconnectInFlight {
+                    self.isReconnecting = false
+                }
+                self.refreshStatusAndMetrics()
                 let actual = Self.isLaunchAgentInstalled()
                 self.launchAtLogin = actual
                 if !allSucceeded || actual != enabled {
@@ -757,13 +892,17 @@ final class DaemonClient: ObservableObject {
     func quitAll() {
         let shouldBootoutWatchdog = launchAtLogin
         let uid = getuid()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        lifecycleQueue.async { [weak self] in
             if shouldBootoutWatchdog {
-                _ = Self.runLaunchctl(["bootout", "gui/\(uid)/dev.hyeonm9.freedns.watchdog"])
+                _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(Self.watchdogLabel)"])
             }
-            _ = self?.send(IpcRequest(cmd: "quit"))
-            DispatchQueue.main.async {
-                NSApplication.shared.terminate(nil)
+            // Hop to ipcQueue so pending config/toggle requests reach the daemon before quit.
+            guard let self else { return }
+            self.ipcQueue.async { [weak self] in
+                _ = self?.send(IpcRequest(cmd: "quit"))
+                DispatchQueue.main.async {
+                    NSApplication.shared.terminate(nil)
+                }
             }
         }
     }
@@ -795,7 +934,21 @@ final class DaemonClient: ObservableObject {
         }
     }
 
-    private func ensureDaemonRunningIfBundled() {
+    /// Starts the daemon: through launchd when the LaunchAgent is loaded (so launchd stays the
+    /// single owner), otherwise by spawning the bundled binary. Runs off the main thread.
+    private func ensureDaemonRunningIfBundled(completion: @escaping () -> Void) {
+        lifecycleQueue.async {
+            let target = "gui/\(getuid())/\(Self.daemonLabel)"
+            if Self.runLaunchctl(["print", target]) == 0 {
+                Self.runLaunchctl(["kickstart", "-k", target])
+            } else {
+                Self.spawnBundledDaemon()
+            }
+            completion()
+        }
+    }
+
+    private static func spawnBundledDaemon() {
         let daemonBin = Bundle.main.bundleURL
             .appendingPathComponent("Contents/MacOS/freednsd")
             .path
@@ -808,11 +961,50 @@ final class DaemonClient: ObservableObject {
         try? task.run()
     }
 
+    /// Background thread only.
+    private func daemonAnswers() -> Bool {
+        if case .success = send(IpcRequest(cmd: "status"), timeoutSecs: 1) {
+            return true
+        }
+        return false
+    }
+
+    /// Background thread only. Polls up to `timeout` until the socket's answering state matches.
+    @discardableResult
+    private func waitForDaemon(answering: Bool, timeout: TimeInterval = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if daemonAnswers() == answering { return true }
+            if Date() >= deadline { return false }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
+    /// Background thread only. Asks a reachable daemon to quit and waits for its socket to close.
+    private func stopReachableDaemon() {
+        guard daemonAnswers() else { return }
+        _ = send(IpcRequest(cmd: "quit"), timeoutSecs: 2)
+        waitForDaemon(answering: false)
+    }
+
     private static func isLaunchAgentInstalled() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         return FileManager.default.fileExists(
-            atPath: "\(home)/Library/LaunchAgents/dev.hyeonm9.freedns.daemon.plist"
+            atPath: "\(home)/Library/LaunchAgents/\(daemonLabel).plist"
         )
+    }
+
+    /// `bootstrap` right after `bootout` can fail transiently (e.g. exit 5/37) while launchd
+    /// finishes unloading the old job; retry up to 5 times, 200 ms apart.
+    private static func bootstrapWithRetry(domain: String, plistPath: String) -> Int32 {
+        var rc = runLaunchctl(["bootstrap", domain, plistPath])
+        var retries = 0
+        while rc != 0 && retries < 5 {
+            retries += 1
+            Thread.sleep(forTimeInterval: 0.2)
+            rc = runLaunchctl(["bootstrap", domain, plistPath])
+        }
+        return rc
     }
 
     @discardableResult

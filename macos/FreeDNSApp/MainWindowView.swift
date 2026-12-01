@@ -296,6 +296,7 @@ struct MainWindowView: View {
                                     set: { client.setLaunchAtLogin($0) }
                                 )
                             )
+                            .disabled(client.isUpdatingLaunchAtLogin)
                             HairlineDivider(inset: 14)
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
