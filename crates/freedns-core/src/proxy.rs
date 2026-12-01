@@ -3,7 +3,7 @@ use crate::doh::{DohClient, NegativeDnsCache};
 use crate::egress::open_exit_tunnel;
 use crate::guard::{
     classify_local_dns_poisoning, is_disallowed_public_dest_ip, is_excluded_host,
-    is_private_or_reserved_non_tailnet_ip, DnsVerdict,
+    is_private_or_reserved_non_tailnet_ip, is_user_dns_block, DnsVerdict,
 };
 use crate::metrics::SessionMetrics;
 use crate::recovery_log::RecoveryLog;
@@ -373,20 +373,24 @@ async fn handle_inner(
         }
     };
     // A public hostname must not reach private space (blocks LNA bypass via e.g. *.nip.io).
-    // An all-private answer is treated as DNS poisoning and gets one DoH retry when recovery is on.
+    // An all-private answer is treated as DNS poisoning and gets one DoH retry when recovery is on,
+    // except a 0.0.0.0/:: answer, which is the user's own DNS blocklist (ad/tracker blocking).
     if !excluded {
         if addrs.iter().any(|a| config.is_allowed_dest(a.ip())) {
             addrs.retain(|a| config.is_allowed_dest(a.ip()));
         } else {
             let t0 = Instant::now();
             let sys_ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
-            let recovered = if config.auto_recover() {
+            let user_blocked = is_user_dns_block(&sys_ips);
+            let recovered = if config.auto_recover() && !user_blocked {
                 query_doh_new_addrs(&host, port, &sys_ips, &config).await
             } else {
                 None
             };
             let Some(doh_addrs) = recovered else {
-                config.record_recovery(&host, "http_private", "blocked", t0);
+                if !user_blocked {
+                    config.record_recovery(&host, "http_private", "blocked", t0);
+                }
                 let _ = client
                     .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                     .await;
@@ -528,6 +532,13 @@ async fn handle_connect(
         let sinkholes = config.sinkhole_ips();
         classify_local_dns_poisoning(&sys_ips, &sinkholes, config.allow_test_loopback)
     };
+    if verdict == DnsVerdict::UserBlocked {
+        // Honour the user's DNS blocklist instead of "recovering" around it.
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
+    }
 
     // Pure Stage-0 path for excluded hosts (Tailnet / Split DNS / LAN / IP literals)
     if excluded || verdict == DnsVerdict::TailnetExcluded {

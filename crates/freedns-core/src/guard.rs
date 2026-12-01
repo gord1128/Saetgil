@@ -3,6 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsVerdict {
     TailnetExcluded,
+    /// Every answer is 0.0.0.0/:: — the user's DNS blocklist, not ISP poisoning.
+    UserBlocked,
     Poisoned,
     CleanPublic,
 }
@@ -168,6 +170,9 @@ pub fn classify_local_dns_poisoning(
     sinkhole_ips: &[IpAddr],
     allow_test_loopback: bool,
 ) -> DnsVerdict {
+    if is_user_dns_block(ips) {
+        return DnsVerdict::UserBlocked;
+    }
     if ips.iter().any(|ip| is_tailnet_ip(*ip)) {
         return DnsVerdict::TailnetExcluded;
     }
@@ -180,6 +185,12 @@ pub fn classify_local_dns_poisoning(
         }
     }
     DnsVerdict::CleanPublic
+}
+
+/// Ad/tracker-blocking resolvers answer blocked names with 0.0.0.0 and/or `::`; Korean ISP
+/// poisoning points at a warning-page IP instead. Such an answer is respected, not bypassed.
+pub fn is_user_dns_block(ips: &[IpAddr]) -> bool {
+    !ips.is_empty() && ips.iter().all(|ip| ip.is_unspecified())
 }
 
 #[cfg(test)]
@@ -287,6 +298,23 @@ resolver #4
         );
         assert_eq!(
             classify_local_dns_poisoning(&["121.189.57.82".parse().unwrap()], &sinkhole, false),
+            DnsVerdict::Poisoned
+        );
+        assert_eq!(
+            classify_local_dns_poisoning(
+                &["0.0.0.0".parse().unwrap(), "::".parse().unwrap()],
+                &sinkhole,
+                false
+            ),
+            DnsVerdict::UserBlocked
+        );
+        // A blocklist zero mixed with a real private answer is still poisoning.
+        assert_eq!(
+            classify_local_dns_poisoning(
+                &["0.0.0.0".parse().unwrap(), "10.0.0.1".parse().unwrap()],
+                &sinkhole,
+                false
+            ),
             DnsVerdict::Poisoned
         );
         assert_eq!(

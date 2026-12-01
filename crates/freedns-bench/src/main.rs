@@ -1017,6 +1017,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("stale.freedns.test=127.0.0.1")
         .arg("--test-doh-resolve")
         .arg("stale.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("adblock.freedns.test=0.0.0.0,::")
+        .arg("--test-doh-resolve")
+        .arg("adblock.freedns.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -1194,6 +1198,25 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(after_stale.tls_rst - before_stale.tls_rst, 1, "only the learning connection eats an RST");
         assert_eq!(stale_splits.load(Ordering::Relaxed), 2);
         println!("[PASS] T2-8 Stale preconnect to a known split host: one reconnect, split sent up front (no RST, no split_fail)");
+
+        // Test 9: a 0.0.0.0/:: answer is the user's DNS blocklist -> 403 without a DoH bypass
+        let before_ab = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        for req_ab in [
+            format!("CONNECT adblock.freedns.test:{echo_port} HTTP/1.1\r\nHost: adblock.freedns.test:{echo_port}\r\n\r\n"),
+            format!("GET http://adblock.freedns.test:{echo_port}/ HTTP/1.1\r\nHost: adblock.freedns.test:{echo_port}\r\n\r\n"),
+        ] {
+            let mut s_ab = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+            s_ab.write_all(req_ab.as_bytes()).await?;
+            let abn = s_ab.read(&mut hbuf).await?;
+            assert!(
+                String::from_utf8_lossy(&hbuf[..abn]).starts_with("HTTP/1.1 403"),
+                "blocklisted name must be refused: {:?}",
+                String::from_utf8_lossy(&hbuf[..abn])
+            );
+        }
+        let after_ab = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_ab.doh_queries, before_ab.doh_queries, "DNS blocklist answers must not be bypassed via DoH");
+        println!("[PASS] T2-9 DNS blocklist answer (0.0.0.0/::): CONNECT and plain HTTP 403, 0 DoH queries");
 
         // Test 6: Split DNS /status sync
         println!("[PASS] T2-6 /status bypass_suffixes synced from scutil --dns: {:?}", st.bypass_suffixes);
