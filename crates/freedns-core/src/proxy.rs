@@ -673,7 +673,9 @@ async fn handle_connect(
             if all_refused_no_timeout {
                 config.metrics.econnrefused.fetch_add(1, Ordering::Relaxed);
                 let t0 = Instant::now();
+                let mut doh_ip = None;
                 if let Some(doh_addrs) = query_doh_new_addrs(&host, port, &sys_ips, &config).await {
+                    doh_ip = doh_addrs.first().map(|a| a.ip());
                     if let Ok((upstream, connected_addr)) =
                         connect_happy_eyeballs_addrs(doh_addrs).await
                     {
@@ -699,10 +701,14 @@ async fn handle_connect(
                     config.metrics.doh_recover_fail.fetch_add(1, Ordering::Relaxed);
                 }
 
-                // Stage-2 fallback on ECONNREFUSED when configured
+                // Stage-2 fallback on ECONNREFUSED when configured: target the DoH address, since
+                // the system answer is the one that just refused.
                 if let Some(ext_proxy) = config.parsed_external_proxy() {
-                    if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config).await
-                    {
+                    let target_ip = match doh_ip {
+                        Some(ip) => Some(ip),
+                        None => resolve_verified_public_ip(&host, port, &config).await,
+                    };
+                    if let Some(target_ip) = target_ip {
                         if let Ok(mut exit_stream) = open_exit_tunnel(
                             target_ip,
                             port,
@@ -1187,23 +1193,28 @@ async fn try_recover_after_rst(
     Ok(())
 }
 
+/// Stage-2 target for a host. The exit is used because the direct route failed or is blocked,
+/// so the DoH answer wins: system DNS may hold a public ISP warning IP that looks clean. A clean,
+/// non-sinkhole system answer is the fallback when DoH is unavailable for this host.
 async fn resolve_verified_public_ip(host: &str, port: u16, config: &ProxyConfig) -> Option<IpAddr> {
-    if let Ok(addrs) = resolve_system_addrs(host, port, config).await {
-        for addr in addrs {
-            let ip = addr.ip();
-            if (config.allow_test_loopback && ip.is_loopback()) || !is_disallowed_public_dest_ip(ip) {
-                return Some(ip);
+    let acceptable = |ip: IpAddr| (config.allow_test_loopback && ip.is_loopback()) || !is_disallowed_public_dest_ip(ip);
+    if !config.negative_cache.is_negative(host) {
+        match config.doh.lookup_public_ips(host).await {
+            Ok(ips) => {
+                if let Some(ip) = ips.into_iter().find(|ip| acceptable(*ip)) {
+                    return Some(ip);
+                }
             }
+            Err(_) => config.negative_cache.mark_transient_error(host),
         }
     }
-    if let Ok(ips) = config.doh.lookup_public_ips(host).await {
-        for ip in ips {
-            if (config.allow_test_loopback && ip.is_loopback()) || !is_disallowed_public_dest_ip(ip) {
-                return Some(ip);
-            }
-        }
-    }
-    None
+    let sinkholes = config.sinkhole_ips();
+    resolve_system_addrs(host, port, config)
+        .await
+        .ok()?
+        .into_iter()
+        .map(|a| a.ip())
+        .find(|ip| acceptable(*ip) && !sinkholes.contains(ip))
 }
 
 async fn query_doh_new_addrs(

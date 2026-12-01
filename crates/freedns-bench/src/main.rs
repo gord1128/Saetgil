@@ -334,6 +334,18 @@ async fn wait_for_status_port_file(path: &Path) -> io::Result<u16> {
     }
 }
 
+/// A port with no listener on 127.0.0.1 or ::1 (both probes are closed on return).
+fn free_port_on_both_loopbacks() -> io::Result<u16> {
+    for _ in 0..20 {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = v4.local_addr()?.port();
+        if std::net::TcpListener::bind(("::1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AddrInUse, "no port free on both 127.0.0.1 and ::1"))
+}
+
 async fn wait_for_status(status_port: u16) -> io::Result<StatusReply> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1021,6 +1033,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let (post_sh_port, _post_sh_task) = start_post_server_hello_rst_server().await?;
     let (ip_block_port, _ip_block_tasks) = start_rst_v4_echo_v6_pair().await?;
     let (warn_port, warn_splits, _warn_tasks) = start_warning_v4_dpi_v6_pair("warn.freedns.test").await?;
+    // Nothing listens on refused_port on either loopback; the mock exit dials the [::1] echo.
+    let refused_port = free_port_on_both_loopbacks()?;
+    let (exit_port, exit_connects, _exit_task) =
+        start_mock_exit_proxy("t2user", "t2pass", HashMap::from([(refused_port, ip_block_port)])).await?;
 
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")
@@ -1073,6 +1089,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("sinkhttp.freedns.test=127.0.0.9")
         .arg("--test-doh-resolve")
         .arg("sinkhttp.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("refused.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
+        .arg("refused.freedns.test=::1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -1306,6 +1326,43 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let after_sh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_sh.doh_queries - before_sh.doh_queries, 1);
         println!("[PASS] T2-11 Plain HTTP sinkhole answer -> DoH address (echo reached)");
+
+        // Test 12: every candidate refuses, the DoH address refuses too -> Stage-2 must target the
+        // DoH address, not the system answer that just refused. Runs last: it enables Stage-2.
+        let s2_cfg = AppConfig {
+            auto_recover: true,
+            external_proxy_enabled: true,
+            external_proxy_url: format!("http://127.0.0.1:{exit_port}"),
+            external_proxy_username: "t2user".into(),
+            external_proxy_password: "t2pass".into(),
+            sinkhole_ips: vec![],
+            extra_split_suffixes: vec![],
+            onboarding_done: true,
+        };
+        let set = send_ui_ipc(bin, &t2_dir, &serde_json::json!({ "cmd": "set_config", "config": s2_cfg }).to_string()).await?;
+        assert!(set.ok, "set_config failed: {:?}", set.message);
+        let before_rf = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let mut s_rf = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_rf = format!("CONNECT refused.freedns.test:{refused_port} HTTP/1.1\r\nHost: refused.freedns.test:{refused_port}\r\n\r\n");
+        s_rf.write_all(req_rf.as_bytes()).await?;
+        let rfn = tokio::time::timeout(Duration::from_secs(5), s_rf.read(&mut hbuf)).await??;
+        assert!(String::from_utf8_lossy(&hbuf[..rfn]).starts_with("HTTP/1.1 200"));
+        s_rf.write_all(b"ping-refused").await?;
+        let mut rf_echo = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), s_rf.read_exact(&mut rf_echo)).await??;
+        assert_eq!(&rf_echo, b"ping-refused");
+        drop(s_rf);
+        {
+            let conns = exit_connects.lock().await;
+            assert!(
+                conns.iter().any(|c| c == &format!("[::1]:{refused_port}")),
+                "Stage-2 must CONNECT to the DoH address, got: {conns:?}"
+            );
+        }
+        let after_rf = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_rf.econnrefused - before_rf.econnrefused, 1);
+        assert_eq!(after_rf.stage2_ok - before_rf.stage2_ok, 1);
+        println!("[PASS] T2-12 All-refused + DoH address refused -> Stage-2 CONNECT [::1] (DoH), not the system answer");
 
         // Test 6: Split DNS /status sync
         println!("[PASS] T2-6 /status bypass_suffixes synced from scutil --dns: {:?}", st.bypass_suffixes);
@@ -1628,7 +1685,6 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let t3_dir = base_dir.join("t3");
     fs::create_dir_all(&t3_dir)?;
     let cfg_path = t3_dir.join("config.json");
-    let status_port: u16 = 43127;
 
     let (hard_dpi_port, _hard_task) = start_always_rst_server().await?;
     let (exit_sh_port, _exit_sh_task) = start_exit_server_hello_server().await?;
@@ -1646,23 +1702,32 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg(&t3_dir)
         .arg("--config")
         .arg(&cfg_path)
+        // Fixed port: T3-3's extension syncs over HTTP with 127.0.0.1:43127, so T3 needs the live
+        // daemon stopped.
         .arg("--status-port")
-        .arg(status_port.to_string())
+        .arg("43127")
         .arg("--test-allow-loopback-dest")
         .arg("--test-resolve")
         .arg("sni-hard.freedns.test=127.0.0.1")
         .arg("--test-doh-resolve")
         .arg("sni-hard.freedns.test=127.0.0.1")
+        // Stage-2 targets come from DoH first; map them so no real DoH query is made.
         .arg("--test-resolve")
+        .arg("legal451.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
         .arg("legal451.freedns.test=127.0.0.1")
         .arg("--test-resolve")
         .arg("legal451b.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
+        .arg("legal451b.freedns.test=127.0.0.1")
         .arg("--test-resolve")
+        .arg("legal451c.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
         .arg("legal451c.freedns.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
-    let st = wait_for_status(status_port).await?;
+    let st = wait_for_status(43127).await?;
     let proxy_port = st.proxy_port;
 
     let res: Result<(), Box<dyn std::error::Error>> = async {
