@@ -298,7 +298,9 @@ pub fn refresh_network_state(
         .iter()
         .chain(extra_suffixes.read().unwrap().iter())
     {
-        let norm = s.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+        // `*.corp.internal` (as configs saved before the app normalized input may hold) and
+        // `.corp.internal` both mean the suffix itself.
+        let norm = s.trim_start_matches(['*', '.']).trim_end_matches('.').to_ascii_lowercase();
         if !norm.is_empty() && !merged.contains(&norm) {
             merged.push(norm);
         }

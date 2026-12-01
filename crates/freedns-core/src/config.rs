@@ -66,8 +66,24 @@ pub fn default_config_path() -> PathBuf {
 }
 
 pub fn load_config(path: &Path) -> AppConfig {
-    let Ok(bytes) = fs::read(path) else {
-        return AppConfig::default();
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return AppConfig::default(),
+        Err(err) => {
+            // The file exists but cannot be read: never treat it as a fresh install,
+            // and leave the unreadable file in place for inspection.
+            eprintln!(
+                "[config] failed to read {}: {err}; starting disabled",
+                path.display()
+            );
+            // onboarding_done keeps the app from re-running onboarding, whose save would
+            // replace the unreadable file with defaults.
+            return AppConfig {
+                enabled_on_startup: false,
+                onboarding_done: true,
+                ..AppConfig::default()
+            };
+        }
     };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     match serde_json::from_slice(&bytes) {
@@ -229,6 +245,20 @@ mod tests {
         assert_eq!(loaded.external_proxy_password, "secret");
         assert_eq!(loaded.config_version, 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_config_unreadable_path_starts_disabled() {
+        let dir = std::env::temp_dir().join(format!("freedns-cfg-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Reading a directory fails with a non-NotFound error; that must not be
+        // mistaken for a fresh install that enables the daemon.
+        let cfg = load_config(&dir);
+        assert!(!cfg.enabled_on_startup);
+        assert!(cfg.onboarding_done, "onboarding must not rerun and overwrite the file");
+        assert!(dir.is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
 }

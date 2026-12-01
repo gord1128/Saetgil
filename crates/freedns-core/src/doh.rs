@@ -10,6 +10,7 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(120);
 const TRANSIENT_ERROR_TTL: Duration = Duration::from_secs(30);
 const POSITIVE_TTL: Duration = Duration::from_secs(60);
 const MAX_POSITIVE_ENTRIES: usize = 512;
+const MAX_NEGATIVE_ENTRIES: usize = 1024;
 
 pub struct NegativeDnsCache {
     entries: Mutex<HashMap<String, Instant>>,
@@ -45,6 +46,15 @@ impl NegativeDnsCache {
     fn insert_ttl(&self, host: &str, ttl: Duration) {
         let key = host.to_ascii_lowercase();
         let mut map = self.entries.lock().unwrap();
+        if map.len() >= MAX_NEGATIVE_ENTRIES {
+            let now = Instant::now();
+            map.retain(|_, exp| *exp > now);
+            if map.len() >= MAX_NEGATIVE_ENTRIES {
+                if let Some(evict_key) = map.keys().next().cloned() {
+                    map.remove(&evict_key);
+                }
+            }
+        }
         map.insert(key, Instant::now() + ttl);
     }
 
@@ -133,7 +143,14 @@ impl DohClient {
                 } else {
                     match self.secondary_resolver.lookup_ip(host).await {
                         Ok(sec) => self.filter_ips(sec.iter()),
-                        Err(_) => primary,
+                        // Primary answered but every address was filtered out, and the
+                        // secondary failed: this is not a definitive negative, so surface
+                        // an error and let callers use the short transient TTL.
+                        Err(sec_err) => {
+                            return Err(format!(
+                                "primary lookup for {host} yielded no usable IPs; fallback: {sec_err}"
+                            ))
+                        }
                     }
                 }
             }
@@ -188,6 +205,23 @@ mod tests {
         cache.flush_all();
         assert!(!cache.is_negative("blocked.example"));
         assert!(!cache.is_negative("transient.example"));
+    }
+
+    #[test]
+    fn test_negative_cache_cap_drops_expired_then_evicts() {
+        let cache = NegativeDnsCache::new();
+        cache
+            .entries
+            .lock()
+            .unwrap()
+            .insert("expired.example".to_string(), Instant::now() - Duration::from_secs(1));
+        for i in 0..MAX_NEGATIVE_ENTRIES + 8 {
+            cache.mark_negative(&format!("h{i}.example"));
+        }
+        let map = cache.entries.lock().unwrap();
+        assert!(map.len() <= MAX_NEGATIVE_ENTRIES);
+        assert!(!map.contains_key("expired.example"));
+        assert!(map.contains_key(&format!("h{}.example", MAX_NEGATIVE_ENTRIES + 7)));
     }
 
     #[tokio::test]

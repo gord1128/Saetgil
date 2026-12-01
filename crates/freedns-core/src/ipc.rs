@@ -416,15 +416,21 @@ pub async fn send_ctl_command(sock_path: &Path, cmd: &str) -> io::Result<IpcResp
 }
 
 pub async fn send_ctl_raw(sock_path: &Path, json_line: &str) -> io::Result<IpcResponse> {
-    let mut stream = UnixStream::connect(sock_path).await?;
-    stream.write_all(json_line.as_bytes()).await?;
-    stream.write_all(b"\n").await?;
-    stream.flush().await?;
+    // A hung daemon must not hang `ctl` (build-app.sh polls it to decide on rollback); the
+    // bound still covers the slowest command, test_proxy.
+    tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        let mut stream = UnixStream::connect(sock_path).await?;
+        stream.write_all(json_line.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        stream.flush().await?;
 
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).await?;
-    serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        let mut line = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut line).await?;
+        serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon did not answer"))?
 }
 
 #[cfg(test)]
