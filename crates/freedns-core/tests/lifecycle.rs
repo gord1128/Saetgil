@@ -1,6 +1,6 @@
 use serde_json::Value;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -225,6 +225,76 @@ fn native_host_exits_after_its_binary_is_replaced() {
     // Once the new binary lands at the same path, the stale host exits for the extension to respawn.
     fs::copy(BIN, &exe).unwrap();
     nm.wait_success();
+}
+
+#[test]
+fn daemon_help_prints_usage_instead_of_starting() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let mut p = Process(
+        Command::new(BIN)
+            .arg("daemon")
+            .arg("--run-dir")
+            .arg(home.run_dir())
+            .arg("--help")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    p.wait_success();
+    assert!(!home.run_dir().join("ui.sock").exists(), "--help must not start a daemon");
+
+    let bad = Command::new(BIN)
+        .arg("daemon")
+        .arg("--run-dir")
+        .arg(home.run_dir())
+        .arg("--no-such-flag")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2), "unknown daemon flags are rejected");
+}
+
+#[test]
+fn register_451_is_refused_without_an_external_proxy() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let home = Scratch::new();
+    let _d = home.daemon(&[]);
+    let mut nm = Process(
+        Command::new(BIN)
+            .arg("nm")
+            .arg("--run-dir")
+            .arg(home.run_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stream = nm.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut size = [0; 4];
+        while stream.read_exact(&mut size).is_ok() {
+            let mut bytes = vec![0; u32::from_le_bytes(size) as usize];
+            if stream.read_exact(&mut bytes).is_err() {
+                break;
+            }
+            if tx.send(serde_json::from_slice::<Value>(&bytes).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let request = br#"{"id":7,"cmd":"register_451","host":"blocked.example","ttl_secs":30}"#;
+    let stdin = nm.0.stdin.as_mut().unwrap();
+    stdin.write_all(&(request.len() as u32).to_le_bytes()).unwrap();
+    stdin.write_all(request).unwrap();
+    stdin.flush().unwrap();
+    let reply = loop {
+        let msg = rx.recv_timeout(TIMEOUT).expect("register_451 reply deadline");
+        if msg["id"] == 7 {
+            break msg;
+        }
+    };
+    assert_eq!(reply["ok"], false, "{reply}");
 }
 
 #[test]

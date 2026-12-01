@@ -139,6 +139,11 @@ pub fn parse_scutil_dns_output(output: &str) -> Vec<String> {
 
     for raw_line in output.lines() {
         let line = raw_line.trim();
+        // The "(for scoped queries)" section repeats every interface resolver with a Scoped
+        // flag, including plain Wi-Fi DHCP search domains; it holds no Split DNS of its own.
+        if line.starts_with("DNS configuration (for scoped queries)") {
+            break;
+        }
         if line.starts_with("resolver #") || line.starts_with("DNS configuration") {
             flush_block(&mut block_domains, &mut is_split_flag, &mut is_mdns, &mut domains);
             continue;
@@ -275,6 +280,14 @@ resolver #4
   domain   : local
   options  : mdns
   flags    : Scoped, Request A records
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  search domain[0] : cafe-dhcp.example
+  nameserver[0] : 192.168.0.1
+  if_index : 12 (en0)
+  flags    : Scoped, Request A records
 "#;
         let parsed = parse_scutil_dns_output(sample);
         assert_eq!(parsed, vec!["corp.internal", "tail38cc57.ts.net"]);
@@ -283,6 +296,7 @@ resolver #4
         assert!(is_excluded_host("nas", &parsed));
         assert!(!is_excluded_host("example.com", &parsed));
         assert!(!is_excluded_host("isp-dhcp.example", &parsed));
+        assert!(!is_excluded_host("www.cafe-dhcp.example", &parsed), "scoped-queries section is not Split DNS");
     }
 
     #[test]

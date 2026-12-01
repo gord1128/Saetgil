@@ -40,6 +40,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{watch, Mutex};
 
+const USAGE: &str = "usage: freednsd <daemon|watchdog|ctl|nm> [options]";
+
+/// Serializes read-modify-write of config.json between set_config and enable/disable.
+static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn default_run_dir() -> PathBuf {
     let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
     PathBuf::from(home)
@@ -61,6 +66,7 @@ struct DaemonController {
 
 impl DaemonController {
     fn save_enabled_preference(&self, enabled: bool) -> io::Result<()> {
+        let _write = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let next = {
             let cfg = self.proxy_config.app_config.read().unwrap();
             if cfg.enabled_on_startup == enabled {
@@ -316,6 +322,11 @@ async fn handle_ipc_line(
             let Some(host) = req.host.as_deref() else {
                 return (simple_resp(st, false, Some("missing host".into())), false);
             };
+            // Without a Stage-2 exit there is nothing to retry through: refuse, so no direct
+            // tunnel is killed and the extension does not reload the tab for nothing.
+            if guard.proxy_config.parsed_external_proxy().is_none() {
+                return (simple_resp(st, false, Some("no external proxy".into())), false);
+            }
             guard.proxy_config.session451.register(host, req.ttl_secs);
             (simple_resp(st, true, None), false)
         }
@@ -380,17 +391,21 @@ async fn handle_ipc_line(
                     guard.proxy_config.allow_test_loopback,
                 )
             };
-            // Only the enable/disable commands own the startup preference.
-            new_cfg.enabled_on_startup = app_config.read().unwrap().enabled_on_startup;
             if let Err(err) = new_cfg.parse_external_proxy(allow_lb) {
                 return (simple_resp(st, false, Some(err)), false);
             }
             let metrics_c = metrics.clone();
             let state_tx_c = state_tx.clone();
             let blocking = tokio::task::spawn_blocking(move || -> Result<crate::config::AppConfig, String> {
-                save_config(&config_path, &new_cfg).map_err(|e| e.to_string())?;
+                {
+                    // Only enable/disable own the startup preference; read it under the same lock
+                    // they write it with, so a concurrent toggle is never overwritten.
+                    let _write = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    new_cfg.enabled_on_startup = app_config.read().unwrap().enabled_on_startup;
+                    save_config(&config_path, &new_cfg).map_err(|e| e.to_string())?;
+                    *app_config.write().unwrap() = new_cfg.clone();
+                }
                 *extra_split_suffixes.write().unwrap() = new_cfg.extra_split_suffixes.clone();
-                *app_config.write().unwrap() = new_cfg.clone();
                 crate::egress::reset_circuit_breaker();
                 refresh_network_state(
                     &split_suffixes,
@@ -846,6 +861,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if !is_nm && (matches!(sub, "-h" | "--help") || positional.iter().any(|a| a == "-h" || a == "--help")) {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    // Unknown flags used to be swallowed, so `freednsd daemon --help` started a daemon.
+    if matches!(sub, "daemon" | "watchdog") {
+        if let Some(arg) = positional.first() {
+            eprintln!("freednsd {sub}: unexpected argument {arg:?}\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+
     match sub {
         "nm" => run_nm_host(&run_dir).await?,
         "daemon" => {
@@ -885,7 +912,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         other => {
-            eprintln!("usage: freednsd <daemon|watchdog|ctl|nm> [options]");
+            eprintln!("{USAGE}");
             eprintln!("unknown subcommand: {other}");
             std::process::exit(2);
         }
