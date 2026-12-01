@@ -42,7 +42,19 @@ pub async fn run_watchdog(
     let mut last_pid: Option<i32> = None;
 
     loop {
+        // Timed around the sleep alone, so a slow probe never looks like a system sleep.
+        let before_sleep = std::time::SystemTime::now();
         tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+        // The monotonic clock stops while the Mac sleeps, the wall clock does not. A tick that
+        // took far longer in wall time means we just woke: give the daemon a fresh start
+        // instead of killing it for probes it could not answer while everything was asleep.
+        let wall_gap = std::time::SystemTime::now()
+            .duration_since(before_sleep)
+            .unwrap_or_default();
+        if woke_from_sleep(wall_gap, interval_ms) {
+            consecutive_failures = 0;
+            continue;
+        }
 
         let Ok(pid_raw) = fs::read_to_string(&pid_file) else {
             consecutive_failures = 0;
@@ -110,6 +122,10 @@ async fn kickstart_launchd_job(label: &str) {
     }
 }
 
+fn woke_from_sleep(wall_gap: Duration, interval_ms: u64) -> bool {
+    wall_gap > Duration::from_millis(interval_ms.saturating_mul(3).max(5_000))
+}
+
 async fn probe_status(port: u16, timeout: Duration) -> bool {
     let fut = async move {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
@@ -126,4 +142,17 @@ async fn probe_status(port: u16, timeout: Duration) -> bool {
         Some(head.starts_with("HTTP/1.1 200"))
     };
     matches!(tokio::time::timeout(timeout, fut).await, Ok(Some(true)))
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_long_wall_clock_gap_counts_as_sleep() {
+        assert!(!woke_from_sleep(Duration::from_millis(2_100), 2_000));
+        assert!(!woke_from_sleep(Duration::from_millis(4_900), 2_000));
+        assert!(woke_from_sleep(Duration::from_secs(60), 2_000));
+        assert!(woke_from_sleep(Duration::from_secs(31), 10_000));
+    }
 }

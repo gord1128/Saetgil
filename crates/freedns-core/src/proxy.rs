@@ -1336,15 +1336,18 @@ fn parse_http_proxy_target(target: &str) -> io::Result<(String, u16, String)> {
     Ok((host, port, path.to_string()))
 }
 
+/// RFC 8305 interleaving that keeps the resolver's preferred family first (getaddrinfo already
+/// sorted by RFC 6724, so a broken IPv6 route leads with IPv4 and costs no 250 ms stall).
 fn interleave_v6_v4(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let v6_first = addrs.first().is_some_and(SocketAddr::is_ipv6);
     let (v6, v4): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|a| a.is_ipv6());
-    let mut ordered = Vec::with_capacity(v6.len() + v4.len());
-    let max_len = v6.len().max(v4.len());
-    for i in 0..max_len {
-        if let Some(&a) = v6.get(i) {
+    let (first, second) = if v6_first { (v6, v4) } else { (v4, v6) };
+    let mut ordered = Vec::with_capacity(first.len() + second.len());
+    for i in 0..first.len().max(second.len()) {
+        if let Some(&a) = first.get(i) {
             ordered.push(a);
         }
-        if let Some(&a) = v4.get(i) {
+        if let Some(&a) = second.get(i) {
             ordered.push(a);
         }
     }
@@ -1378,6 +1381,17 @@ async fn connect_happy_eyeballs_addrs_detailed(
 ) -> Result<(TcpStream, SocketAddr), bool> {
     if addrs.is_empty() {
         return Err(false);
+    }
+    if let [addr] = addrs[..] {
+        // One candidate: no racing, so no task or channel.
+        return match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                Ok((stream, addr))
+            }
+            Ok(Err(e)) => Err(e.kind() == io::ErrorKind::ConnectionRefused),
+            Err(_) => Err(false),
+        };
     }
     let candidates = interleave_v6_v4(addrs);
     let (tx, mut rx) =
