@@ -246,6 +246,59 @@ async fn start_echo_server() -> io::Result<(u16, tokio::task::JoinHandle<()>)> {
     Ok((port, handle))
 }
 
+/// Sink origin for the CONNECT hot-path bench: the first byte selects the behaviour.
+/// `E` echoes the command byte followed by everything else; `D` writes 64 MiB of zeros.
+async fn start_perf_sink() -> io::Result<(u16, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let _ = s.set_nodelay(true);
+            tokio::spawn(async move {
+                let mut cmd = [0u8; 1];
+                if s.read_exact(&mut cmd).await.is_err() {
+                    return;
+                }
+                match cmd[0] {
+                    b'E' => {
+                        if s.write_all(b"E").await.is_err() {
+                            return;
+                        }
+                        let mut buf = [0u8; 16 * 1024];
+                        loop {
+                            match s.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if s.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b'D' => {
+                        const TOTAL: usize = 64 * 1024 * 1024;
+                        let zeros = vec![0u8; 64 * 1024];
+                        let mut sent = 0usize;
+                        while sent < TOTAL {
+                            let n = (TOTAL - sent).min(zeros.len());
+                            if s.write_all(&zeros[..n]).await.is_err() {
+                                return;
+                            }
+                            sent += n;
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+    Ok((port, handle))
+}
+
 fn spawn_daemon(bin: &Path, run_dir: &Path, status_port: u16, test_resolve: Option<&str>) -> io::Result<Child> {
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")
@@ -3250,6 +3303,194 @@ async fn run_t5_suite(
     Ok(())
 }
 
+/// Reads the CONNECT response head and asserts the tunnel was established.
+async fn read_connect_head(s: &mut TcpStream) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(128);
+    let mut chunk = [0u8; 256];
+    loop {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "CONNECT closed before the response head",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if !buf.starts_with(b"HTTP/1.1 200") {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    format!(
+                        "CONNECT failed: {}",
+                        String::from_utf8_lossy(&buf[..pos + 4])
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        if buf.len() > 8192 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CONNECT response head too large",
+            ));
+        }
+    }
+}
+
+fn perf_connect_request(origin_port: u16) -> String {
+    format!(
+        "CONNECT perf.freedns.test:{origin_port} HTTP/1.1\r\nHost: perf.freedns.test:{origin_port}\r\n\r\n"
+    )
+}
+
+async fn perf_connect_latency(proxy_port: u16, origin_port: u16) -> io::Result<()> {
+    let mut samples = Vec::with_capacity(300);
+    for _ in 0..300 {
+        let started = Instant::now();
+        let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let _ = s.set_nodelay(true);
+        s.write_all(perf_connect_request(origin_port).as_bytes()).await?;
+        read_connect_head(&mut s).await?;
+        let mut msg = [0u8; 17];
+        msg[0] = b'E';
+        msg[1..].copy_from_slice(b"perf-connect-000");
+        s.write_all(&msg).await?;
+        let mut echo = [0u8; 17];
+        s.read_exact(&mut echo).await?;
+        assert_eq!(echo, msg, "sink echo mismatch");
+        samples.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "[PERF] latency n={} p50={:.3}ms p95={:.3}ms p99={:.3}ms",
+        samples.len(),
+        percentile(&samples, 0.50),
+        percentile(&samples, 0.95),
+        percentile(&samples, 0.99),
+    );
+    Ok(())
+}
+
+async fn perf_connect_throughput(proxy_port: u16, origin_port: u16) -> io::Result<()> {
+    const TOTAL: u64 = 64 * 1024 * 1024;
+    let mut best = 0.0f64;
+    for run in 1..=3 {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let _ = s.set_nodelay(true);
+        s.write_all(perf_connect_request(origin_port).as_bytes()).await?;
+        read_connect_head(&mut s).await?;
+        let started = Instant::now();
+        s.write_all(b"D").await?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = s.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+        }
+        let secs = started.elapsed().as_secs_f64();
+        assert_eq!(total, TOTAL, "throughput run must receive exactly 64 MiB");
+        let mib_s = TOTAL as f64 / (1024.0 * 1024.0) / secs;
+        best = best.max(mib_s);
+        println!("[PERF] throughput run={run} bytes={total} mib_s={mib_s:.1}");
+    }
+    println!("[PERF] throughput best_mib_s={best:.1}");
+    Ok(())
+}
+
+async fn perf_connect_concurrency(
+    proxy_port: u16,
+    origin_port: u16,
+    daemon_pid: u32,
+) -> io::Result<()> {
+    const TUNNELS: usize = 200;
+    let mut handles = Vec::with_capacity(TUNNELS);
+    for _ in 0..TUNNELS {
+        handles.push(tokio::spawn(async move {
+            let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+            let _ = s.set_nodelay(true);
+            s.write_all(perf_connect_request(origin_port).as_bytes()).await?;
+            read_connect_head(&mut s).await?;
+            s.write_all(b"E").await?;
+            Ok::<TcpStream, io::Error>(s)
+        }));
+    }
+    let mut tunnels = Vec::with_capacity(TUNNELS);
+    for handle in handles {
+        tunnels.push(handle.await.map_err(io::Error::other)??);
+    }
+    let out = Command::new("ps")
+        .arg("-o")
+        .arg("rss=")
+        .arg("-p")
+        .arg(daemon_pid.to_string())
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "ps failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let rss_kb: u64 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    println!(
+        "[PERF] concurrency open={} rss_kb={rss_kb}",
+        tunnels.len()
+    );
+    drop(tunnels);
+    Ok(())
+}
+
+/// Measures the HTTPS CONNECT hot path with no assertions about absolute speed, only
+/// per-iteration correctness, so before/after optimizations are directly comparable.
+async fn run_perf_connect(bin: &Path, base_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let perf_dir = base_dir.join("perf");
+    fs::create_dir_all(&perf_dir)?;
+
+    let (origin_port, _sink_task) = start_perf_sink().await?;
+    println!("[PERF] sink_port={origin_port}");
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("daemon")
+        .arg("--run-dir")
+        .arg(&perf_dir)
+        .arg("--config")
+        .arg(perf_dir.join("config.json"))
+        .arg("--status-port")
+        .arg("0")
+        .arg("--test-allow-loopback-dest")
+        .arg("--test-resolve")
+        .arg("perf.freedns.test=127.0.0.1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let mut daemon = cmd.spawn()?;
+    let daemon_pid = daemon.id();
+    let status_port = wait_for_status_port_file(&perf_dir.join("status.port")).await?;
+    let st = wait_for_status(status_port).await?;
+    let proxy_port = st.proxy_port;
+    println!("[PERF] proxy_port={proxy_port} status_port={status_port} pid={daemon_pid}");
+
+    let res: Result<(), Box<dyn std::error::Error>> = async {
+        perf_connect_latency(proxy_port, origin_port).await?;
+        perf_connect_throughput(proxy_port, origin_port).await?;
+        perf_connect_concurrency(proxy_port, origin_port, daemon_pid).await?;
+
+        let q = run_ctl(bin, &perf_dir, "quit")?;
+        assert!(q.ok, "perf daemon quit failed: {q:?}");
+        let _ = daemon.wait();
+        Ok(())
+    }
+    .await;
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    res
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // FREEDNS_BENCH_BIN points the bench at a staged build instead of the installed app.
@@ -3273,6 +3514,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t2_res = run_t2_suite(&bin, &base_dir, echo_port).await;
         let _ = fs::remove_dir_all(&base_dir);
         return t2_res;
+    }
+
+    let perf_connect_only = std::env::args().any(|a| a == "--perf-connect");
+    if perf_connect_only {
+        let perf_res = run_perf_connect(&bin, &base_dir).await;
+        let _ = fs::remove_dir_all(&base_dir);
+        return perf_res;
     }
 
     let t3_only = std::env::args().any(|a| a == "--t3");
