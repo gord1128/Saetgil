@@ -490,3 +490,126 @@ test('first status reply after a worker restart waits for the initial sync', asy
   // Later replies stay synchronous once a check has completed.
   assert.equal(ext.getStatus().daemonReachable, true);
 });
+
+test('refused 451 registration cools the host and skips further registration IPC', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'register_451' ? { ok: false, error: 'no external proxy' } : undefined),
+  });
+  await ext.sync();
+  await ext.trigger451(1, 'https://refused451.example/page');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+
+  // Same host, different URL: the cooldown short-circuits before register_451.
+  await ext.trigger451(2, 'https://refused451.example/other');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'unregister_451').length, 0);
+});
+
+test('freedns_site_status reports geo-blocked 451 hosts only', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'host_failure') return { ok: true };
+      if (m.cmd === 'register_451') return { ok: false, error: 'no external proxy' };
+      return undefined;
+    },
+  });
+  await ext.sync();
+  await ext.trigger451(1, 'https://geo451.example/page');
+
+  const blocked = await ext.siteStatus('geo451.example');
+  assert.equal(blocked.geo451, true);
+  assert.equal(blocked.ipBlock, false);
+
+  const normalized = await ext.siteStatus('GEO451.Example.');
+  assert.equal(normalized.geo451, true);
+
+  const other = await ext.siteStatus('elsewhere.example');
+  assert.equal(other.geo451, false);
+});
+
+test('freedns_site_status reports ip_block only from host_failure', async () => {
+  const blocked = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
+  });
+  await blocked.sync();
+  let st = await blocked.siteStatus('ipblock.example');
+  assert.equal(st.ipBlock, true);
+
+  const healthy = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true } : undefined),
+  });
+  await healthy.sync();
+  st = await healthy.siteStatus('healthy.example');
+  assert.equal(st.ipBlock, false);
+
+  const failing = boot({ respond: () => on(60501) });
+  await failing.sync();
+  const pending = failing.siteStatus('error.example');
+  failing.expireNativeRequests();
+  st = await pending;
+  assert.equal(st.ipBlock, false);
+  assert.equal(st.geo451, false);
+});
+
+test('refused 451 cooldown is shared across trailing-dot and case variants', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'host_failure') return { ok: true };
+      if (m.cmd === 'register_451') return { ok: false, error: 'no external proxy' };
+      return undefined;
+    },
+  });
+  await ext.sync();
+  await ext.trigger451(1, 'https://host.example/page');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+
+  await ext.trigger451(2, 'https://HOST.Example./other');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+
+  const st = await ext.siteStatus('HOST.Example.');
+  assert.equal(st.geo451, true);
+});
+
+test('a timed-out 451 registration sets neither cooldown nor geo state', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true } : undefined),
+  });
+  await ext.sync();
+
+  const first = ext.trigger451(1, 'https://timeout451.example/page');
+  ext.expireNativeRequests();
+  await first;
+
+  // No cooldown: the same host registers again on the next 451.
+  const second = ext.trigger451(2, 'https://timeout451.example/other');
+  await new Promise(setImmediate);
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 2);
+  ext.expireNativeRequests();
+  await second;
+
+  const st = await ext.siteStatus('timeout451.example');
+  assert.equal(st.geo451, false);
+});
+
+test('a later 200 main_frame clears the geo 451 mark', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'host_failure') return { ok: true };
+      if (m.cmd === 'register_451') return { ok: false, error: 'no external proxy' };
+      return undefined;
+    },
+  });
+  await ext.sync();
+  await ext.trigger451(1, 'https://geo-clear.example/page');
+  assert.equal((await ext.siteStatus('geo-clear.example')).geo451, true);
+
+  await ext.completeMainFrame(1, 'https://geo-clear.example/ok', 200);
+  assert.equal((await ext.siteStatus('geo-clear.example')).geo451, false);
+});
