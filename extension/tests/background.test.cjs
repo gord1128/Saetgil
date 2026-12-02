@@ -9,7 +9,7 @@ const off = { enabled: false, proxy_port: 0, generation: 0 };
 const on = (port) => ({ enabled: true, proxy_port: port, generation: 1 });
 const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
 
-function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, setError = false, throwOnSetOnce = false } = {}) {
+function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false } = {}) {
   levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
   const event = () => ({ addListener(fn) { this.fire = fn; } });
   const messages = [];
@@ -24,7 +24,10 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     postMessage(message) {
       messages.push(message.cmd);
       sentPayloads.push(message);
-      if (message.cmd === 'ext_ping' && pingReply !== undefined) {
+      const reply = nmReply ? nmReply(message) : undefined;
+      if (reply !== undefined) {
+        queueMicrotask(() => native.onMessage.fire({ ...reply, id: message.id }));
+      } else if (message.cmd === 'ext_ping' && pingReply !== undefined) {
         queueMicrotask(() => native.onMessage.fire({ ...pingReply, id: message.id }));
       }
     },
@@ -120,6 +123,9 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       webRequest.onHeadersReceived.fire({ requestId, tabId, type, method: 'GET', statusCode: 451, url });
       await webRequest.onCompleted.fire({ requestId, tabId, type, statusCode: 451, url });
     },
+    completeMainFrame: async (tabId, url, statusCode = 200) => {
+      await webRequest.onCompleted.fire({ requestId: `req-${Math.random()}`, tabId, type: 'main_frame', statusCode, url });
+    },
     reloadCount: () => reloadCount,
     value: () => value,
     mutations,
@@ -135,6 +141,9 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     },
     getStatusAsync: () => new Promise((resolve) => {
       runtime.onMessage.fire({ type: 'freedns_status' }, {}, resolve);
+    }),
+    siteStatus: (host) => new Promise((resolve) => {
+      runtime.onMessage.fire({ type: 'freedns_site_status', host }, {}, resolve);
     }),
     fireProxyChange: (nextLevel) => {
       levelOfControl = nextLevel;

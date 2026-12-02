@@ -33,6 +33,33 @@ const pending451 = new Map();
 const retriedKeys = new Set();
 const failed451Cooldown = new Map();
 const FAIL_451_COOLDOWN_MS = 5 * 60 * 1000;
+// Hosts that answered 451 and whose external-exit registration was refused.
+const geoBlocked451 = new Map();
+const GEO_451_TTL_MS = 10 * 60 * 1000;
+const GEO_451_MAX = 64;
+
+function normalizeHost(host) {
+  return String(host || "").toLowerCase().replace(/\.+$/, "");
+}
+
+function markGeoBlocked(host) {
+  const h = normalizeHost(host);
+  if (!h) return;
+  geoBlocked451.delete(h);
+  geoBlocked451.set(h, Date.now());
+  while (geoBlocked451.size > GEO_451_MAX) {
+    geoBlocked451.delete(geoBlocked451.keys().next().value);
+  }
+}
+
+function isGeoBlocked(host) {
+  const h = normalizeHost(host);
+  const at = geoBlocked451.get(h);
+  if (!at) return false;
+  if (Date.now() - at < GEO_451_TTL_MS) return true;
+  geoBlocked451.delete(h);
+  return false;
+}
 
 async function sha256Hex(text) {
   const bytes = new TextEncoder().encode(text);
@@ -481,10 +508,11 @@ function clearTabRetriedKeys(tabId) {
 }
 
 function isHostInCooling(host) {
-  const until = failed451Cooldown.get(host);
+  const h = normalizeHost(host);
+  const until = failed451Cooldown.get(h);
   if (!until) return false;
   if (Date.now() < until) return true;
-  failed451Cooldown.delete(host);
+  failed451Cooldown.delete(h);
   return false;
 }
 
@@ -513,7 +541,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         tabId: details.tabId,
         type: details.type,
         url: details.url,
-        host: u.hostname,
+        host: normalizeHost(u.hostname),
       });
     } catch {}
   },
@@ -534,6 +562,11 @@ chrome.webRequest.onCompleted.addListener(
     if (!entry) {
       if (details.type === "main_frame" && details.statusCode !== 451) {
         clearTabRetriedKeys(details.tabId);
+        if (geoBlocked451.size > 0) {
+          try {
+            geoBlocked451.delete(normalizeHost(new URL(details.url).hostname));
+          } catch {}
+        }
       }
       return;
     }
@@ -542,7 +575,7 @@ chrome.webRequest.onCompleted.addListener(
     if (retriedKeys.has(key)) {
       // Already retried once via external exit and still received 451 -> cooldown + unregister immediately.
       retriedKeys.delete(key);
-      failed451Cooldown.set(entry.host, Date.now() + FAIL_451_COOLDOWN_MS);
+      failed451Cooldown.set(normalizeHost(entry.host), Date.now() + FAIL_451_COOLDOWN_MS);
       await sendNmRequest({ cmd: "unregister_451", host: entry.host });
       return;
     }
@@ -559,6 +592,11 @@ chrome.webRequest.onCompleted.addListener(
       }
     } else {
       retriedKeys.delete(key);
+      // Only a refused external exit means this site is geo-blocking without a route.
+      if (ack && ack.error === "no external proxy") {
+        failed451Cooldown.set(normalizeHost(entry.host), Date.now() + FAIL_451_COOLDOWN_MS);
+        markGeoBlocked(entry.host);
+      }
     }
   },
   REQUEST_FILTER
@@ -674,6 +712,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     sendResponse(status());
     return false;
+  }
+  if (msg && msg.type === "freedns_site_status") {
+    const host = normalizeHost(msg.host);
+    const reply = (failure) => ({
+      geo451: Boolean(host) && isGeoBlocked(host),
+      ipBlock: Boolean(failure && failure.reason === "ip_block"),
+    });
+    if (!host) {
+      sendResponse(reply(null));
+      return false;
+    }
+    // Never reject the popup: any native error or timeout means "no known failure".
+    sendNmRequest({ cmd: "host_failure", host })
+      .then((resp) => sendResponse(reply(resp && resp.failure)))
+      .catch(() => sendResponse(reply(null)));
+    return true;
   }
 });
 

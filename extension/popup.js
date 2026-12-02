@@ -74,6 +74,39 @@ function loadStatus(onLoaded) {
   });
 }
 
+function loadSiteStatus() {
+  const notice = document.getElementById("site-notice");
+  notice.hidden = true;
+  notice.textContent = "";
+  if (!chrome.tabs?.query) return;
+
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    void chrome.runtime.lastError;
+    const rawUrl = tabs?.[0]?.url;
+    if (!rawUrl) return;
+    let url;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      return;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+
+    chrome.runtime.sendMessage({ type: "freedns_site_status", host: url.hostname }, (resp) => {
+      void chrome.runtime.lastError;
+      if (!resp) return;
+      const text = resp.ipBlock
+        ? "이 사이트는 IP 차단으로 연결되지 않습니다 (외부 출구 필요)"
+        : resp.geo451
+          ? "이 사이트가 한국 접속을 막고 있습니다 (451, 외부 출구 필요)"
+          : "";
+      if (!text) return;
+      notice.textContent = text;
+      notice.hidden = false;
+    });
+  });
+}
+
 document.getElementById("sync-btn").addEventListener("click", () => {
   const btn = document.getElementById("sync-btn");
   btn.disabled = true;
@@ -98,4 +131,4 @@ document.getElementById("sync-btn").addEventListener("click", () => {
   });
 });
 
-loadStatus();
+loadStatus(loadSiteStatus);
