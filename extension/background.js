@@ -157,37 +157,53 @@ const TAB_BLOCK_TITLES = {
   ip_block: "FreeDNS: 이 사이트는 IP 차단으로 연결되지 않습니다 (외부 출구 필요)",
   geo451: "FreeDNS: 이 사이트가 한국 접속을 막고 있습니다 (451, 외부 출구 필요)",
 };
+// Chromium resets a tab's badge text when its page commits, and the error (or 451) page
+// commits after the webRequest event that marked it: apply the mark again once it has loaded.
+const pendingTabMarks = new Map();
 
-function markTabBlocked(tabId, kind) {
+function applyTabMark(tabId, kind) {
   try {
-    if (!(tabId >= 0)) return;
     const action = globalThis.chrome?.action;
     if (!action || typeof action.setBadgeText !== "function") return;
-    const title = TAB_BLOCK_TITLES[kind];
-    if (!title) return;
     action.setBadgeText({ tabId, text: "!" });
     action.setBadgeBackgroundColor?.({ tabId, color: "#d97706" });
-    if (typeof action.setTitle === "function") action.setTitle({ tabId, title });
+    action.setTitle?.({ tabId, title: TAB_BLOCK_TITLES[kind] });
   } catch {}
 }
 
-// Checked against the browser's own badge state on every main-frame navigation, so it still
-// works after the service worker restarted and forgot which tabs it marked.
+function markTabBlocked(tabId, kind) {
+  if (!(tabId >= 0) || !TAB_BLOCK_TITLES[kind]) return;
+  pendingTabMarks.set(tabId, kind);
+  applyTabMark(tabId, kind);
+}
+
+chrome.tabs.onUpdated?.addListener((tabId, changeInfo) => {
+  if (changeInfo.status !== "complete") return;
+  const kind = pendingTabMarks.get(tabId);
+  if (!kind) return;
+  pendingTabMarks.delete(tabId);
+  applyTabMark(tabId, kind);
+});
+
+// Run on every main-frame navigation. The mark is recognized by its title (text may already
+// have been reset by the browser), so this also works after a service-worker restart.
 async function clearTabBlocked(tabId) {
   try {
     if (!(tabId >= 0)) return;
+    pendingTabMarks.delete(tabId);
     const action = globalThis.chrome?.action;
-    if (!action || typeof action.getBadgeText !== "function") return;
-    const [mine, global] = await Promise.all([
-      action.getBadgeText({ tabId }),
-      action.getBadgeText({}),
-    ]);
-    if (mine !== "!" || global === "!") return;
-    // Null removes the tab-specific text/title so the global ones apply again.
+    if (!action || typeof action.getTitle !== "function") return;
+    const title = await action.getTitle({ tabId });
+    if (!Object.values(TAB_BLOCK_TITLES).includes(title)) return;
+    // Null removes the tab-specific text so the global badge applies again.
     action.setBadgeText({ tabId, text: null });
-    action.setTitle?.({ tabId, title: null });
-    // A tab-specific color cannot be removed, only replaced: follow the global one.
-    const color = await action.getBadgeBackgroundColor({});
+    // Title and color cannot be removed per tab (null throws), only replaced: follow the
+    // global ones.
+    const [globalTitle, color] = await Promise.all([
+      action.getTitle({}),
+      action.getBadgeBackgroundColor({}),
+    ]);
+    action.setTitle({ tabId, title: globalTitle });
     action.setBadgeBackgroundColor?.({ tabId, color });
   } catch {}
 }
@@ -682,6 +698,7 @@ chrome.webRequest.onErrorOccurred.addListener(
 );
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingTabMarks.delete(tabId);
   const removedHosts = clearTabRetriedKeys(tabId);
   for (const host of removedHosts) {
     let stillActiveElsewhere = false;

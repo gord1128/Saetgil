@@ -34,7 +34,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   };
   const runtime = { connectNative: () => native, onInstalled: event(), onStartup: event(), onMessage: event() };
   const badgeHistory = [];
-  const globalBadge = { text: '', color: undefined, title: undefined };
+  const globalBadge = { text: '', color: undefined, title: 'FreeDNS Connector' };
   const tabBadges = new Map();
   const tabBadge = (tabId) => {
     let st = tabBadges.get(tabId);
@@ -57,6 +57,8 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       else tabBadge(tabId).color = details?.color;
     },
     setTitle(details) {
+      // Chrome (and Aside) require a title: null/undefined throws in the real action API.
+      if (details?.title == null) throw new Error('setTitle: title is required');
       const tabId = details?.tabId;
       badgeHistory.push({ tabId, title: details?.title });
       if (tabId === undefined) globalBadge.title = details?.title;
@@ -73,6 +75,11 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       const tab = tabId === undefined ? undefined : tabBadges.get(tabId);
       return tab?.color !== undefined ? tab.color : globalBadge.color;
     },
+    async getTitle(details) {
+      const tabId = details?.tabId;
+      const tab = tabId === undefined ? undefined : tabBadges.get(tabId);
+      return tab?.title !== undefined ? tab.title : globalBadge.title;
+    },
   };
   // clearTabBlocked awaits the badge getters; let its microtasks run before asserting.
   const flushBadge = async () => {
@@ -80,7 +87,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   };
   const mutations = [];
   const webRequest = { onBeforeRequest: event(), onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
-  const tabs = { onRemoved: event(), reload: async () => { reloadCount++; } };
+  const tabs = { onRemoved: event(), onUpdated: event(), reload: async () => { reloadCount++; } };
   const context = vm.createContext({
     crypto: nodeCrypto.webcrypto,
     TextEncoder,
@@ -180,6 +187,18 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
         error: 'net::ERR_TUNNEL_CONNECTION_FAILED',
       });
     },
+    // Chromium drops a tab's badge text when the page commits; title and color survive.
+    resetTabText: (tabId) => {
+      const st = tabBadges.get(tabId);
+      if (st) delete st.text;
+    },
+    fireTabUpdated: async (tabId, changeInfo) => {
+      tabs.onUpdated.fire(tabId, changeInfo);
+      await flushBadge();
+    },
+    badgeText: (tabId) => action.getBadgeText({ tabId }),
+    badgeTitle: (tabId) => action.getTitle({ tabId }),
+    badgeColor: (tabId) => action.getBadgeBackgroundColor({ tabId }),
     reloadCount: () => reloadCount,
     value: () => value,
     mutations,
@@ -686,7 +705,7 @@ test('an ip_block main_frame failure badges that tab and the next navigation cle
 
   await ext.startMainFrame(7, 'https://ipblocked.example/next');
   assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.text === null));
-  assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.title === null));
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.title === 'FreeDNS Connector'));
   const tabColors = ext.badgeHistory.filter((b) => b.tabId === 7 && 'color' in b);
   assert.equal(tabColors[tabColors.length - 1].color, '#007a51');
 });
@@ -698,18 +717,73 @@ test('a main_frame navigation on a never-marked tab makes no tab-specific badge 
   assert.equal(ext.badgeHistory.some((b) => b.tabId === 42), false);
 });
 
-test('a marked tab is kept when the global badge is the proxy-conflict "!"', async () => {
+test('the mark is re-applied when the page commits and forgets the badge text', async () => {
   const ext = boot({
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
   });
   await ext.sync();
-  await ext.failMainFrame(9, 'https://kept.example/page');
-  ext.fireProxyChange('controlled_by_other_extensions');
+  await ext.failMainFrame(11, 'https://commit.example/page');
+  assert.equal(await ext.badgeText(11), '!');
 
-  await ext.startMainFrame(9, 'https://kept.example/next');
-  assert.equal(ext.badgeHistory.some((b) => b.tabId === 9 && b.text === null), false);
-  assert.equal(ext.badgeHistory.some((b) => b.tabId === 9 && b.title === null), false);
+  ext.resetTabText(11);
+  assert.equal(await ext.badgeText(11), 'ON');
+
+  await ext.fireTabUpdated(11, { status: 'complete' });
+  assert.equal(await ext.badgeText(11), '!');
+  assert.ok(ext.badgeHistory.filter((b) => b.tabId === 11 && b.text === '!').length >= 2);
+});
+
+test('a second complete does not re-apply a consumed mark', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
+  });
+  await ext.sync();
+  await ext.failMainFrame(14, 'https://once.example/page');
+  ext.resetTabText(14);
+  await ext.fireTabUpdated(14, { status: 'complete' });
+
+  const marks = () => ext.badgeHistory.filter((b) => b.tabId === 14 && b.text === '!').length;
+  const afterReapply = marks();
+  assert.equal(afterReapply, 2);
+
+  await ext.fireTabUpdated(14, { status: 'complete' });
+  assert.equal(marks(), afterReapply);
+
+  // A clear+navigation cancels the pending mark; the load complete must not re-mark.
+  await ext.startMainFrame(14, 'https://once.example/next');
+  assert.equal(await ext.badgeText(14), 'ON');
+  await ext.fireTabUpdated(14, { status: 'complete' });
+  assert.equal(await ext.badgeText(14), 'ON');
+  assert.equal(marks(), afterReapply);
+});
+
+test('a main_frame navigation clears a mark after the browser reset the badge text', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
+  });
+  await ext.sync();
+  await ext.failMainFrame(15, 'https://textless.example/page');
+  ext.resetTabText(15);
+  assert.equal(await ext.badgeText(15), 'ON');
+  assert.match(await ext.badgeTitle(15), /IP 차단/);
+
+  await ext.startMainFrame(15, 'https://textless.example/next');
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 15 && b.text === null));
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 15 && b.title === 'FreeDNS Connector'));
+  const colors = ext.badgeHistory.filter((b) => b.tabId === 15 && 'color' in b);
+  assert.equal(colors[colors.length - 1].color, '#007a51');
+  assert.equal(await ext.badgeTitle(15), 'FreeDNS Connector');
+});
+
+test('a tab whose title is the global title is not touched', async () => {
+  const ext = boot({ respond: () => on(60501) });
+  await ext.sync();
+  assert.equal(await ext.badgeTitle(13), 'FreeDNS Connector');
+  await ext.startMainFrame(13, 'https://plain.example/page');
+  assert.equal(ext.badgeHistory.some((b) => b.tabId === 13), false);
 });
 
 test('a main_frame failure without ip_block leaves no tab badge', async () => {
