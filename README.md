@@ -40,6 +40,10 @@ node --test extension/tests/background.test.cjs
 # Rust 워크스페이스 테스트
 cargo test --locked --offline --workspace
 
+# Swift 순수 로직 테스트, 제거 스크립트 테스트(가짜 HOME·launchctl)
+bash scripts/test-swift.sh
+bash scripts/tests/uninstall-test.sh
+
 # 비파괴 staging 앱 빌드 (설치본 /Applications/FreeDNS.app 무변경)
 APP_PATH="$PWD/target/staging-qa/FreeDNS.app" bash scripts/build-app.sh
 codesign --verify --deep --strict "$PWD/target/staging-qa/FreeDNS.app"

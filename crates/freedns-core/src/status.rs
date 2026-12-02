@@ -72,8 +72,11 @@ pub fn spawn_status_server(
     let sem = Arc::new(Semaphore::new(32));
     tokio::spawn(async move {
         loop {
+            // Accept errors are transient (EMFILE under load); dying here would leave the
+            // extension without its fallback channel while the daemon looked healthy.
             let Ok((mut stream, _)) = listener.accept().await else {
-                break;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
             };
             let Ok(permit) = sem.clone().try_acquire_owned() else {
                 drop(stream);
@@ -88,7 +91,9 @@ pub fn spawn_status_server(
                 let _permit = permit;
                 let mut buf = Vec::with_capacity(1024);
                 let mut tmp = [0u8; 1024];
-                let deadline = Instant::now() + Duration::from_secs(2);
+                // Real clients send the whole request at once; a short deadline limits how long
+                // an idle local connection can hold one of the 32 slots.
+                let deadline = Instant::now() + Duration::from_millis(500);
                 loop {
                     let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                         return;

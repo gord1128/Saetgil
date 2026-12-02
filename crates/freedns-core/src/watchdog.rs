@@ -1,9 +1,8 @@
+use crate::ipc::send_ctl_command;
 use std::ffi::CStr;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 extern "C" {
     fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
@@ -37,7 +36,9 @@ pub async fn run_watchdog(
     kickstart_label: Option<&str>,
 ) -> std::io::Result<()> {
     let pid_file = run_dir.join("daemon.pid");
-    let port_file = run_dir.join("status.port");
+    // The owner-only ui.sock, not the loopback /status port: any local user can hold the status
+    // server's connection slots, and a starved probe would get a healthy daemon SIGKILLed.
+    let ui_sock = run_dir.join("ui.sock");
     let mut consecutive_failures: u32 = 0;
     let mut last_pid: Option<i32> = None;
 
@@ -78,14 +79,7 @@ pub async fn run_watchdog(
             last_pid = Some(pid);
         }
 
-        let Ok(port_raw) = fs::read_to_string(&port_file) else {
-            continue;
-        };
-        let Ok(port) = port_raw.trim().parse::<u16>() else {
-            continue;
-        };
-
-        if probe_status(port, Duration::from_millis(timeout_ms)).await {
+        if probe_daemon(&ui_sock, Duration::from_millis(timeout_ms)).await {
             consecutive_failures = 0;
         } else {
             consecutive_failures += 1;
@@ -126,22 +120,14 @@ fn woke_from_sleep(wall_gap: Duration, interval_ms: u64) -> bool {
     wall_gap > Duration::from_millis(interval_ms.saturating_mul(3).max(5_000))
 }
 
-async fn probe_status(port: u16, timeout: Duration) -> bool {
-    let fut = async move {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-        let req = format!(
-            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.ok()?;
-        let mut buf = [0u8; 512];
-        let n = stream.read(&mut buf).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        let head = std::str::from_utf8(&buf[..n]).ok()?;
-        Some(head.starts_with("HTTP/1.1 200"))
-    };
-    matches!(tokio::time::timeout(timeout, fut).await, Ok(Some(true)))
+async fn probe_daemon(ui_sock: &Path, timeout: Duration) -> bool {
+    match tokio::time::timeout(timeout, send_ctl_command(ui_sock, "status")).await {
+        Ok(Ok(resp)) => resp.ok,
+        // Closed without a reply line: peer verification turned us away (a watchdog still on an
+        // older binary), which a hung daemon could not have done. Not a reason to kill it.
+        Ok(Err(err)) => err.kind() == std::io::ErrorKind::InvalidData,
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]

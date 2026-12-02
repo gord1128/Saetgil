@@ -335,7 +335,9 @@ async function fetchStatus() {
   const hydrate = restoreSessionState();
   if (hydrate) await hydrate;
   const canVerify = Boolean(knownStatusToken && globalThis.crypto?.subtle);
-  for (const port of STATUS_PORTS) {
+  // Two passes: the daemon sheds connections beyond its limit, and one dropped request
+  // should not cost the PAC for a whole sync interval.
+  for (const port of [...STATUS_PORTS, ...STATUS_PORTS]) {
     try {
       const challenge = canVerify ? randomChallenge() : null;
       const headers = challenge ? { "X-FreeDNS-Challenge": challenge } : undefined;
