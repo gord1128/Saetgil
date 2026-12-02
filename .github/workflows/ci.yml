@@ -19,6 +19,8 @@ jobs:
           components: clippy
       - name: Run extension tests
         run: node --test extension/tests/background.test.cjs
+      - name: Run Swift unit tests
+        run: bash scripts/test-swift.sh
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run Rust workspace tests

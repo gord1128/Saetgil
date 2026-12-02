@@ -672,31 +672,15 @@ struct MainWindowView: View {
     /// Last known extension state is meaningless once the daemon stopped answering.
     private var extLive: Bool { client.reachable && client.metrics.ext_connected }
 
-    private func isValidIPAddress(_ s: String) -> Bool {
-        var addr4 = in_addr()
-        var addr6 = in6_addr()
-        return s.withCString {
-            inet_pton(AF_INET, $0, &addr4) == 1 || inet_pton(AF_INET6, $0, &addr6) == 1
-        }
-    }
-
     private func applyAdvancedNetworkSettings() {
-        // Accept what people paste: `*.corp.internal`, `.corp.internal`, a URL, or a full-width
-        // comma all mean the domain itself; the matcher only compares plain suffixes.
-        var suffixes: [String] = []
-        for raw in splitSuffixesDraft.split(whereSeparator: { $0 == "," || $0 == "，" || $0.isNewline }) {
-            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let schemeEnd = s.range(of: "://") { s = String(s[schemeEnd.upperBound...]) }
-            if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
-            while s.hasPrefix("*.") || s.hasPrefix(".") { s.removeFirst(s.hasPrefix("*.") ? 2 : 1) }
-            while s.hasSuffix(".") { s.removeLast() }
-            if s.isEmpty { continue }
-            if s.contains(where: { $0 == "*" || $0.isWhitespace || $0 == ":" }) || s.contains("..") {
-                advancedFeedbackIsError = true
-                advancedFeedback = "도메인 형식이 아닙니다: \(raw.trimmingCharacters(in: .whitespaces))"
-                return
-            }
-            if !suffixes.contains(s) { suffixes.append(s) }
+        let suffixes: [String]
+        switch DomainSuffixes.normalize(splitSuffixesDraft) {
+        case .success(let normalized):
+            suffixes = normalized
+        case .failure(let error):
+            advancedFeedbackIsError = true
+            advancedFeedback = "도메인 형식이 아닙니다: \(error.raw)"
+            return
         }
         let ips = sinkholeIpsDraft
             .split(separator: ",")
