@@ -27,7 +27,7 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 ## 보안 및 상태 계약
 
 - **IPC (`ui.sock` / `nm.sock`)**: 실행 디렉터리 `0700`, 소켓 `0600`, `daemon.lock`(`flock`)으로 단일 인스턴스를 보장하고 `LOCAL_PEERTOKEN` + `SecCodeCopySigningInformation` CDHash/번들로 피어를 검증합니다.
-- **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-FreeDNS-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다.
+- **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-FreeDNS-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다. 동시 연결 32개, 요청 수신 0.5초 제한이며 확장은 포트를 두 바퀴 시도합니다. 워치독은 이 포트가 아니라 소유자 전용 `ui.sock`으로 생존을 확인하므로, 다른 로컬 사용자가 연결 슬롯을 점유해도 정상 데몬이 강제 종료되지 않습니다.
 - **에폭(`boot_id`) + `generation` + `config_revision`**: Split DNS 변화는 `config_revision`만 올려 리스너를 유지하고, `boot_id`로 데몬 재시작과 낡은 응답 역행을 구분합니다.
 - **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며(디렉터리 `0700`), 외부 프록시 비밀번호도 이 파일에 함께 보관합니다. Keychain은 사용하지 않습니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
 
@@ -54,3 +54,4 @@ codesign --verify --deep --strict "$PWD/target/staging-qa/FreeDNS.app"
 - **실행 파일/런타임 경로**: `~/Library/Application Support/FreeDNS/` (`config.json`, `run/ui.sock`, `run/nm.sock`, `run/daemon.pid`, `run/status.port`, `run/daemon.lock`)
 - **LaunchAgent 로그 경로**: `~/Library/Logs/FreeDNS/daemon.log`, `~/Library/Logs/FreeDNS/watchdog.log`
 - **강제 정리**: LaunchAgent 해제(`launchctl bootout gui/$(id -u)/dev.hyeonm9.freedns.watchdog` 및 `dev.hyeonm9.freedns.daemon`) 후 `freednsd ctl quit`으로 정상 종료할 수 있습니다.
+- **제거**: `bash scripts/uninstall.sh`는 LaunchAgent·앱·데몬·네이티브 메시징 매니페스트(Aside/Chrome/Brave/Arc)·확장 사본·런타임 파일을 지웁니다. `config.json`(외부 프록시 비밀번호 포함)과 로그는 남기며, `--purge`면 함께 지웁니다. `--dry-run`으로 먼저 확인할 수 있습니다. Aside의 확장은 `chrome://extensions`에서 직접 제거해야 합니다.
