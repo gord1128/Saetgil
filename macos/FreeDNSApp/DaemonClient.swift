@@ -689,7 +689,9 @@ final class DaemonClient: ObservableObject {
         let labels = [Self.daemonLabel, Self.watchdogLabel]
 
         lifecycleQueue.async { [weak self] in
+            guard let self else { return }
             var allSucceeded = true
+            var rolledBack = false
             if enabled {
                 do {
                     try fm.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
@@ -701,7 +703,7 @@ final class DaemonClient: ObservableObject {
                 } catch {
                     allSucceeded = false
                 }
-                for label in labels {
+                for label in labels where allSucceeded {
                     let dst = "\(agentsDir)/\(label).plist"
                     guard let srcURL = Bundle.main.url(forResource: label, withExtension: "plist"),
                           let raw = try? Data(contentsOf: srcURL),
@@ -734,7 +736,7 @@ final class DaemonClient: ObservableObject {
                         if label == Self.daemonLabel {
                             // A daemon spawned by the app would keep the single-instance lock, so the
                             // launchd instance would exit 0 and never be restarted (SuccessfulExit=false).
-                            self?.stopReachableDaemon()
+                            self.stopReachableDaemon()
                         }
                         let rc = Self.bootstrapWithRetry(domain: "gui/\(uid)", plistPath: dst)
                         if rc != 0 {
@@ -744,24 +746,19 @@ final class DaemonClient: ObservableObject {
                         allSucceeded = false
                     }
                 }
-            } else {
-                for label in labels {
-                    let dst = "\(agentsDir)/\(label).plist"
-                    _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
-                    if fm.fileExists(atPath: dst) {
-                        do {
-                            try fm.removeItem(atPath: dst)
-                        } catch {
-                            allSucceeded = false
-                        }
-                    }
+                if allSucceeded && !self.waitForDaemon(answering: true, timeout: 5) {
+                    allSucceeded = false
                 }
-                // bootout killed the launchd-managed daemon; keep protection on with a bundled one.
-                if self?.waitForDaemon(answering: false) == true {
-                    Self.spawnBundledDaemon()
+                if !allSucceeded {
+                    // A half-installed agent (daemon stopped, plist left behind) would keep protection
+                    // off until the next login; go back to the app-owned daemon instead.
+                    self.removeLaunchAgents(agentsDir: agentsDir, uid: uid)
+                    rolledBack = true
                 }
+            } else if !self.removeLaunchAgents(agentsDir: agentsDir, uid: uid) {
+                allSucceeded = false
             }
-            if self?.waitForDaemon(answering: true) != true {
+            if !self.waitForDaemon(answering: true) {
                 allSucceeded = false
             }
 
@@ -774,7 +771,9 @@ final class DaemonClient: ObservableObject {
                 self.refreshStatusAndMetrics()
                 let actual = Self.isLaunchAgentInstalled()
                 self.launchAtLogin = actual
-                if !allSucceeded || actual != enabled {
+                if rolledBack {
+                    self.lastErrorMessage = "로그인 시 자동 실행 설정에 실패해 이전 상태로 되돌렸습니다"
+                } else if !allSucceeded || actual != enabled {
                     self.lastErrorMessage =
                         "로그인 시 자동 실행 설정에 실패했습니다 (앱을 /Applications에 설치했는지 확인)"
                 } else if self.lastErrorMessage?.hasPrefix("로그인 시 자동 실행 설정에 실패") == true {
@@ -782,6 +781,36 @@ final class DaemonClient: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Lifecycle queue only. Boots out and deletes both agents, then brings the protection back
+    /// with an app-owned daemon. Returns false when a plist could not be removed.
+    @discardableResult
+    private func removeLaunchAgents(agentsDir: String, uid: uid_t) -> Bool {
+        let fm = FileManager.default
+        var removed = true
+        // Watchdog first, or it can kickstart the daemon that is being booted out.
+        for label in [Self.watchdogLabel, Self.daemonLabel] {
+            let dst = "\(agentsDir)/\(label).plist"
+            _ = Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+            if fm.fileExists(atPath: dst) {
+                do {
+                    try fm.removeItem(atPath: dst)
+                } catch {
+                    removed = false
+                }
+            }
+        }
+        // bootout killed the launchd-managed daemon; keep protection on with a bundled one. bootout
+        // only sends SIGTERM: until the old process exits it holds daemon.lock and a new daemon
+        // exits at once, so respawn until one answers.
+        if waitForDaemon(answering: false) {
+            for _ in 0..<5 {
+                Self.spawnBundledDaemon()
+                if waitForDaemon(answering: true, timeout: 1) { break }
+            }
+        }
+        return removed
     }
 
     static let asideBundleID = "at.studio.AsideBrowser"
