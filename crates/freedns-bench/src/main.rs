@@ -29,6 +29,8 @@ struct MetricsSnapshot {
     http_451_ok: u64,
     #[allow(dead_code)]
     http_451_fail: u64,
+    #[serde(default)]
+    http_https_upgrade: u64,
     econnrefused: u64,
     tls_rst: u64,
     blackhole_timeout: u64,
@@ -1074,6 +1076,115 @@ async fn start_post_server_hello_rst_server() -> io::Result<(u16, tokio::task::J
     Ok((port, handle))
 }
 
+/// Drops a `:port` suffix so the Host header can be matched by name.
+fn strip_host_port(host: &str) -> &str {
+    if let Some((name, port)) = host.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return name;
+        }
+    }
+    host
+}
+
+/// Mock origin that mimics the Korean ISP plain-HTTP injection: a blocked name gets a
+/// warning redirect, a clean name reaches the real origin. Records every Host value.
+async fn start_http_warning_injection_origin(
+) -> io::Result<(u16, Arc<tokio::sync::Mutex<Vec<String>>>, tokio::task::JoinHandle<()>)> {
+    const WARN_WARNING_OR_KR: &[u8] =
+        b"HTTP/1.0 302 Redirect\r\nLocation: http://warning.or.kr\r\nConnection: close\r\n\r\n";
+    const WARN_KCOPA: &[u8] =
+        b"HTTP/1.0 302 Redirect\r\nLocation: http://warninge.kcopa.or.kr/\r\nConnection: close\r\n\r\n";
+    const OK_200: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nreal-origin";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let hosts = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let hosts_c = hosts.clone();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let hosts = hosts_c.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if buf.len() > 64 * 1024 {
+                        return;
+                    }
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let Some(host) = head.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("host") {
+                        Some(value.trim().to_string())
+                    } else {
+                        None
+                    }
+                }) else {
+                    return;
+                };
+                hosts.lock().await.push(host.clone());
+                let resp: &[u8] = match strip_host_port(&host) {
+                    "blocked.freedns.test" => WARN_WARNING_OR_KR,
+                    "always.freedns.test" => WARN_KCOPA,
+                    "clean.freedns.test" => OK_200,
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                let _ = stream.write_all(resp).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    Ok((port, hosts, handle))
+}
+
+/// Reads one relayed HTTP response: stops once the head plus any declared body has arrived.
+async fn read_full_http_response(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut head_end: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
+    loop {
+        if let Some(end) = head_end {
+            match content_len {
+                Some(cl) if buf.len() >= end + cl => return Ok(buf),
+                None => return Ok(buf),
+                _ => {}
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => return Ok(buf),
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if head_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                        content_len = head.lines().find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        });
+                    }
+                }
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(buf),
+        }
+    }
+}
+
 async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let t2_dir = base_dir.join("t2");
     fs::create_dir_all(&t2_dir)?;
@@ -1090,6 +1201,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let refused_port = free_port_on_both_loopbacks()?;
     let (exit_port, exit_connects, _exit_task) =
         start_mock_exit_proxy("t2user", "t2pass", HashMap::from([(refused_port, ip_block_port)])).await?;
+    let (http_port, http_hosts, _http_task) = start_http_warning_injection_origin().await?;
 
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")
@@ -1150,6 +1262,12 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("mixed6.freedns.test=::,127.0.0.1")
         .arg("--test-resolve")
         .arg("mixedpriv.freedns.test=10.255.255.1,127.0.0.1")
+        .arg("--test-resolve")
+        .arg("blocked.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("always.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("clean.freedns.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -1383,6 +1501,113 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let after_sh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_sh.doh_queries - before_sh.doh_queries, 1);
         println!("[PASS] T2-11 Plain HTTP sinkhole answer -> DoH address (echo reached)");
+
+        // Test 14: Korean ISP plain-HTTP warning injection -> the proxy answers a 307 HTTPS
+        // upgrade itself instead of retrying the upstream.
+        let before_wd = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+
+        // (a) blocked name: warning 302 -> local 307 to the same host over HTTPS, query preserved
+        let mut s_wd = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_wd = format!(
+            "GET http://blocked.freedns.test:{http_port}/p?q=1 HTTP/1.1\r\nHost: blocked.freedns.test:{http_port}\r\n\r\n"
+        );
+        s_wd.write_all(req_wd.as_bytes()).await?;
+        let resp_wd = read_full_http_response(&mut s_wd).await?;
+        drop(s_wd);
+        let text_wd = String::from_utf8_lossy(&resp_wd);
+        let lower_wd = text_wd.to_ascii_lowercase();
+        assert!(
+            text_wd.starts_with("HTTP/1.1 307"),
+            "warning injection must become a 307: {text_wd:?}"
+        );
+        assert!(
+            lower_wd.contains("location: https://blocked.freedns.test/p?q=1"),
+            "upgrade must keep host and path/query without the port: {text_wd:?}"
+        );
+        assert!(lower_wd.contains("cache-control: no-store"), "no-store required: {text_wd:?}");
+        assert!(lower_wd.contains("content-length: 0"), "empty body required: {text_wd:?}");
+        {
+            let hosts = http_hosts.lock().await;
+            assert_eq!(hosts.len(), 1, "upgrade must not retry the upstream: {hosts:?}");
+            assert_eq!(hosts[0], format!("blocked.freedns.test:{http_port}"));
+        }
+        let after_wd = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_wd.http_https_upgrade - before_wd.http_https_upgrade, 1);
+
+        // (b) warninge.kcopa.or.kr is the other ISP warning host -> same 307 upgrade
+        let before_b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let mut s_b = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_b = format!(
+            "GET http://always.freedns.test:{http_port}/ HTTP/1.1\r\nHost: always.freedns.test:{http_port}\r\n\r\n"
+        );
+        s_b.write_all(req_b.as_bytes()).await?;
+        let resp_b = read_full_http_response(&mut s_b).await?;
+        drop(s_b);
+        let text_b = String::from_utf8_lossy(&resp_b);
+        let lower_b = text_b.to_ascii_lowercase();
+        assert!(
+            text_b.starts_with("HTTP/1.1 307"),
+            "kcopa warning must become a 307: {text_b:?}"
+        );
+        assert!(
+            lower_b.contains("location: https://always.freedns.test/"),
+            "upgrade must target the requested host: {text_b:?}"
+        );
+        {
+            let hosts = http_hosts.lock().await;
+            assert_eq!(hosts.len(), 2, "kcopa warning must not be retried: {hosts:?}");
+            assert_eq!(hosts[1], format!("always.freedns.test:{http_port}"));
+        }
+        let after_b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_b.http_https_upgrade - before_b.http_https_upgrade, 1);
+
+        // (c) clean origin: 200 relayed unchanged, no metric change
+        let before_c = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let mut s_c = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_c = format!(
+            "GET http://clean.freedns.test:{http_port}/ HTTP/1.1\r\nHost: clean.freedns.test:{http_port}\r\n\r\n"
+        );
+        s_c.write_all(req_c.as_bytes()).await?;
+        let resp_c = read_full_http_response(&mut s_c).await?;
+        drop(s_c);
+        let text_c = String::from_utf8_lossy(&resp_c);
+        assert!(
+            text_c.contains(" 200 ") && resp_c.ends_with(b"real-origin"),
+            "clean origin response must be relayed: {text_c:?}"
+        );
+        {
+            let hosts = http_hosts.lock().await;
+            assert_eq!(hosts.len(), 3, "non-warning response must not upgrade: {hosts:?}");
+            assert_eq!(hosts[2], format!("clean.freedns.test:{http_port}"));
+        }
+        let after_c = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_c.http_https_upgrade, before_c.http_https_upgrade);
+
+        // (d) POST is out of scope: the warning 302 is relayed unchanged
+        let before_d = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let mut s_d = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_d = format!(
+            "POST http://blocked.freedns.test:{http_port}/ HTTP/1.1\r\nHost: blocked.freedns.test:{http_port}\r\nContent-Length: 0\r\n\r\n"
+        );
+        s_d.write_all(req_d.as_bytes()).await?;
+        let resp_d = read_full_http_response(&mut s_d).await?;
+        drop(s_d);
+        let text_d = String::from_utf8_lossy(&resp_d);
+        let lower_d = text_d.to_ascii_lowercase();
+        assert!(
+            text_d.contains("302")
+                && lower_d.contains("location: http://warning.or.kr")
+                && !text_d.contains("307"),
+            "POST must receive the warning redirect unchanged: {text_d:?}"
+        );
+        {
+            let hosts = http_hosts.lock().await;
+            assert_eq!(hosts.len(), 4, "POST must be forwarded exactly once: {hosts:?}");
+            assert_eq!(hosts[3], format!("blocked.freedns.test:{http_port}"));
+        }
+        let after_d = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_d.http_https_upgrade, before_d.http_https_upgrade);
+        println!("[PASS] T2-14 Plain HTTP warning.or.kr injection -> local 307 HTTPS upgrade (warning+kcopa, clean/POST untouched)");
 
         // Test 12: every candidate refuses, the DoH address refuses too -> Stage-2 must target the
         // DoH address, not the system answer that just refused. Runs last: it enables Stage-2.

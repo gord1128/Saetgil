@@ -517,7 +517,7 @@ struct MainWindowView: View {
                             HairlineDivider(inset: 14)
                             statRow("DoH 복구", valueText: "\(client.metrics.doh_recover_ok)건")
                             HairlineDivider(inset: 14)
-                            statRow("로컬 분할", valueText: "\(client.metrics.local_split_ok)건")
+                            statRow("로컬 우회", valueText: "\(client.metrics.local_split_ok + client.metrics.http_https_upgrade)건")
                             HairlineDivider(inset: 14)
                             statRow("외부 출구 복구", valueText: "\(client.metrics.stage2_ok + client.metrics.http_451_ok)건")
                         }

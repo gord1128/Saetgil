@@ -15,6 +15,8 @@ pub struct SessionMetrics {
     pub stage2_fail: AtomicU64,
     pub http_451_ok: AtomicU64,
     pub http_451_fail: AtomicU64,
+    /// Plain HTTP answered by the ISP warning redirect, sent to its https:// URL instead.
+    pub http_https_upgrade: AtomicU64,
     pub econnrefused: AtomicU64,
     pub tls_rst: AtomicU64,
     pub blackhole_timeout: AtomicU64,
@@ -39,6 +41,8 @@ pub struct MetricsSnapshot {
     pub stage2_fail: u64,
     pub http_451_ok: u64,
     pub http_451_fail: u64,
+    #[serde(default)]
+    pub http_https_upgrade: u64,
     pub econnrefused: u64,
     pub tls_rst: u64,
     pub blackhole_timeout: u64,
@@ -87,6 +91,7 @@ impl SessionMetrics {
         self.stage2_fail.store(0, Ordering::Relaxed);
         self.http_451_ok.store(0, Ordering::Relaxed);
         self.http_451_fail.store(0, Ordering::Relaxed);
+        self.http_https_upgrade.store(0, Ordering::Relaxed);
         self.econnrefused.store(0, Ordering::Relaxed);
         self.tls_rst.store(0, Ordering::Relaxed);
         self.blackhole_timeout.store(0, Ordering::Relaxed);
@@ -112,6 +117,7 @@ impl SessionMetrics {
             stage2_fail: self.stage2_fail.load(Ordering::Relaxed),
             http_451_ok: self.http_451_ok.load(Ordering::Relaxed),
             http_451_fail: self.http_451_fail.load(Ordering::Relaxed),
+            http_https_upgrade: self.http_https_upgrade.load(Ordering::Relaxed),
             econnrefused: self.econnrefused.load(Ordering::Relaxed),
             tls_rst: self.tls_rst.load(Ordering::Relaxed),
             blackhole_timeout: self.blackhole_timeout.load(Ordering::Relaxed),

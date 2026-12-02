@@ -136,6 +136,11 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(4);
 const CLIENT_HELLO_BUFFER_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const COPY_BUF_SIZE: usize = 64 * 1024;
+/// How long a plain GET/HEAD waits for its response head before relaying it as it comes.
+const HTTP_HEAD_PEEK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Where Korean ISPs send plain HTTP for a blocked host instead of the origin (KCSC; KCOPA for
+/// copyright blocks). Subdomains count too.
+const WARNING_REDIRECT_HOSTS: [&str; 2] = ["warning.or.kr", "warninge.kcopa.or.kr"];
 
 pub async fn bind_ephemeral_listener() -> io::Result<(TcpListener, u16)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -327,6 +332,13 @@ async fn handle_inner(
         }
     }
     out.extend_from_slice(b"Connection: close\r\n\r\n");
+    // The ISP filter answers plain HTTP for a blocked host with its warning redirect, and no Host
+    // trick gets past it reliably. HTTPS to the same host does (SNI split), so a body-less request
+    // that gets the warning is sent to its https:// URL instead.
+    let https_upgrade = !excluded
+        && config.auto_recover()
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+        && host.parse::<IpAddr>().is_err();
 
     // If host is in active 451 session table and external proxy is configured, tunnel plain HTTP via Stage-2 exit.
     if !excluded && config.session451.is_active(&host) {
@@ -462,6 +474,25 @@ async fn handle_inner(
         upstream.write_all(&leftover).await?;
     }
 
+    if https_upgrade {
+        let head = read_response_head(&mut upstream).await;
+        if is_warning_redirect(&head) {
+            config.metrics.http_https_upgrade.fetch_add(1, Ordering::Relaxed);
+            config.record_recovery(&host, "http_warning", "https_upgrade", Instant::now());
+            // No port: whatever plain-HTTP port was filtered, the site's HTTPS is on 443.
+            let _ = client
+                .write_all(
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: https://{host}{origin_path}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            return Ok(());
+        }
+        client.write_all(&head).await?;
+    }
+
     let _ = tokio::io::copy_bidirectional_with_sizes(
         &mut client,
         &mut upstream,
@@ -470,6 +501,55 @@ async fn handle_inner(
     )
     .await;
     Ok(())
+}
+
+/// Reads until the response head is complete (or EOF, a size cap, or a timeout) and returns
+/// every byte read, so the caller can forward it unchanged.
+async fn read_response_head(upstream: &mut TcpStream) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4096);
+    let _ = tokio::time::timeout(HTTP_HEAD_PEEK_TIMEOUT, async {
+        let mut tmp = [0u8; 4096];
+        while find_header_end(&buf).is_none() && buf.len() < MAX_HEADER_BYTES {
+            match upstream.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    })
+    .await;
+    buf
+}
+
+/// A redirect to an ISP warning page (`WARNING_REDIRECT_HOSTS`) instead of the origin.
+fn is_warning_redirect(resp: &[u8]) -> bool {
+    let Some(end) = find_header_end(resp) else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&resp[..end]) else {
+        return false;
+    };
+    let mut lines = head.split("\r\n");
+    let mut status = lines.next().unwrap_or("").split_whitespace();
+    if !status.next().is_some_and(|v| v.starts_with("HTTP/"))
+        || !matches!(status.next(), Some("301" | "302" | "303" | "307" | "308"))
+    {
+        return false;
+    }
+    lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("location"))
+        .is_some_and(|(_, value)| {
+            let value = value.trim().to_ascii_lowercase();
+            let Some(rest) = value.strip_prefix("http://").or_else(|| value.strip_prefix("https://")) else {
+                return false;
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let host = host.split(':').next().unwrap_or("").trim_end_matches('.');
+            WARNING_REDIRECT_HOSTS
+                .iter()
+                .any(|w| host == *w || host.strip_suffix(w).is_some_and(|p| p.ends_with('.')))
+        })
 }
 
 async fn handle_connect(
@@ -1483,6 +1563,22 @@ mod tests {
         assert_eq!((host.as_str(), port, path.as_str()), ("Example.com", 8080, "/a?b"));
         assert!(parse_http_proxy_target("/").is_err());
         assert!(parse_http_proxy_target("").is_err());
+    }
+
+    #[test]
+    fn test_warning_redirect_detection() {
+        let resp = |s: &str| format!("{s}\r\n\r\n").into_bytes();
+        assert!(is_warning_redirect(&resp("HTTP/1.0 302 Redirect\r\nLocation: http://warning.or.kr")));
+        assert!(is_warning_redirect(&resp("HTTP/1.1 301 Moved\r\nlocation: HTTP://Warning.or.kr/i4.html")));
+        assert!(is_warning_redirect(&resp("HTTP/1.1 307 X\r\nLocation: https://www.warning.or.kr:80/?a")));
+        assert!(is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://warninge.kcopa.or.kr/")));
+        // Look-alikes, other statuses and incomplete heads are the origin's business.
+        assert!(!is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://notwarning.or.kr/")));
+        assert!(!is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://warning.or.kr.evil.com/")));
+        assert!(!is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://www.kcopa.or.kr/")));
+        assert!(!is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: /warning.or.kr")));
+        assert!(!is_warning_redirect(&resp("HTTP/1.1 200 OK\r\nLocation: http://warning.or.kr/")));
+        assert!(!is_warning_redirect(b"HTTP/1.0 302 Redirect\r\nLocation: http://warning.or.kr\r\n"));
     }
 
     #[test]

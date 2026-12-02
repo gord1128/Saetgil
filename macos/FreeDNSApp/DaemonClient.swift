@@ -40,6 +40,7 @@ struct MetricsSnapshot: Codable, Equatable {
     var stage2_fail: UInt64 = 0
     var http_451_ok: UInt64 = 0
     var http_451_fail: UInt64 = 0
+    var http_https_upgrade: UInt64 = 0
     var econnrefused: UInt64 = 0
     var tls_rst: UInt64 = 0
     var exit_node_active_events: UInt64 = 0
@@ -62,6 +63,7 @@ struct MetricsSnapshot: Codable, Equatable {
         stage2_fail = try c.decodeIfPresent(UInt64.self, forKey: .stage2_fail) ?? 0
         http_451_ok = try c.decodeIfPresent(UInt64.self, forKey: .http_451_ok) ?? 0
         http_451_fail = try c.decodeIfPresent(UInt64.self, forKey: .http_451_fail) ?? 0
+        http_https_upgrade = try c.decodeIfPresent(UInt64.self, forKey: .http_https_upgrade) ?? 0
         econnrefused = try c.decodeIfPresent(UInt64.self, forKey: .econnrefused) ?? 0
         tls_rst = try c.decodeIfPresent(UInt64.self, forKey: .tls_rst) ?? 0
         exit_node_active_events = try c.decodeIfPresent(UInt64.self, forKey: .exit_node_active_events) ?? 0
@@ -373,7 +375,8 @@ final class DaemonClient: ObservableObject {
     }
 
     var todayRecoveryCount: UInt64 {
-        metrics.doh_recover_ok + metrics.local_split_ok + metrics.stage2_ok + metrics.http_451_ok
+        metrics.doh_recover_ok + metrics.local_split_ok + metrics.http_https_upgrade + metrics.stage2_ok
+            + metrics.http_451_ok
     }
 
     static func localizeDaemonError(_ raw: String) -> String {
