@@ -26,7 +26,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run Rust workspace tests
-        run: cargo test --locked --workspace -- --skip test_live_ip_literal_doh_lookup
+        run: cargo test --locked --workspace -- --skip test_live_
       - name: Run recovery bench T2 (local mocks only)
         run: |
           cargo build --locked -p freedns-core -p freedns-bench

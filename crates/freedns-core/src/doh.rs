@@ -281,6 +281,37 @@ fn is_name_answer(err: &ResolveError) -> bool {
 mod tests {
     use super::*;
 
+    const DEAD_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const DEAD_V4_ALT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+    const LIVE_V4: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+    const LIVE_V4_ALT: Ipv4Addr = Ipv4Addr::new(9, 9, 9, 9);
+    const LIVE_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+    fn unique_name(prefix: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{prefix}-{nanos}.example.com")
+    }
+
+    impl DohClient {
+        /// Builds a client over three custom single-server tiers, mirroring `new`'s resolver opts.
+        fn with_tiers(tiers: [(IpAddr, &'static str, bool); 3]) -> Self {
+            let mut opts = ResolverOpts::default();
+            opts.timeout = Duration::from_secs(4);
+            opts.attempts = 1;
+            Self {
+                upstreams: tiers.map(|(ip, tls_name, second_opinion)| {
+                    Upstream::https(&[(ip, tls_name)], &opts, second_opinion)
+                }),
+                allow_test_loopback: false,
+                test_doh_map: HashMap::new(),
+                positive_cache: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
     #[test]
     fn test_negative_cache_ttl_and_flush() {
         let cache = NegativeDnsCache::new();
@@ -369,5 +400,94 @@ mod tests {
         let ips = doh.lookup_public_ips("example.com").await.expect("live DoH lookup");
         assert!(!ips.is_empty(), "example.com should resolve to public IP(s)");
         assert!(ips.iter().all(|ip| !is_disallowed_public_dest_ip(*ip)));
+    }
+
+    #[tokio::test]
+    async fn test_live_reachability_tier_not_asked_after_answer() {
+        // Dead reachability tier (second_opinion == false) sits last and must never be asked once
+        // a live upstream answered, even for NXDOMAIN (which is an answer about the name).
+        let doh = DohClient::with_tiers([
+            (IpAddr::V4(LIVE_V4), "cloudflare-dns.com", true),
+            (IpAddr::V4(LIVE_V4_ALT), "dns.quad9.net", true),
+            (IpAddr::V4(DEAD_V4), "cloudflare-dns.com", false),
+        ]);
+
+        let started = Instant::now();
+        let err = doh
+            .lookup_public_ips(&unique_name("freedns-nx"))
+            .await
+            .expect_err("NXDOMAIN-only lookup must not be Ok");
+        let elapsed = started.elapsed();
+        assert!(!err.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "dead reachability tier was asked: {elapsed:?}"
+        );
+
+        let started = Instant::now();
+        let ips = doh.lookup_public_ips("example.com").await.expect("live example.com");
+        let elapsed = started.elapsed();
+        assert!(!ips.is_empty());
+        assert!(elapsed < Duration::from_secs(4), "example.com too slow: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn test_live_dead_tier_falls_through_and_trips() {
+        // The leading dead tier costs one timeout, then the live one answers; a tripped tier moves
+        // last and is never reached when a healthy upstream answers first.
+        let doh = DohClient::with_tiers([
+            (IpAddr::V4(DEAD_V4), "cloudflare-dns.com", true),
+            (IpAddr::V4(LIVE_V4), "cloudflare-dns.com", true),
+            (IpAddr::V4(LIVE_V4_ALT), "dns.quad9.net", false),
+        ]);
+
+        let started = Instant::now();
+        let ips = doh.lookup_public_ips("example.com").await.expect("fallback past dead tier");
+        let elapsed = started.elapsed();
+        assert!(!ips.is_empty());
+        assert!(
+            elapsed >= Duration::from_secs(4),
+            "dead tier did not time out: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(7), "fallback past dead tier too slow: {elapsed:?}");
+
+        for _ in 0..BREAKER_THRESHOLD {
+            doh.upstreams[0].breaker.record(true);
+        }
+        assert!(doh.upstreams[0].breaker.is_tripped());
+
+        let started = Instant::now();
+        let ips = doh.lookup_public_ips("example.org").await.expect("lookup past tripped tier");
+        let elapsed = started.elapsed();
+        assert!(!ips.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "tripped tier was still asked: {elapsed:?}"
+        );
+        assert!(doh.upstreams[0].breaker.is_tripped());
+    }
+
+    #[tokio::test]
+    async fn test_live_all_dead_returns_err_within_deadlines() {
+        // Two blackholed IPv4 tiers each get one bounded attempt; the unreachable IPv6 tier fails
+        // fast here (no IPv6 route), and each dead tier records exactly one transport failure.
+        let doh = DohClient::with_tiers([
+            (IpAddr::V4(DEAD_V4), "cloudflare-dns.com", true),
+            (IpAddr::V4(DEAD_V4_ALT), "cloudflare-dns.com", true),
+            (IpAddr::V6(LIVE_V6), "cloudflare-dns.com", false),
+        ]);
+
+        let started = Instant::now();
+        let err = doh
+            .lookup_public_ips("example.com")
+            .await
+            .expect_err("all-dead lookup must be Err");
+        let elapsed = started.elapsed();
+        assert!(!err.is_empty());
+        assert!(elapsed < Duration::from_secs(12), "deadline budget blown: {elapsed:?}");
+        for idx in [0usize, 1] {
+            let state = doh.upstreams[idx].breaker.state.lock().unwrap();
+            assert_eq!(state.0, 1, "upstream {idx} transport failure count");
+        }
     }
 }
