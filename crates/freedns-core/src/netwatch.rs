@@ -1,7 +1,7 @@
 use crate::doh::{DohClient, NegativeDnsCache};
 use crate::guard::parse_scutil_dns_output;
 use crate::metrics::SessionMetrics;
-use crate::proxy::{KnownSplitHosts, ProxyState};
+use crate::proxy::{HostMemory, ProxyState};
 use crate::session451::Session451Table;
 use std::ffi::{c_char, c_void, CString};
 use std::io::Read;
@@ -163,7 +163,8 @@ pub fn spawn_netwatch(
     doh: Arc<DohClient>,
     negative_cache: Arc<NegativeDnsCache>,
     session451: Arc<Session451Table>,
-    known_split_hosts: Arc<KnownSplitHosts>,
+    known_split_hosts: Arc<HostMemory>,
+    ip_blocked_hosts: Arc<HostMemory>,
     metrics: Arc<SessionMetrics>,
     state_tx: watch::Sender<ProxyState>,
 ) {
@@ -174,7 +175,7 @@ pub fn spawn_netwatch(
         &doh,
         &negative_cache,
         &session451,
-        &known_split_hosts,
+        &[&known_split_hosts, &ip_blocked_hosts],
         &metrics,
         &state_tx,
         false,
@@ -259,6 +260,7 @@ pub fn spawn_netwatch(
             let negative_cache = negative_cache.clone();
             let session451 = session451.clone();
             let known_split_hosts = known_split_hosts.clone();
+            let ip_blocked_hosts = ip_blocked_hosts.clone();
             let metrics = metrics.clone();
             let state_tx = state_tx.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -269,7 +271,7 @@ pub fn spawn_netwatch(
                     &doh,
                     &negative_cache,
                     &session451,
-                    &known_split_hosts,
+                    &[&known_split_hosts, &ip_blocked_hosts],
                     &metrics,
                     &state_tx,
                     true,
@@ -288,7 +290,8 @@ pub fn refresh_network_state(
     doh: &DohClient,
     negative_cache: &Arc<NegativeDnsCache>,
     session451: &Arc<Session451Table>,
-    known_split_hosts: &KnownSplitHosts,
+    // Per-network host memories (known split hosts, IP-blocked hosts): stale after a change.
+    host_memories: &[&HostMemory],
     metrics: &Arc<SessionMetrics>,
     state_tx: &watch::Sender<ProxyState>,
     bump_gen_on_change: bool,
@@ -321,7 +324,9 @@ pub fn refresh_network_state(
     metrics.exit_node_active.store(exit_active, Ordering::Relaxed);
     doh.flush_cache();
     negative_cache.flush_all();
-    known_split_hosts.clear();
+    for memory in host_memories {
+        memory.clear();
+    }
     // Exit failures on the previous network say nothing about this one.
     crate::egress::reset_circuit_breaker();
     if bump_gen_on_change {

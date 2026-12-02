@@ -37,7 +37,9 @@ pub struct ProxyConfig {
     pub cli_sinkhole_ips: Vec<IpAddr>,
     pub test_resolve: HashMap<String, Vec<IpAddr>>,
     pub allow_test_loopback: bool,
-    pub known_split_hosts: Arc<KnownSplitHosts>,
+    pub known_split_hosts: Arc<HostMemory>,
+    /// Hosts whose TCP connect recently timed out (IP block); the extension shows it per site.
+    pub ip_blocked_hosts: Arc<HostMemory>,
     pub recovery_log: Option<RecoveryLog>,
 }
 
@@ -80,36 +82,58 @@ impl ProxyConfig {
 
 const KNOWN_SPLIT_TTL: Duration = Duration::from_secs(20 * 60);
 const MAX_KNOWN_SPLIT_HOSTS: usize = 512;
+const IP_BLOCK_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_IP_BLOCKED_HOSTS: usize = 64;
 
-/// Hosts whose TLS handshake recently needed a split ClientHello. New tunnels to them
-/// send the split form up front instead of eating an RST first.
-#[derive(Default)]
-pub struct KnownSplitHosts {
+/// Hosts remembered for a while, keyed case-insensitively without a trailing dot; the oldest
+/// entry is evicted at capacity.
+pub struct HostMemory {
     entries: Mutex<HashMap<String, Instant>>,
+    ttl: Duration,
+    cap: usize,
 }
 
-impl KnownSplitHosts {
+impl HostMemory {
+    /// Hosts whose TLS handshake recently needed a split ClientHello. New tunnels to them
+    /// send the split form up front instead of eating an RST first.
+    pub fn known_split() -> Self {
+        Self::new(KNOWN_SPLIT_TTL, MAX_KNOWN_SPLIT_HOSTS)
+    }
+
+    pub fn ip_blocked() -> Self {
+        Self::new(IP_BLOCK_TTL, MAX_IP_BLOCKED_HOSTS)
+    }
+
+    fn new(ttl: Duration, cap: usize) -> Self {
+        Self { entries: Mutex::new(HashMap::new()), ttl, cap }
+    }
+
     fn key(host: &str) -> String {
         host.trim_end_matches('.').to_ascii_lowercase()
     }
 
     pub fn contains(&self, host: &str) -> bool {
+        self.age(host).is_some()
+    }
+
+    /// Time since the host was last inserted, if that is within the TTL.
+    pub fn age(&self, host: &str) -> Option<Duration> {
         let key = Self::key(host);
         let mut map = self.entries.lock().unwrap();
-        match map.get(&key) {
-            Some(at) if at.elapsed() < KNOWN_SPLIT_TTL => true,
+        match map.get(&key).map(Instant::elapsed) {
+            Some(age) if age < self.ttl => Some(age),
             Some(_) => {
                 map.remove(&key);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
     pub fn insert(&self, host: &str) {
         let key = Self::key(host);
         let mut map = self.entries.lock().unwrap();
-        if !map.contains_key(&key) && map.len() >= MAX_KNOWN_SPLIT_HOSTS {
+        if !map.contains_key(&key) && map.len() >= self.cap {
             if let Some(oldest) = map.iter().min_by_key(|(_, at)| **at).map(|(k, _)| k.clone()) {
                 map.remove(&oldest);
             }
@@ -758,6 +782,7 @@ async fn handle_connect(
     let connect_res = connect_happy_eyeballs_addrs_detailed(sys_addrs).await;
     match connect_res {
         Ok((upstream, connected_addr)) => {
+            config.ip_blocked_hosts.remove(&host);
             start_tunnel_with_tee(
                 client,
                 upstream,
@@ -771,9 +796,9 @@ async fn handle_connect(
             )
             .await
         }
-        Err(all_refused_no_timeout) => {
+        Err(failure) => {
             // Rule 3: All candidates exhausted with ECONNREFUSED (excluding timeouts)
-            if all_refused_no_timeout {
+            if failure == ConnectFailure::AllRefused {
                 config.metrics.econnrefused.fetch_add(1, Ordering::Relaxed);
                 let t0 = Instant::now();
                 let mut doh_ip = None;
@@ -844,7 +869,13 @@ async fn handle_connect(
                 }
                 config.record_recovery(&host, "refused", "fail", t0);
             } else {
-                // Timeouts (silently dropped SYNs) get no recovery yet; logged to judge Stage-2.
+                // Timeouts (silently dropped SYNs) get no recovery: the IP itself is blocked,
+                // which only an external exit can get around. Remembered so the extension can
+                // say so instead of a bare connection error. Other errors (offline, unroutable)
+                // say nothing about blocking.
+                if failure == ConnectFailure::TimedOut {
+                    config.ip_blocked_hosts.insert(&host);
+                }
                 config.record_recovery(&host, "connect_fail", "fail", connect_started);
             }
             let _ = client
@@ -925,16 +956,21 @@ async fn start_tunnel_with_tee(
     // kill a slow but working connection: 0-RTT (never recovered) or no recovery step left.
     let can_escalate =
         !sent_split || !already_recovered_via_doh || config.parsed_external_proxy().is_some();
+    // A hello already sent split has no race left to run, so it gets the whole race window
+    // before the connection is given up on.
+    let no_reply_window =
+        if sent_split { FIRST_BYTE_TIMEOUT + SPLIT_RESPONSE_TIMEOUT } else { FIRST_BYTE_TIMEOUT };
     let mut hello_seen = false;
     let mut first_byte_deadline = None;
     if let Some((info, _)) = parse_client_hello(&tee_buf) {
         hello_seen = true;
         if can_escalate && !info.has_early_data {
-            first_byte_deadline = Some(tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT);
+            first_byte_deadline = Some(tokio::time::Instant::now() + no_reply_window);
         }
     }
     let mut cbuf = [0u8; 4096];
     let mut ubuf = [0u8; 8192];
+    let mut split_raced = false;
 
     let blackholed = if write_failed {
         false
@@ -956,7 +992,7 @@ async fn start_tunnel_with_tee(
                                         hello_seen = true;
                                         if can_escalate && !info.has_early_data {
                                             first_byte_deadline =
-                                                Some(tokio::time::Instant::now() + FIRST_BYTE_TIMEOUT);
+                                                Some(tokio::time::Instant::now() + no_reply_window);
                                         }
                                     }
                                 }
@@ -990,21 +1026,70 @@ async fn start_tunnel_with_tee(
                 }
                 _ = tokio::time::sleep_until(first_byte_deadline.unwrap_or_else(tokio::time::Instant::now)),
                     if first_byte_deadline.is_some() => {
-                    break true;
+                    config.metrics.blackhole_timeout.fetch_add(1, Ordering::Relaxed);
+                    if sent_split {
+                        break true;
+                    }
+                    let t0 = Instant::now();
+                    match race_split_hello(&mut client, &mut upstream, &mut tee_buf, connected_addr, &mut ubuf).await {
+                        BlackholeRace::Origin(n) => {
+                            // Only slow: the server answered the unsplit hello itself.
+                            config.record_recovery(&host, "blackhole", "origin", t0);
+                            drop(tee_buf);
+                            return relay_after_first_bytes(
+                                client,
+                                upstream,
+                                &ubuf[..n],
+                                &mut state_rx,
+                                my_generation,
+                                &mut direct_kill,
+                            )
+                            .await;
+                        }
+                        BlackholeRace::Split(split_stream, first) => {
+                            drop(upstream);
+                            config.metrics.local_split_ok.fetch_add(1, Ordering::Relaxed);
+                            config
+                                .metrics
+                                .recovery_total_ms
+                                .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            config.known_split_hosts.insert(&host);
+                            config.record_recovery(&host, "blackhole", "split", t0);
+                            drop(tee_buf);
+                            return relay_after_first_bytes(
+                                client,
+                                split_stream,
+                                &first,
+                                &mut state_rx,
+                                my_generation,
+                                &mut direct_kill,
+                            )
+                            .await;
+                        }
+                        BlackholeRace::ClientGone => return Ok(()),
+                        BlackholeRace::Neither => {
+                            config.metrics.local_split_fail.fetch_add(1, Ordering::Relaxed);
+                            split_raced = true;
+                            break true;
+                        }
+                    }
                 }
             }
         }
     };
 
     drop(upstream);
-    if blackholed {
-        config.metrics.blackhole_timeout.fetch_add(1, Ordering::Relaxed);
-    }
     if sent_split {
         // The remembered split stopped working for this host: forget it and escalate.
         config.known_split_hosts.remove(&host);
         config.metrics.local_split_fail.fetch_add(1, Ordering::Relaxed);
     }
+    let trigger = match (sent_split, blackholed) {
+        (true, true) => "known_split_blackhole",
+        (true, false) => "known_split_rst",
+        (false, true) => "blackhole",
+        (false, false) => "rst",
+    };
     try_recover_after_rst(
         client,
         tee_buf,
@@ -1014,8 +1099,8 @@ async fn start_tunnel_with_tee(
         state_rx,
         config,
         already_recovered_via_doh,
-        sent_split,
-        blackholed,
+        sent_split || split_raced,
+        trigger,
     )
     .await
 }
@@ -1140,6 +1225,83 @@ async fn relay_after_first_bytes<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+enum BlackholeRace {
+    /// The original connection answered: the server was only slow.
+    Origin(usize),
+    /// The split hello on a fresh connection answered first; holds its first bytes.
+    Split(TcpStream, Vec<u8>),
+    Neither,
+    ClientGone,
+}
+
+/// A complete ClientHello got no reply within FIRST_BYTE_TIMEOUT. Rather than dropping that
+/// connection (a slow server would then fail outright), keep it and race it against the same
+/// hello sent split on a fresh connection to the same IP, for up to SPLIT_RESPONSE_TIMEOUT.
+/// A non-0-RTT hello is safe to send twice: the loser is closed before any app data.
+///
+/// Client bytes arriving meanwhile are only buffered, never written, so no write can stall the
+/// race; the winner gets them before relaying. On `Neither` they are appended to `hello` (the
+/// tee), which the recovery ladder resends whole.
+async fn race_split_hello(
+    client: &mut TcpStream,
+    upstream: &mut TcpStream,
+    hello: &mut Vec<u8>,
+    addr: SocketAddr,
+    ubuf: &mut [u8],
+) -> BlackholeRace {
+    let deadline = tokio::time::Instant::now() + SPLIT_RESPONSE_TIMEOUT;
+    let records = split_client_hello_records(hello);
+    let split = async move {
+        let (rec1, rec2) = records?;
+        let mut stream = TcpStream::connect(addr).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        write_split_records(&mut stream, &rec1, &rec2).await.ok()?;
+        let mut first = vec![0u8; 8192];
+        let n = stream.read(&mut first).await.ok()?;
+        (n > 0).then(|| {
+            first.truncate(n);
+            (stream, first)
+        })
+    };
+    tokio::pin!(split);
+    let mut split_done = false;
+    let mut origin_alive = true;
+    let mut pending = Vec::new();
+    let mut cbuf = [0u8; 4096];
+    let outcome = loop {
+        if split_done && !origin_alive {
+            break BlackholeRace::Neither;
+        }
+        tokio::select! {
+            res = &mut split, if !split_done => match res {
+                Some((mut stream, first)) => {
+                    if pending.is_empty() || stream.write_all(&pending).await.is_ok() {
+                        return BlackholeRace::Split(stream, first);
+                    }
+                    split_done = true;
+                }
+                None => split_done = true,
+            },
+            res = upstream.read(ubuf), if origin_alive => match res {
+                Ok(n) if n > 0 => {
+                    if pending.is_empty() || upstream.write_all(&pending).await.is_ok() {
+                        return BlackholeRace::Origin(n);
+                    }
+                    origin_alive = false;
+                }
+                _ => origin_alive = false,
+            },
+            res = client.read(&mut cbuf), if pending.len() < MAX_CLIENT_HELLO_TEE => match res {
+                Ok(0) | Err(_) => return BlackholeRace::ClientGone,
+                Ok(n) => pending.extend_from_slice(&cbuf[..n]),
+            },
+            _ = tokio::time::sleep_until(deadline) => break BlackholeRace::Neither,
+        }
+    };
+    hello.extend_from_slice(&pending);
+    outcome
+}
+
 /// Recovery ladder after a TLS handshake was reset or blackholed:
 /// split ClientHello on the same IP (no DNS needed) -> DoH-resolved new IP -> Stage-2 exit.
 #[allow(clippy::too_many_arguments)]
@@ -1153,7 +1315,8 @@ async fn try_recover_after_rst(
     config: Arc<ProxyConfig>,
     already_recovered_via_doh: bool,
     split_already_tried: bool,
-    blackholed: bool,
+    // `rst`/`blackhole`, prefixed `known_split_` when the hello had been sent split up front.
+    trigger: &'static str,
 ) -> io::Result<()> {
     let Some((info, _)) = parse_client_hello(&tee_buf) else {
         return Ok(());
@@ -1163,7 +1326,7 @@ async fn try_recover_after_rst(
     }
 
     // A blackhole was already counted by the caller; count resets separately.
-    if !blackholed {
+    if !trigger.ends_with("blackhole") {
         config.metrics.tls_rst.fetch_add(1, Ordering::Relaxed);
     }
     if config.metrics.exit_node_active.load(Ordering::Relaxed) {
@@ -1172,12 +1335,6 @@ async fn try_recover_after_rst(
             .exit_node_active_events
             .fetch_add(1, Ordering::Relaxed);
     }
-    let trigger = match (split_already_tried, blackholed) {
-        (true, true) => "known_split_blackhole",
-        (true, false) => "known_split_rst",
-        (false, true) => "blackhole",
-        (false, false) => "rst",
-    };
 
     let t0 = Instant::now();
     let mut ubuf = [0u8; 8192];
@@ -1458,11 +1615,22 @@ fn spawn_connect_attempt(
     })
 }
 
+/// Why every candidate address failed to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectFailure {
+    /// Every answering attempt was refused (Rule 3: DoH, then Stage-2).
+    AllRefused,
+    /// Attempts only timed out: SYNs silently dropped, i.e. the IP is blocked.
+    TimedOut,
+    /// Anything else, e.g. no route or a mix of failures.
+    Other,
+}
+
 async fn connect_happy_eyeballs_addrs_detailed(
     addrs: Vec<SocketAddr>,
-) -> Result<(TcpStream, SocketAddr), bool> {
+) -> Result<(TcpStream, SocketAddr), ConnectFailure> {
     if addrs.is_empty() {
-        return Err(false);
+        return Err(ConnectFailure::Other);
     }
     if let [addr] = addrs[..] {
         // One candidate: no racing, so no task or channel.
@@ -1471,8 +1639,12 @@ async fn connect_happy_eyeballs_addrs_detailed(
                 let _ = stream.set_nodelay(true);
                 Ok((stream, addr))
             }
-            Ok(Err(e)) => Err(e.kind() == io::ErrorKind::ConnectionRefused),
-            Err(_) => Err(false),
+            Ok(Err(e)) => Err(match e.kind() {
+                io::ErrorKind::ConnectionRefused => ConnectFailure::AllRefused,
+                io::ErrorKind::TimedOut => ConnectFailure::TimedOut,
+                _ => ConnectFailure::Other,
+            }),
+            Err(_) => Err(ConnectFailure::TimedOut),
         };
     }
     let candidates = interleave_v6_v4(addrs);
@@ -1485,8 +1657,9 @@ async fn connect_happy_eyeballs_addrs_detailed(
     let mut in_flight = 1usize;
     let mut next_attempt_at = tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY;
 
-    // Err(true) only when every attempt that says anything about blocking was refused.
+    // Unroutable families are ignored; the rest decide the verdict.
     let mut saw_refused = false;
+    let mut saw_timeout = false;
     let mut saw_other_error = false;
 
     while in_flight > 0 || next_idx < candidates.len() {
@@ -1504,6 +1677,7 @@ async fn connect_happy_eyeballs_addrs_detailed(
                     Err(kind) => {
                         match kind {
                             io::ErrorKind::ConnectionRefused => saw_refused = true,
+                            io::ErrorKind::TimedOut => saw_timeout = true,
                             // An address family this network cannot route (IPv6 on an IPv4-only
                             // Wi-Fi) says nothing about blocking; keep Rule 3 for the rest.
                             io::ErrorKind::NetworkUnreachable
@@ -1529,7 +1703,11 @@ async fn connect_happy_eyeballs_addrs_detailed(
             }
         }
     }
-    Err(saw_refused && !saw_other_error)
+    Err(match (saw_refused, saw_timeout, saw_other_error) {
+        (true, false, false) => ConnectFailure::AllRefused,
+        (false, true, false) => ConnectFailure::TimedOut,
+        _ => ConnectFailure::Other,
+    })
 }
 
 #[cfg(test)]
@@ -1586,8 +1764,8 @@ mod tests {
     }
 
     #[test]
-    fn test_known_split_hosts_normalizes_and_evicts_oldest() {
-        let hosts = KnownSplitHosts::default();
+    fn test_host_memory_normalizes_and_evicts_oldest() {
+        let hosts = HostMemory::known_split();
         hosts.insert("Blocked.Example.");
         assert!(hosts.contains("blocked.example"));
         hosts.remove("BLOCKED.example");
@@ -1603,5 +1781,15 @@ mod tests {
         assert!(hosts.contains("h1.example") && hosts.contains("newest.example"));
         hosts.clear();
         assert!(!hosts.contains("newest.example"));
+    }
+
+    #[test]
+    fn test_host_memory_age_and_expiry() {
+        let hosts = HostMemory::new(Duration::from_millis(50), 4);
+        assert!(hosts.age("ip.example").is_none());
+        hosts.insert("IP.example.");
+        assert!(hosts.age("ip.example").is_some_and(|a| a < Duration::from_millis(50)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(hosts.age("ip.example").is_none(), "expired entries must not be reported");
     }
 }

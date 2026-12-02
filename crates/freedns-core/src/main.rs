@@ -18,13 +18,13 @@ use crate::doh::{DohClient, NegativeDnsCache};
 use crate::egress::test_external_proxy;
 use crate::ipc::{
     acquire_daemon_lock, bind_secure_socket, ensure_secure_run_dir, self_cdhash_and_app_bundle,
-    send_ctl_command, send_ctl_raw, verify_peer, IpcRequest, IpcResponse, SocketRole,
+    send_ctl_command, send_ctl_raw, verify_peer, HostFailure, IpcRequest, IpcResponse, SocketRole,
 };
 use crate::metrics::SessionMetrics;
 use crate::netwatch::{refresh_network_state, spawn_netwatch};
 use crate::nm::{run_nm_host, should_run_as_nm_host};
 use crate::proxy::{
-    bind_ephemeral_listener, spawn_accept_loop, KnownSplitHosts, ProxyConfig, ProxyState,
+    bind_ephemeral_listener, spawn_accept_loop, HostMemory, ProxyConfig, ProxyState,
 };
 use crate::recovery_log::RecoveryLog;
 use crate::session451::Session451Table;
@@ -289,6 +289,7 @@ fn simple_resp(st: ProxyState, ok: bool, error: Option<String>) -> IpcResponse {
         proxy_port: st.proxy_port,
         generation: st.generation,
         metrics: None,
+        failure: None,
         config: None,
         message: None,
         error,
@@ -309,7 +310,7 @@ async fn handle_ipc_line(
     if role == SocketRole::Nm {
         let allowed = matches!(
             req.cmd.as_str(),
-            "status" | "ext_ping" | "register_451" | "unregister_451" | "subscribe"
+            "status" | "ext_ping" | "register_451" | "unregister_451" | "subscribe" | "host_failure"
         );
         if !allowed {
             let st = ctrl.lock().await.status();
@@ -355,6 +356,14 @@ async fn handle_ipc_line(
             guard.proxy_config.session451.unregister(host);
             (simple_resp(st, true, None), false)
         }
+        "host_failure" => {
+            let guard = ctrl.lock().await;
+            let mut r = simple_resp(guard.status(), true, None);
+            r.failure = req.host.as_deref().and_then(|host| {
+                guard.proxy_config.ip_blocked_hosts.contains(host).then(|| HostFailure { reason: "ip_block".into() })
+            });
+            (r, false)
+        }
         "metrics" => {
             let st = ctrl.lock().await.status();
             let mut r = simple_resp(st, true, None);
@@ -382,6 +391,7 @@ async fn handle_ipc_line(
                 negative_cache,
                 session451,
                 known_split_hosts,
+                ip_blocked_hosts,
                 state_tx,
                 allow_lb,
             ) = {
@@ -402,6 +412,7 @@ async fn handle_ipc_line(
                     guard.proxy_config.negative_cache.clone(),
                     guard.proxy_config.session451.clone(),
                     guard.proxy_config.known_split_hosts.clone(),
+                    guard.proxy_config.ip_blocked_hosts.clone(),
                     guard.state_tx.clone(),
                     guard.proxy_config.allow_test_loopback,
                 )
@@ -428,7 +439,7 @@ async fn handle_ipc_line(
                     &doh,
                     &negative_cache,
                     &session451,
-                    &known_split_hosts,
+                    &[&known_split_hosts, &ip_blocked_hosts],
                     &metrics_c,
                     &state_tx_c,
                     true,
@@ -487,6 +498,7 @@ async fn handle_ipc_line(
             guard.proxy_config.negative_cache.flush_all();
             guard.proxy_config.session451.clear_all();
             guard.proxy_config.known_split_hosts.clear();
+            guard.proxy_config.ip_blocked_hosts.clear();
             crate::egress::reset_circuit_breaker();
             metrics.reset_counters();
             (simple_resp(st, true, None), false)
@@ -639,7 +651,8 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let _reaper = session451.spawn_reaper();
     let metrics = Arc::new(SessionMetrics::default());
     let doh = Arc::new(DohClient::new(opts.allow_test_loopback, opts.test_doh_resolve));
-    let known_split_hosts = Arc::new(KnownSplitHosts::default());
+    let known_split_hosts = Arc::new(HostMemory::known_split());
+    let ip_blocked_hosts = Arc::new(HostMemory::ip_blocked());
 
     spawn_netwatch(
         split_suffixes.clone(),
@@ -649,6 +662,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         negative_cache.clone(),
         session451.clone(),
         known_split_hosts.clone(),
+        ip_blocked_hosts.clone(),
         metrics.clone(),
         state_tx.clone(),
     );
@@ -664,6 +678,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         test_resolve: opts.test_resolve,
         allow_test_loopback: opts.allow_test_loopback,
         known_split_hosts,
+        ip_blocked_hosts,
         // Only the real daemon logs; scratch run dirs (tests, bench) stay out of the user's log.
         recovery_log: (opts.run_dir == default_run_dir())
             .then(|| RecoveryLog::new(RecoveryLog::default_path())),

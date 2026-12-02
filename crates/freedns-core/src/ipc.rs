@@ -132,12 +132,22 @@ pub struct IpcResponse {
     pub generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<MetricsSnapshot>,
+    /// `host_failure` only: why the queried host recently failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<HostFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<AppConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct HostFailure {
+    /// Only `ip_block` so far. No timestamp: nm.sock serves every browser profile, and when a
+    /// site was visited is none of the others' business.
+    pub reason: String,
 }
 
 fn read_peer_audit_token(stream: &UnixStream) -> io::Result<AuditToken> {

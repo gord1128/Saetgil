@@ -1015,6 +1015,87 @@ async fn serve_mock_dpi_conn(mut s: TcpStream, needle: &'static [u8], mode: DpiM
     }
 }
 
+/// How a connection's first TLS record arrived at a mock origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelloArrival {
+    /// One record carrying the complete ClientHello.
+    Unsplit,
+    /// The first record is shorter than the full ClientHello (the split form).
+    Split,
+}
+
+/// A TLS-ish origin that is merely slow, not blackholed: it answers an unsplit ClientHello
+/// after 6 s (past the 4 s first-byte timeout) with a fake ServerHello and keeps the socket
+/// open briefly, while it never answers the split form and holds the socket.
+async fn start_slow_origin_server() -> io::Result<(
+    u16,
+    Arc<tokio::sync::Mutex<Vec<HelloArrival>>>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let arrivals = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let arrivals_c = arrivals.clone();
+    let handle = tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            tokio::spawn(serve_slow_origin_conn(s, arrivals_c.clone()));
+        }
+    });
+    Ok((port, arrivals, handle))
+}
+
+/// Classifies a ClientHello by its first TLS record header: a first record shorter than the
+/// complete handshake means the hello was sent split.
+fn classify_client_hello(first: &[u8]) -> Option<HelloArrival> {
+    if first.len() < 9 || first[0] != 0x16 || first[5] != 0x01 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([first[3], first[4]]) as usize;
+    let hs_len = ((first[6] as usize) << 16) | ((first[7] as usize) << 8) | (first[8] as usize);
+    if rec_len < 4 + hs_len {
+        Some(HelloArrival::Split)
+    } else {
+        Some(HelloArrival::Unsplit)
+    }
+}
+
+async fn serve_slow_origin_conn(
+    mut s: TcpStream,
+    arrivals: Arc<tokio::sync::Mutex<Vec<HelloArrival>>>,
+) {
+    // Wait for enough bytes to read the first record and handshake headers.
+    let mut first = Vec::with_capacity(2048);
+    let mut tmp = vec![0u8; 8192];
+    while first.len() < 9 {
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp)).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        first.extend_from_slice(&tmp[..n]);
+    }
+    let Some(kind) = classify_client_hello(&first) else {
+        return;
+    };
+    arrivals.lock().await.push(kind);
+    match kind {
+        HelloArrival::Unsplit => {
+            // A slow but working origin: answer after the proxy's 4 s first-byte timeout.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let reply = [0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
+            if s.write_all(&reply).await.is_err() || s.flush().await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        HelloArrival::Split => {
+            // The split form is blocked: never answer, hold the socket open.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+}
+
 /// Same port P on both loopbacks: 127.0.0.1:P plays an ISP warning server reached through a
 /// poisoned public answer (resets every handshake, split or not), and [::1]:P is the real
 /// origin behind SNI DPI, which only answers a split ClientHello.
@@ -1192,6 +1273,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test", DpiMode::Rst).await?;
     let (blackhole_port, blackhole_splits, _blackhole_task) =
         start_mock_dpi_server("blackhole.freedns.test", DpiMode::Blackhole).await?;
+    let (slow_port, slow_arrivals, _slow_task) = start_slow_origin_server().await?;
     let (stale_port, stale_splits, _stale_task) =
         start_mock_dpi_server("stale.freedns.test", DpiMode::RstIdleClose).await?;
     let (post_sh_port, _post_sh_task) = start_post_server_hello_rst_server().await?;
@@ -1232,6 +1314,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("blackhole.freedns.test=127.0.0.1")
         .arg("--test-doh-resolve")
         .arg("blackhole.freedns.test=127.0.0.1")
+        .arg("--test-resolve")
+        .arg("slow.freedns.test=127.0.0.1")
+        .arg("--test-doh-resolve")
+        .arg("slow.freedns.test=127.0.0.1")
         .arg("--test-resolve")
         .arg("ip-block.freedns.test=127.0.0.1")
         .arg("--test-doh-resolve")
@@ -1399,7 +1485,8 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(m_after_post.local_split_fail, m_before_post.local_split_fail);
         println!("[PASS] T2-5 Post-ServerHello RST exclusion: 0 DoH / 0 split retries");
 
-        // Test 7: blackholed ClientHello (no RST, no reply) -> 4s first-byte timeout -> split recovers
+        // Test 7: blackholed ClientHello (no RST, no reply) -> 4s first-byte timeout starts the
+        // blackhole race; the original never answers, the split form on a fresh connection does.
         let before_bh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let t_bh = Instant::now();
         let mut s_bh = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
@@ -1420,6 +1507,60 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(after_bh.doh_queries - before_bh.doh_queries, 0);
         assert_eq!(blackhole_splits.load(Ordering::Relaxed), 1);
         println!("[PASS] T2-7 Blackholed ClientHello: first-byte timeout -> LOCAL_SPLIT in {:.1}s", bh_elapsed.as_secs_f64());
+
+        // Test 15: a slow origin is not mistaken for a blackhole. The mock answers the unsplit
+        // ClientHello after 6 s (past the 4 s first-byte timeout) but never answers the split
+        // form, so the blackhole race must relay the original connection instead of counting a
+        // LOCAL_SPLIT. The host must not be learned as split, so the next CONNECT sends the
+        // unsplit hello up front.
+        let before_slow = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        let t_slow = Instant::now();
+        let mut s_slow = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_slow = format!("CONNECT slow.freedns.test:{slow_port} HTTP/1.1\r\nHost: slow.freedns.test:{slow_port}\r\n\r\n");
+        s_slow.write_all(req_slow.as_bytes()).await?;
+        let slown = s_slow.read(&mut hbuf).await?;
+        assert!(String::from_utf8_lossy(&hbuf[..slown]).starts_with("HTTP/1.1 200"));
+        s_slow.write_all(&build_pq_client_hello("slow.freedns.test", false)).await?;
+        let mut slow_resp = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(10), s_slow.read_exact(&mut slow_resp)).await??;
+        let slow_elapsed = t_slow.elapsed();
+        assert_eq!(
+            slow_resp,
+            [0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00],
+            "the slow origin's ServerHello must reach the client"
+        );
+        assert!(
+            slow_elapsed >= Duration::from_millis(5500) && slow_elapsed <= Duration::from_secs(9),
+            "the origin answers at 6 s, got {slow_elapsed:?}"
+        );
+        drop(s_slow);
+        let after_slow = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+        assert_eq!(after_slow.blackhole_timeout - before_slow.blackhole_timeout, 1, "the race must start once");
+        assert_eq!(after_slow.local_split_ok - before_slow.local_split_ok, 0, "a slow origin must not count as a split win");
+        assert_eq!(after_slow.local_split_fail, before_slow.local_split_fail);
+        assert_eq!(after_slow.doh_queries, before_slow.doh_queries);
+
+        // Second CONNECT: the host was never learned as split, so the first connection must
+        // carry the unsplit ClientHello (the race split only comes later).
+        let mut s_slow2 = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+        let req_slow2 = format!("CONNECT slow.freedns.test:{slow_port} HTTP/1.1\r\nHost: slow.freedns.test:{slow_port}\r\n\r\n");
+        s_slow2.write_all(req_slow2.as_bytes()).await?;
+        let slown2 = s_slow2.read(&mut hbuf).await?;
+        assert!(String::from_utf8_lossy(&hbuf[..slown2]).starts_with("HTTP/1.1 200"));
+        s_slow2.write_all(&build_pq_client_hello("slow.freedns.test", false)).await?;
+        let arrivals_deadline = Instant::now() + Duration::from_secs(3);
+        while slow_arrivals.lock().await.len() < 3 && Instant::now() < arrivals_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let arrivals = slow_arrivals.lock().await;
+            assert!(arrivals.len() >= 3, "mock saw only {arrivals:?}");
+            assert_eq!(arrivals[0], HelloArrival::Unsplit, "first tunnel sends the unsplit hello");
+            assert_eq!(arrivals[1], HelloArrival::Split, "the race sends the split form on a fresh connection");
+            assert_eq!(arrivals[2], HelloArrival::Unsplit, "second CONNECT must NOT send a split hello up front");
+        }
+        drop(s_slow2);
+        println!("[PASS] T2-15 Slow origin ({:.1}s) relayed via the blackhole race (split_ok=0, blackhole_timeout=1), next CONNECT unsplit", slow_elapsed.as_secs_f64());
 
         // Test 8: known split host behind a stale preconnect. Learn the host first, then open a
         // tunnel and stay idle past the server's idle close before sending the ClientHello.
