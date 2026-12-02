@@ -152,6 +152,46 @@ function updateActionBadge() {
   } catch {}
 }
 
+// Tab-specific block badge; the global badge (updateActionBadge) stays untouched.
+const TAB_BLOCK_TITLES = {
+  ip_block: "FreeDNS: 이 사이트는 IP 차단으로 연결되지 않습니다 (외부 출구 필요)",
+  geo451: "FreeDNS: 이 사이트가 한국 접속을 막고 있습니다 (451, 외부 출구 필요)",
+};
+
+function markTabBlocked(tabId, kind) {
+  try {
+    if (!(tabId >= 0)) return;
+    const action = globalThis.chrome?.action;
+    if (!action || typeof action.setBadgeText !== "function") return;
+    const title = TAB_BLOCK_TITLES[kind];
+    if (!title) return;
+    action.setBadgeText({ tabId, text: "!" });
+    action.setBadgeBackgroundColor?.({ tabId, color: "#d97706" });
+    if (typeof action.setTitle === "function") action.setTitle({ tabId, title });
+  } catch {}
+}
+
+// Checked against the browser's own badge state on every main-frame navigation, so it still
+// works after the service worker restarted and forgot which tabs it marked.
+async function clearTabBlocked(tabId) {
+  try {
+    if (!(tabId >= 0)) return;
+    const action = globalThis.chrome?.action;
+    if (!action || typeof action.getBadgeText !== "function") return;
+    const [mine, global] = await Promise.all([
+      action.getBadgeText({ tabId }),
+      action.getBadgeText({}),
+    ]);
+    if (mine !== "!" || global === "!") return;
+    // Null removes the tab-specific text/title so the global ones apply again.
+    action.setBadgeText({ tabId, text: null });
+    action.setTitle?.({ tabId, title: null });
+    // A tab-specific color cannot be removed, only replaced: follow the global one.
+    const color = await action.getBadgeBackgroundColor({});
+    action.setBadgeBackgroundColor?.({ tabId, color });
+  } catch {}
+}
+
 function backupUserProxyIfNeeded() {
   if (appliedPac) return Promise.resolve();
   if (typeof chrome.proxy?.settings?.get !== "function") return Promise.resolve();
@@ -521,6 +561,17 @@ const REQUEST_FILTER = {
   types: ["main_frame", "sub_frame", "xmlhttprequest"],
 };
 
+// A new main-frame navigation starts clean; only failures after it re-mark the tab.
+if (chrome.webRequest?.onBeforeRequest?.addListener) {
+  chrome.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (details.type !== "main_frame") return;
+      clearTabBlocked(details.tabId);
+    },
+    REQUEST_FILTER
+  );
+}
+
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (
@@ -596,6 +647,7 @@ chrome.webRequest.onCompleted.addListener(
       if (ack && ack.error === "no external proxy") {
         failed451Cooldown.set(normalizeHost(entry.host), Date.now() + FAIL_451_COOLDOWN_MS);
         markGeoBlocked(entry.host);
+        if (entry.type === "main_frame") markTabBlocked(entry.tabId, "geo451");
       }
     }
   },
@@ -613,6 +665,16 @@ chrome.webRequest.onErrorOccurred.addListener(
       try {
         const u = new URL(details.url);
         await sendNmRequest({ cmd: "unregister_451", host: u.hostname });
+      } catch {}
+    }
+    // A main-frame failure may be the proxy exit refusing the host outright.
+    if (details.type === "main_frame" && details.tabId >= 0 && appliedPac) {
+      try {
+        const host = normalizeHost(new URL(details.url).hostname);
+        const resp = await sendNmRequest({ cmd: "host_failure", host });
+        if (resp && resp.failure && resp.failure.reason === "ip_block") {
+          markTabBlocked(details.tabId, "ip_block");
+        }
       } catch {}
     }
   },

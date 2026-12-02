@@ -34,12 +34,52 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   };
   const runtime = { connectNative: () => native, onInstalled: event(), onStartup: event(), onMessage: event() };
   const badgeHistory = [];
+  const globalBadge = { text: '', color: undefined, title: undefined };
+  const tabBadges = new Map();
+  const tabBadge = (tabId) => {
+    let st = tabBadges.get(tabId);
+    if (!st) { st = {}; tabBadges.set(tabId, st); }
+    return st;
+  };
   const action = {
-    setBadgeText(details) { badgeHistory.push({ text: details?.text }); },
-    setBadgeBackgroundColor(details) { badgeHistory.push({ color: details?.color }); },
+    setBadgeText(details) {
+      const tabId = details?.tabId;
+      badgeHistory.push({ tabId, text: details?.text });
+      if (tabId === undefined) globalBadge.text = details?.text ?? '';
+      else if (details?.text === null) delete tabBadge(tabId).text;
+      else tabBadge(tabId).text = details?.text;
+    },
+    setBadgeBackgroundColor(details) {
+      const tabId = details?.tabId;
+      badgeHistory.push({ tabId, color: details?.color });
+      if (tabId === undefined) globalBadge.color = details?.color;
+      else if (details?.color === null) delete tabBadge(tabId).color;
+      else tabBadge(tabId).color = details?.color;
+    },
+    setTitle(details) {
+      const tabId = details?.tabId;
+      badgeHistory.push({ tabId, title: details?.title });
+      if (tabId === undefined) globalBadge.title = details?.title;
+      else if (details?.title === null) delete tabBadge(tabId).title;
+      else tabBadge(tabId).title = details?.title;
+    },
+    async getBadgeText(details) {
+      const tabId = details?.tabId;
+      const tab = tabId === undefined ? undefined : tabBadges.get(tabId);
+      return tab?.text !== undefined ? tab.text : globalBadge.text;
+    },
+    async getBadgeBackgroundColor(details) {
+      const tabId = details?.tabId;
+      const tab = tabId === undefined ? undefined : tabBadges.get(tabId);
+      return tab?.color !== undefined ? tab.color : globalBadge.color;
+    },
+  };
+  // clearTabBlocked awaits the badge getters; let its microtasks run before asserting.
+  const flushBadge = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
   };
   const mutations = [];
-  const webRequest = { onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
+  const webRequest = { onBeforeRequest: event(), onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
   const tabs = { onRemoved: event(), reload: async () => { reloadCount++; } };
   const context = vm.createContext({
     crypto: nodeCrypto.webcrypto,
@@ -125,6 +165,20 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     },
     completeMainFrame: async (tabId, url, statusCode = 200) => {
       await webRequest.onCompleted.fire({ requestId: `req-${Math.random()}`, tabId, type: 'main_frame', statusCode, url });
+    },
+    startMainFrame: async (tabId, url) => {
+      webRequest.onBeforeRequest.fire({ requestId: `req-${Math.random()}`, tabId, type: 'main_frame', method: 'GET', url });
+      await flushBadge();
+    },
+    startSubFrame: async (tabId, url) => {
+      webRequest.onBeforeRequest.fire({ requestId: `req-${Math.random()}`, tabId, type: 'sub_frame', method: 'GET', url });
+      await flushBadge();
+    },
+    failMainFrame: async (tabId, url) => {
+      await webRequest.onErrorOccurred.fire({
+        requestId: `req-${Math.random()}`, tabId, type: 'main_frame', method: 'GET', url,
+        error: 'net::ERR_TUNNEL_CONNECTION_FAILED',
+      });
     },
     reloadCount: () => reloadCount,
     value: () => value,
@@ -612,4 +666,75 @@ test('a later 200 main_frame clears the geo 451 mark', async () => {
 
   await ext.completeMainFrame(1, 'https://geo-clear.example/ok', 200);
   assert.equal((await ext.siteStatus('geo-clear.example')).geo451, false);
+});
+
+test('an ip_block main_frame failure badges that tab and the next navigation clears it', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
+  });
+  await ext.sync();
+  await ext.failMainFrame(7, 'https://ipblocked.example/page');
+
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.text === '!'));
+  const title = ext.badgeHistory.find((b) => b.tabId === 7 && b.title);
+  assert.match(title.title, /IP 차단/);
+
+  // Sub-resources do not clear a marked tab.
+  await ext.startSubFrame(7, 'https://ipblocked.example/style.css');
+  assert.equal(ext.badgeHistory.some((b) => b.tabId === 7 && b.text === null), false);
+
+  await ext.startMainFrame(7, 'https://ipblocked.example/next');
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.text === null));
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.title === null));
+  const tabColors = ext.badgeHistory.filter((b) => b.tabId === 7 && 'color' in b);
+  assert.equal(tabColors[tabColors.length - 1].color, '#007a51');
+});
+
+test('a main_frame navigation on a never-marked tab makes no tab-specific badge call', async () => {
+  const ext = boot({ respond: () => on(60501) });
+  await ext.sync();
+  await ext.startMainFrame(42, 'https://unmarked.example/page');
+  assert.equal(ext.badgeHistory.some((b) => b.tabId === 42), false);
+});
+
+test('a marked tab is kept when the global badge is the proxy-conflict "!"', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
+  });
+  await ext.sync();
+  await ext.failMainFrame(9, 'https://kept.example/page');
+  ext.fireProxyChange('controlled_by_other_extensions');
+
+  await ext.startMainFrame(9, 'https://kept.example/next');
+  assert.equal(ext.badgeHistory.some((b) => b.tabId === 9 && b.text === null), false);
+  assert.equal(ext.badgeHistory.some((b) => b.tabId === 9 && b.title === null), false);
+});
+
+test('a main_frame failure without ip_block leaves no tab badge', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true } : undefined),
+  });
+  await ext.sync();
+  await ext.failMainFrame(8, 'https://healthy.example/page');
+  assert.equal(ext.badgeHistory.some((b) => b.tabId === 8), false);
+});
+
+test('a refused 451 on a main_frame badges that tab with the 451 title', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'host_failure') return { ok: true };
+      if (m.cmd === 'register_451') return { ok: false, error: 'no external proxy' };
+      return undefined;
+    },
+  });
+  await ext.sync();
+  await ext.trigger451(3, 'https://geo-tab.example/page');
+
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 3 && b.text === '!'));
+  const title = ext.badgeHistory.find((b) => b.tabId === 3 && b.title);
+  assert.match(title.title, /451/);
 });
