@@ -138,9 +138,11 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 /// How long a plain GET/HEAD waits for its response head before relaying it as it comes.
 const HTTP_HEAD_PEEK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Where Korean ISPs send plain HTTP for a blocked host instead of the origin (KCSC; KCOPA for
-/// copyright blocks). Subdomains count too.
-const WARNING_REDIRECT_HOSTS: [&str; 2] = ["warning.or.kr", "warninge.kcopa.or.kr"];
+/// Where Korean ISPs send plain HTTP for a blocked host instead of the origin, as observed:
+/// KCSC (`warning.or.kr`), KCOPA copyright blocks (both spellings) and GRAC game-rating
+/// blocks. Subdomains count too.
+const WARNING_REDIRECT_HOSTS: [&str; 4] =
+    ["warning.or.kr", "warninge.kcopa.or.kr", "warning.kcopa.or.kr", "gracwarning.or.kr"];
 
 pub async fn bind_ephemeral_listener() -> io::Result<(TcpListener, u16)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1572,6 +1574,8 @@ mod tests {
         assert!(is_warning_redirect(&resp("HTTP/1.1 301 Moved\r\nlocation: HTTP://Warning.or.kr/i4.html")));
         assert!(is_warning_redirect(&resp("HTTP/1.1 307 X\r\nLocation: https://www.warning.or.kr:80/?a")));
         assert!(is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://warninge.kcopa.or.kr/")));
+        assert!(is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://warning.kcopa.or.kr/")));
+        assert!(is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://gracwarning.or.kr/")));
         // Look-alikes, other statuses and incomplete heads are the origin's business.
         assert!(!is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://notwarning.or.kr/")));
         assert!(!is_warning_redirect(&resp("HTTP/1.1 302 Found\r\nLocation: http://warning.or.kr.evil.com/")));

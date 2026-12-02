@@ -23,7 +23,7 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
    - 모든 후보가 ECONNREFUSED이면(라우팅 불가한 주소 계열은 무시) DoH 재조회 → Stage-2 순으로 복구합니다.
    - 복구 사건은 `~/Library/Logs/FreeDNS/recovery.log`에 `ts host trigger result ms` 한 줄씩 남습니다(0600, 512KB 넘으면 `.1` 1세대 회전).
 4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 출구로 우회합니다. 외부 출구가 설정돼 있지 않으면 등록을 거부합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
-5. **평문 HTTP 경고 리다이렉트**: ISP 필터는 차단 호스트의 평문 HTTP에 `warning.or.kr`(저작권 차단은 `warninge.kcopa.or.kr`) 리다이렉트를 끼워 넣고, `Host` 변형(끝 점·대소문자·분할)은 실측상 거의 통과하지 못합니다. 그래서 GET/HEAD 응답이 이 리다이렉트면 같은 주소의 `https://`로 307을 돌려줘 3번의 SNI 분할 경로로 보냅니다(`http_https_upgrade` 메트릭, `recovery.log` `trigger=http_warning result=https_upgrade`).
+5. **평문 HTTP 경고 리다이렉트**: ISP 필터는 차단 호스트의 평문 HTTP에 경고 페이지 리다이렉트를 끼워 넣습니다(`warning.or.kr`, 저작권 차단 `warninge.kcopa.or.kr`·`warning.kcopa.or.kr`, 게임물 차단 `gracwarning.or.kr`). `Host` 변형(끝 점·대소문자·분할)은 실측상 거의 통과하지 못하므로, GET/HEAD 응답이 이 리다이렉트면 같은 주소의 `https://`로 307을 돌려줘 3번의 SNI 분할 경로로 보냅니다(`http_https_upgrade` 메트릭, `recovery.log` `trigger=http_warning result=https_upgrade`).
 
 ## 보안 및 상태 계약
 
