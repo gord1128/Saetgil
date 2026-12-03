@@ -6,7 +6,7 @@
     <string>dev.hyeonm9.freedns.daemon</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/FreeDNS.app/Contents/MacOS/freednsd</string>
+        <string>/Applications/Saetgil.app/Contents/MacOS/freednsd</string>
         <string>daemon</string>
     </array>
     <key>ProcessType</key>

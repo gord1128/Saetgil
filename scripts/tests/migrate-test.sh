@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+LIB="$SCRIPT_DIR/../lib/migrate-legacy.sh"
+[[ -f "$LIB" ]] || { echo "missing $LIB" >&2; exit 1; }
+
+ROOT="$(mktemp -d)"
+cleanup() { rm -rf "$ROOT"; }
+trap cleanup EXIT
+
+TEST_HOME="$ROOT/home"
+LAUNCH_AGENTS="$TEST_HOME/Library/LaunchAgents"
+NEW_APP="$ROOT/Applications/Saetgil.app"
+NEW_PROGRAM="$NEW_APP/Contents/MacOS/freednsd"
+OLD_PREFIX="/Applications/FreeDNS.app"
+CUSTOM_PROGRAM="/opt/custom/freednsd"
+mkdir -p "$LAUNCH_AGENTS"
+
+DAEMON_LABEL="dev.hyeonm9.freedns.daemon"
+WATCHDOG_LABEL="dev.hyeonm9.freedns.watchdog"
+CUSTOM_LABEL="dev.hyeonm9.freedns.custom"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+assert_program() {
+  local plist="$1" expected="$2" actual
+  actual="$(plutil -extract ProgramArguments.0 raw -o - "$plist")"
+  [[ "$actual" == "$expected" ]] || fail "$plist ProgramArguments.0 is '$actual', expected '$expected'"
+}
+
+write_plist() {
+  local plist="$1" program="$2"
+  cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$(basename "$plist" .plist)</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$program</string>
+        <string>daemon</string>
+    </array>
+</dict>
+</plist>
+EOF
+}
+
+DAEMON_PLIST="$LAUNCH_AGENTS/$DAEMON_LABEL.plist"
+WATCHDOG_PLIST="$LAUNCH_AGENTS/$WATCHDOG_LABEL.plist"
+CUSTOM_PLIST="$LAUNCH_AGENTS/$CUSTOM_LABEL.plist"
+write_plist "$DAEMON_PLIST" "$OLD_PREFIX/Contents/MacOS/freednsd"
+write_plist "$WATCHDOG_PLIST" "$OLD_PREFIX/Contents/MacOS/freednsd"
+write_plist "$CUSTOM_PLIST" "$CUSTOM_PROGRAM"
+
+# The helper is sourced, not executed.
+# shellcheck source=../lib/migrate-legacy.sh
+source "$LIB"
+
+FIRST_COUNT="$(migrate_legacy_launch_agents "$TEST_HOME" "$NEW_APP")"
+[[ "$FIRST_COUNT" == "2" ]] || fail "migrated $FIRST_COUNT plists, expected 2"
+assert_program "$DAEMON_PLIST" "$NEW_PROGRAM"
+assert_program "$WATCHDOG_PLIST" "$NEW_PROGRAM"
+assert_program "$CUSTOM_PLIST" "$CUSTOM_PROGRAM"
+
+# Running it again is a no-op and reports nothing changed.
+SECOND_COUNT="$(migrate_legacy_launch_agents "$TEST_HOME" "$NEW_APP")"
+[[ "$SECOND_COUNT" == "0" ]] || fail "second run migrated $SECOND_COUNT plists, expected 0"
+assert_program "$DAEMON_PLIST" "$NEW_PROGRAM"
+assert_program "$WATCHDOG_PLIST" "$NEW_PROGRAM"
+assert_program "$CUSTOM_PLIST" "$CUSTOM_PROGRAM"
+
+echo "All migrate tests passed."

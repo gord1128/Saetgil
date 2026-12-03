@@ -23,6 +23,8 @@ jobs:
         run: bash scripts/test-swift.sh
       - name: Run uninstall script test
         run: bash scripts/tests/uninstall-test.sh
+      - name: Run migration script test
+        run: bash scripts/tests/migrate-test.sh
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run Rust workspace tests

@@ -2556,17 +2556,22 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let _ = fs::remove_dir_all(&profile_dir);
         println!("[PASS] T3-3 Browser HTTP 451: GET 451->exit 200 (1x), double-451 unregister (0 loops), POST 451 (0 retries), ext_connected=true");
 
-        // T3-4b: reset_session & SUIT fonts bundle check
+        // T3-4b: reset_session & app icon bundle check
         let rst = send_ui_ipc(bin, &t3_dir, "{\"cmd\":\"reset_session\"}").await?;
         assert!(rst.ok);
         let m_rst = run_ctl(bin, &t3_dir, "metrics")?.metrics.unwrap();
         assert_eq!(m_rst.stage2_ok, 0);
 
-        for font in ["SUIT-Regular.ttf", "SUIT-Medium.ttf", "SUIT-SemiBold.ttf"] {
-            let p = Path::new("/Applications/FreeDNS.app/Contents/Resources/Fonts").join(font);
-            assert!(p.exists(), "missing bundled font: {}", p.display());
-        }
-        println!("[PASS] T3-4 reset_session & SUIT static 3-weight font bundle verified");
+        let app_path = Path::new("/Applications/Saetgil.app");
+        let assets = app_path.join("Contents/Resources/Assets.car");
+        assert!(assets.exists(), "missing compiled app icon: {}", assets.display());
+        let icon = std::process::Command::new("plutil")
+            .args(["-extract", "CFBundleIconName", "raw", "-o", "-"])
+            .arg(app_path.join("Contents/Info.plist"))
+            .output()?;
+        assert!(icon.status.success(), "Info.plist has no CFBundleIconName");
+        assert_eq!(String::from_utf8_lossy(&icon.stdout).trim(), "Saetgil");
+        println!("[PASS] T3-4 reset_session, Assets.car and CFBundleIconName=Saetgil verified");
 
         let q = run_ctl(bin, &t3_dir, "quit")?;
         assert!(q.ok);
@@ -4059,7 +4064,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // FREEDNS_BENCH_BIN points the bench at a staged build instead of the installed app.
     let bin = std::env::var_os("FREEDNS_BENCH_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Applications/FreeDNS.app/Contents/MacOS/freednsd"));
+        .unwrap_or_else(|| PathBuf::from("/Applications/Saetgil.app/Contents/MacOS/freednsd"));
     if !bin.exists() {
         return Err(format!("missing {}; run scripts/build-app.sh first", bin.display()).into());
     }

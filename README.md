@@ -1,7 +1,7 @@
-# FreeDNS
+# 샛길 (Saetgil)
 
 macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입니다.  
-시스템 DNS 설정을 전역으로 바꾸지 않고, 브라우저 확장(MV3 PAC + Native Messaging)과 로컬 Rust 데몬(`freednsd`), SwiftUI 메뉴바 앱(`FreeDNS.app`)으로 동작합니다.
+시스템 DNS 설정을 전역으로 바꾸지 않고, 브라우저 확장(MV3 PAC + Native Messaging)과 로컬 Rust 데몬(`freednsd`), SwiftUI 메뉴바 앱(`Saetgil.app`, 예전 이름 FreeDNS)으로 동작합니다.
 
 ## 구성 요소
 
@@ -10,8 +10,8 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 | Rust 코어 데몬 | `crates/freedns-core` | 로컬 HTTP/CONNECT 프록시, DNS 오염 판정, DoH 복구, ClientHello SNI 분할, 451 세션, IPC/상태 서버, 워치독 |
 | 벤치마크/E2E | `crates/freedns-bench` | 성능(A/A, 처리량), 목 DPI RST, 451, 워치독, 헤드리스 E2E(기본 Aside, `FREEDNS_BENCH_BROWSER`로 다른 Chromium 브라우저 지정) 검증 |
 | 브라우저 확장 | `extension/` | Chromium 브라우저(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium) MV3. PAC 동적 적용, 원본 프록시 백업/복원, 451 감지/서킷브레이커, 상태 팝업 |
-| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바 + Refracted Glass 홈/설정/온보딩, LaunchAgent 관리 |
-| 빌드 스크립트 | `scripts/build-app.sh` | 릴리스 빌드 및 `.app` 조립/서명 (`--out` / `APP_PATH`로 staging 지원) |
+| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바(`Saetgil.app`) + Refracted Glass 홈/설정/온보딩, LaunchAgent 관리 |
+| 빌드 스크립트 | `scripts/build-app.sh` | `/Applications/Saetgil.app` 설치(기존 FreeDNS.app은 LaunchAgent 이전 후 제거), 릴리스 빌드 및 `.app` 조립/서명 (`--out` / `APP_PATH`로 staging 지원) |
 
 ## 연결 판정·복구 사다리
 
@@ -46,9 +46,9 @@ cargo test --locked --offline --workspace
 bash scripts/test-swift.sh
 bash scripts/tests/uninstall-test.sh
 
-# 비파괴 staging 앱 빌드 (설치본 /Applications/FreeDNS.app 무변경)
-APP_PATH="$PWD/target/staging-qa/FreeDNS.app" bash scripts/build-app.sh
-codesign --verify --deep --strict "$PWD/target/staging-qa/FreeDNS.app"
+# 비파괴 staging 앱 빌드 (설치본 /Applications/Saetgil.app 무변경)
+APP_PATH="$PWD/target/staging-qa/Saetgil.app" bash scripts/build-app.sh
+codesign --verify --deep --strict "$PWD/target/staging-qa/Saetgil.app"
 ```
 
 ## LaunchAgent·로그·문제 해결
@@ -56,4 +56,4 @@ codesign --verify --deep --strict "$PWD/target/staging-qa/FreeDNS.app"
 - **실행 파일/런타임 경로**: `~/Library/Application Support/FreeDNS/` (`config.json`, `run/ui.sock`, `run/nm.sock`, `run/daemon.pid`, `run/status.port`, `run/daemon.lock`)
 - **LaunchAgent 로그 경로**: `~/Library/Logs/FreeDNS/daemon.log`, `~/Library/Logs/FreeDNS/watchdog.log`
 - **강제 정리**: LaunchAgent 해제(`launchctl bootout gui/$(id -u)/dev.hyeonm9.freedns.watchdog` 및 `dev.hyeonm9.freedns.daemon`) 후 `freednsd ctl quit`으로 정상 종료할 수 있습니다.
-- **제거**: `bash scripts/uninstall.sh`는 LaunchAgent·앱·데몬·네이티브 메시징 매니페스트(Chromium 브라우저(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium))·확장 사본·런타임 파일을 지웁니다. `config.json`(외부 프록시 비밀번호 포함)과 로그는 남기며, `--purge`면 함께 지웁니다. `--dry-run`으로 먼저 확인할 수 있습니다. 확장은 각 브라우저의 확장 페이지(예: `chrome://extensions`)에서 직접 제거해야 합니다.
+- **제거**: `bash scripts/uninstall.sh`는 LaunchAgent·앱(`Saetgil.app`, 남아 있으면 예전 `FreeDNS.app`도)·데몬·네이티브 메시징 매니페스트(Chromium 브라우저(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium))·확장 사본·런타임 파일을 지웁니다. `config.json`(외부 프록시 비밀번호 포함)과 로그는 남기며, `--purge`면 함께 지웁니다. `--dry-run`으로 먼저 확인할 수 있습니다. 확장은 각 브라우저의 확장 페이지(예: `chrome://extensions`)에서 직접 제거해야 합니다.

@@ -2,10 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-DEFAULT_APP_PATH="/Applications/FreeDNS.app"
+DEFAULT_APP_PATH="/Applications/Saetgil.app"
+LEGACY_APP_PATH="/Applications/FreeDNS.app"
 APP_PATH="${APP_PATH:-$DEFAULT_APP_PATH}"
 DAEMON_LABEL="dev.hyeonm9.freedns.daemon"
 WATCHDOG_LABEL="dev.hyeonm9.freedns.watchdog"
+
+# shellcheck source=lib/migrate-legacy.sh
+source "$ROOT_DIR/scripts/lib/migrate-legacy.sh"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -102,47 +106,67 @@ wait_gone() {
 
 APP_BIN="$APP_PATH/Contents/MacOS/FreeDNS"
 DAEMON_BIN="$APP_PATH/Contents/MacOS/freednsd"
+LEGACY_APP_BIN="$LEGACY_APP_PATH/Contents/MacOS/FreeDNS"
+LEGACY_DAEMON_BIN="$LEGACY_APP_PATH/Contents/MacOS/freednsd"
+
+# Stops the menu bar app behind the given executable; returns 1 if it is still running.
+stop_app_at() {
+  local app_bin="$1"
+  osascript -e 'tell application id "dev.hyeonm9.freedns" to quit' >/dev/null 2>&1 || true
+  if ! wait_gone -fx "$app_bin"; then
+    pkill -TERM -fx "$app_bin" || true
+    wait_gone -fx "$app_bin" || return 1
+  fi
+  return 0
+}
+
+# Stops the daemon behind the given executable; returns 1 if it is still running.
+stop_daemon_at() {
+  local daemon_bin="$1"
+  # Both a clean quit and SIGTERM exit 0, so a LaunchAgent (SuccessfulExit=false) stays stopped
+  # until a kickstart restarts it.
+  "$daemon_bin" ctl quit >/dev/null 2>&1 || true
+  if ! wait_gone -f "$daemon_bin daemon"; then
+    pkill -TERM -f "$daemon_bin daemon" || true
+    wait_gone -f "$daemon_bin daemon" || return 1
+  fi
+  return 0
+}
 
 # Stops the app or daemon at APP_PATH; returns 1 if it is still running. Callers that must abort
 # check the result, since a live process would keep the replaced binaries mapped.
-stop_app() {
-  osascript -e 'tell application id "dev.hyeonm9.freedns" to quit' >/dev/null 2>&1 || true
-  if ! wait_gone -fx "$APP_BIN"; then
-    pkill -TERM -fx "$APP_BIN" || true
-    wait_gone -fx "$APP_BIN" || return 1
-  fi
-  return 0
-}
-
-stop_daemon() {
-  # Both a clean quit and SIGTERM exit 0, so a LaunchAgent (SuccessfulExit=false) stays stopped
-  # until a kickstart restarts it.
-  "$DAEMON_BIN" ctl quit >/dev/null 2>&1 || true
-  if ! wait_gone -f "$DAEMON_BIN daemon"; then
-    pkill -TERM -f "$DAEMON_BIN daemon" || true
-    wait_gone -f "$DAEMON_BIN daemon" || return 1
-  fi
-  return 0
-}
+stop_app() { stop_app_at "$APP_BIN"; }
+stop_daemon() { stop_daemon_at "$DAEMON_BIN"; }
 
 APP_WAS_RUNNING=0
 DAEMON_WAS_RUNNING=0
 LAUNCHAGENT_LOADED=0
 WATCHDOG_LOADED=0
+LEGACY_INSTALL=0
 uid="$(id -u)"
 if [[ "$APP_PATH" == "$DEFAULT_APP_PATH" ]]; then
+  LEGACY_INSTALL=1
   # Installing over the live app: stop the old app and daemon so nothing keeps running the
-  # replaced binaries (the daemon refuses native hosts whose code no longer matches).
-  echo "[6/6] Stopping the running FreeDNS and installing..."
+  # replaced binaries (the daemon refuses native hosts whose code no longer matches). The
+  # previous FreeDNS.app install counts too; it is migrated and removed after the swap.
+  echo "[6/6] Stopping the running Saetgil/FreeDNS and installing..."
   launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && LAUNCHAGENT_LOADED=1
   launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1 && WATCHDOG_LOADED=1
   if pgrep -fx "$APP_BIN" >/dev/null; then
     APP_WAS_RUNNING=1
-    stop_app || { echo "FreeDNS app did not quit; aborting before install" >&2; exit 1; }
+    stop_app || { echo "Saetgil app did not quit; aborting before install" >&2; exit 1; }
+  fi
+  if pgrep -fx "$LEGACY_APP_BIN" >/dev/null; then
+    APP_WAS_RUNNING=1
+    stop_app_at "$LEGACY_APP_BIN" || { echo "FreeDNS app did not quit; aborting before install" >&2; exit 1; }
   fi
   if pgrep -f "$DAEMON_BIN daemon" >/dev/null; then
     DAEMON_WAS_RUNNING=1
     stop_daemon || { echo "freednsd did not stop; aborting before install" >&2; exit 1; }
+  fi
+  if pgrep -f "$LEGACY_DAEMON_BIN daemon" >/dev/null; then
+    DAEMON_WAS_RUNNING=1
+    stop_daemon_at "$LEGACY_DAEMON_BIN" || { echo "FreeDNS freednsd did not stop; aborting before install" >&2; exit 1; }
   fi
 else
   echo "[6/6] Installing..."
@@ -177,6 +201,19 @@ roll_back() {
   exit 1
 }
 
+# Reloads a loaded LaunchAgent whose plist now points at the new bundle, so launchd picks up the
+# migrated ProgramArguments instead of the legacy path that is about to be removed.
+reload_migrated_agent() {
+  local label="$1" loaded="$2" plist current
+  (( loaded )) || return 0
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  [[ -e "$plist" ]] || return 0
+  current="$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null)" || return 0
+  [[ "$current" == "$DAEMON_BIN" ]] || return 0
+  launchctl bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 || true
+}
+
 # Move the old bundle aside before swapping in the staged one, so a failed swap or a new daemon
 # that never answers can be undone instead of leaving $APP_PATH empty or broken.
 if [[ -e "$APP_PATH" ]]; then
@@ -190,6 +227,16 @@ if ! mv "$STAGE_PATH" "$APP_PATH"; then
   roll_back
 fi
 echo "Built and signed: $APP_PATH"
+
+# Switching from a legacy FreeDNS.app install: retarget the LaunchAgents before launchd is asked
+# to restart anything, so it never boots the path that is removed below.
+if (( LEGACY_INSTALL )); then
+  echo "Migrating LaunchAgents from $LEGACY_APP_PATH..."
+  MIGRATED_AGENTS="$(migrate_legacy_launch_agents "$HOME" "$APP_PATH")"
+  echo "Migrated $MIGRATED_AGENTS LaunchAgent plist(s)."
+  reload_migrated_agent "$WATCHDOG_LABEL" "$WATCHDOG_LOADED"
+  reload_migrated_agent "$DAEMON_LABEL" "$LAUNCHAGENT_LOADED"
+fi
 
 # Only a LaunchAgent restart brings the daemon up before the app relaunch (an app-owned daemon
 # starts with the app), so that is the case that must answer before we commit to the new build.
@@ -217,6 +264,16 @@ if (( DAEMON_WAS_RUNNING && LAUNCHAGENT_LOADED )); then
   fi
 else
   restart_previous
+fi
+
+if (( LEGACY_INSTALL )) && [[ -e "$LEGACY_APP_PATH" ]]; then
+  # A watchdog that was loaded before the migration may have restarted the old daemon; stop it
+  # so removing the old bundle cannot pull the binary out from under a live process.
+  if pgrep -f "$LEGACY_DAEMON_BIN daemon" >/dev/null; then
+    stop_daemon_at "$LEGACY_DAEMON_BIN" || true
+  fi
+  echo "Removing the migrated $LEGACY_APP_PATH..."
+  rm -rf "$LEGACY_APP_PATH" || echo "Warning: could not remove the migrated $LEGACY_APP_PATH" >&2
 fi
 
 rm -rf "$BACKUP_ROOT" || echo "Warning: could not remove the previous bundle at $BACKUP_ROOT" >&2

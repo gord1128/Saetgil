@@ -10,11 +10,12 @@ cleanup() { rm -rf "$ROOT"; }
 trap cleanup EXIT
 
 TEST_HOME="$ROOT/home"
-APP_PATH="$ROOT/Applications/FreeDNS.app"
+APP_PATH="$ROOT/Applications/Saetgil.app"
+LEGACY_APP_PATH="$ROOT/Applications/FreeDNS.app"
 STUB_BIN="$ROOT/bin"
 LOG_DIR="$ROOT/logs"
 mkdir -p "$TEST_HOME/Library/LaunchAgents" "$STUB_BIN" "$LOG_DIR" \
-  "$APP_PATH/Contents/MacOS"
+  "$APP_PATH/Contents/MacOS" "$LEGACY_APP_PATH/Contents/MacOS"
 
 DAEMON_LABEL="dev.hyeonm9.freedns.daemon"
 WATCHDOG_LABEL="dev.hyeonm9.freedns.watchdog"
@@ -65,16 +66,18 @@ exit 1
 EOF
 chmod +x "$STUB_BIN"/*
 
-cat > "$APP_PATH/Contents/MacOS/freednsd" <<'EOF'
+for bundle in "$APP_PATH" "$LEGACY_APP_PATH"; do
+  cat > "$bundle/Contents/MacOS/freednsd" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_LOG_DIR/freednsd.log"
 exit 0
 EOF
-cat > "$APP_PATH/Contents/MacOS/FreeDNS" <<'EOF'
+  cat > "$bundle/Contents/MacOS/FreeDNS" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
-chmod +x "$APP_PATH/Contents/MacOS/freednsd" "$APP_PATH/Contents/MacOS/FreeDNS"
+  chmod +x "$bundle/Contents/MacOS/freednsd" "$bundle/Contents/MacOS/FreeDNS"
+done
 
 # ---- sandbox state ----
 for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL"; do
@@ -95,6 +98,7 @@ run_uninstall() {
     PATH="$STUB_BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
     HOME="$TEST_HOME" \
     APP_PATH="$APP_PATH" \
+    LEGACY_APP_PATH="$LEGACY_APP_PATH" \
     TEST_LOG_DIR="$LOG_DIR" \
     /bin/bash "$UNINSTALL" "$@"
 }
@@ -112,6 +116,7 @@ DRY_OUT="$LOG_DIR/dry.out"
 run_uninstall --dry-run > "$DRY_OUT" 2>&1 || fail "--dry-run exited non-zero"
 grep -q '^+ ' "$DRY_OUT" || fail "--dry-run printed no '+ ' lines"
 assert_file "$APP_PATH/Contents/MacOS/freednsd"
+assert_file "$LEGACY_APP_PATH/Contents/MacOS/freednsd"
 for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL"; do
   assert_file "$TEST_HOME/Library/LaunchAgents/$label.plist"
 done
@@ -130,6 +135,7 @@ DEFAULT_OUT="$LOG_DIR/default.out"
 run_uninstall > "$DEFAULT_OUT" 2>&1 || fail "default run exited non-zero"
 
 assert_no_file "$APP_PATH"
+assert_no_file "$LEGACY_APP_PATH"
 for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL"; do
   assert_no_file "$TEST_HOME/Library/LaunchAgents/$label.plist"
 done
@@ -161,6 +167,7 @@ RERUN_OUT="$LOG_DIR/rerun.out"
 run_uninstall --purge > "$RERUN_OUT" 2>&1 || fail "rerun after purge exited non-zero"
 assert_no_file "$SUPPORT_DIR"
 assert_no_file "$APP_PATH"
+assert_no_file "$LEGACY_APP_PATH"
 
 # (e) unknown flag exits 2 with usage on stderr.
 set +e

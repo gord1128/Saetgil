@@ -6,7 +6,7 @@
     <string>dev.hyeonm9.freedns.watchdog</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/FreeDNS.app/Contents/MacOS/freednsd</string>
+        <string>/Applications/Saetgil.app/Contents/MacOS/freednsd</string>
         <string>watchdog</string>
         <string>--interval-ms</string>
         <string>2000</string>

@@ -2,8 +2,10 @@
 set -euo pipefail
 shopt -s nullglob
 
-APP_PATH="${APP_PATH:-/Applications/FreeDNS.app}"
+APP_PATH="${APP_PATH:-/Applications/Saetgil.app}"
+LEGACY_APP_PATH="${LEGACY_APP_PATH:-/Applications/FreeDNS.app}"
 APP_PATH="${APP_PATH%/}"
+LEGACY_APP_PATH="${LEGACY_APP_PATH%/}"
 DAEMON_LABEL="dev.hyeonm9.freedns.daemon"
 WATCHDOG_LABEL="dev.hyeonm9.freedns.watchdog"
 SUPPORT_DIR="$HOME/Library/Application Support/FreeDNS"
@@ -17,8 +19,9 @@ usage() {
   cat <<EOF
 Usage: $0 [--dry-run] [--purge]
 
-Removes the FreeDNS app, daemon, watchdog, LaunchAgents, and native-messaging
-manifests for the current user (app: $APP_PATH).
+Removes the Saetgil app (formerly FreeDNS), daemon, watchdog, LaunchAgents, and
+native-messaging manifests for the current user (app: $APP_PATH; a leftover
+$LEGACY_APP_PATH is removed too).
 
   --dry-run   Print each mutating command as "+ cmd" and change nothing.
   --purge     Also delete "$SUPPORT_DIR" (config.json holds the
@@ -61,6 +64,17 @@ wait_gone() {
 
 APP_BIN="$APP_PATH/Contents/MacOS/FreeDNS"
 DAEMON_BIN="$APP_PATH/Contents/MacOS/freednsd"
+LEGACY_APP_BIN="$LEGACY_APP_PATH/Contents/MacOS/FreeDNS"
+LEGACY_DAEMON_BIN="$LEGACY_APP_PATH/Contents/MacOS/freednsd"
+
+APP_BINS=("$APP_BIN")
+DAEMON_BINS=("$DAEMON_BIN")
+BUNDLE_PATHS=("$APP_PATH")
+if [[ "$LEGACY_APP_PATH" != "$APP_PATH" ]]; then
+  APP_BINS+=("$LEGACY_APP_BIN")
+  DAEMON_BINS+=("$LEGACY_DAEMON_BIN")
+  BUNDLE_PATHS+=("$LEGACY_APP_PATH")
+fi
 
 # 1. The watchdog kickstarts the daemon, so it must go first.
 if launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1; then
@@ -71,20 +85,28 @@ else
 fi
 
 # 2. Quit the app; it respawns the daemon, so stop it before the daemon. Only when running:
-# telling a stopped app to quit can launch it first.
-if pgrep -fx "$APP_BIN" >/dev/null; then
-  echo "Quitting FreeDNS app..."
+# telling a stopped app to quit can launch it first. A leftover FreeDNS.app is stopped too.
+APP_RUNNING=0
+for bin in "${APP_BINS[@]}"; do
+  if pgrep -fx "$bin" >/dev/null; then
+    APP_RUNNING=1
+  fi
+done
+if (( APP_RUNNING )); then
+  echo "Quitting the Saetgil app..."
   if (( DRY_RUN )); then
     printf '+ %s\n' "osascript -e 'tell application id \"dev.hyeonm9.freedns\" to quit'"
   else
     osascript -e 'tell application id "dev.hyeonm9.freedns" to quit' >/dev/null 2>&1 || true
-    if ! wait_gone -fx "$APP_BIN"; then
-      pkill -TERM -fx "$APP_BIN" || true
-      wait_gone -fx "$APP_BIN" || true
-    fi
+    for bin in "${APP_BINS[@]}"; do
+      if ! wait_gone -fx "$bin"; then
+        pkill -TERM -fx "$bin" || true
+        wait_gone -fx "$bin" || true
+      fi
+    done
   fi
 else
-  echo "FreeDNS app not running."
+  echo "Saetgil app not running."
 fi
 
 # 3. Unload the daemon LaunchAgent.
@@ -111,19 +133,20 @@ for base in "$HOME/Library/Application Support/Aside" \
 done
 
 # 5. Stop every freednsd process: daemon, watchdog, and native-messaging host share the binary.
-if [[ -x "$DAEMON_BIN" ]]; then
-  echo "Stopping freednsd processes..."
+for bin in "${DAEMON_BINS[@]}"; do
+  [[ -x "$bin" ]] || continue
+  echo "Stopping freednsd processes ($bin)..."
   if (( DRY_RUN )); then
-    printf '+ %s\n' "\"$DAEMON_BIN\" ctl quit"
-    printf '+ %s\n' "pkill -TERM -f '^$DAEMON_BIN( |$)'"
+    printf '+ %s\n' "\"$bin\" ctl quit"
+    printf '+ %s\n' "pkill -TERM -f '^$bin( |$)'"
   else
-    "$DAEMON_BIN" ctl quit >/dev/null 2>&1 || true
-    if pgrep -f "^$DAEMON_BIN( |$)" >/dev/null; then
-      pkill -TERM -f "^$DAEMON_BIN( |$)" || true
-      wait_gone -f "^$DAEMON_BIN( |$)" || true
+    "$bin" ctl quit >/dev/null 2>&1 || true
+    if pgrep -f "^$bin( |$)" >/dev/null; then
+      pkill -TERM -f "^$bin( |$)" || true
+      wait_gone -f "^$bin( |$)" || true
     fi
   fi
-fi
+done
 
 # 6. Remove the LaunchAgent plists.
 echo "Removing LaunchAgent plists..."
@@ -155,13 +178,15 @@ else
   fi
 fi
 
-# 8. Remove the app bundle.
-if [[ -e "$APP_PATH" ]]; then
-  echo "Removing $APP_PATH..."
-  run rm -rf "$APP_PATH"
-else
-  echo "App bundle not present."
-fi
+# 8. Remove the app bundle(s), including a leftover FreeDNS.app from a previous install.
+REMOVED_ANY=0
+for path in "${BUNDLE_PATHS[@]}"; do
+  [[ -e "$path" ]] || continue
+  REMOVED_ANY=1
+  echo "Removing $path..."
+  run rm -rf "$path"
+done
+(( REMOVED_ANY )) || echo "App bundle not present."
 
 # 9. The extension itself lives in the browser profile; only the user can remove it.
-echo "Done. Remove the FreeDNS extension manually at each browser's extensions page (for example chrome://extensions); this script cannot."
+echo "Done. Remove the Saetgil extension manually at each browser's extensions page (for example chrome://extensions); this script cannot."
