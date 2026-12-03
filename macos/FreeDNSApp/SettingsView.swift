@@ -374,22 +374,29 @@ private struct StringListEditor: View {
 
     private static let rowHeight: CGFloat = 24
 
+    private var rowCount: Int { items.count + (isAdding ? 1 : 0) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            List(selection: $selection) {
-                ForEach(items, id: \.self) { item in
-                    Text(item).tag(item)
+        VStack(alignment: .leading, spacing: 4) {
+            if rowCount > 0 {
+                List(selection: $selection) {
+                    ForEach(items, id: \.self) { item in
+                        Text(item).tag(item)
+                    }
+                    if isAdding {
+                        TextField(title, text: $draft)
+                            .labelsHidden()
+                            .textFieldStyle(.plain)
+                            .focused($draftFocused)
+                            .onSubmit(commit)
+                            .onExitCommand(perform: cancel)
+                    }
                 }
-                if isAdding {
-                    TextField(title, text: $draft)
-                        .labelsHidden()
-                        .focused($draftFocused)
-                        .onSubmit(commit)
-                        .onExitCommand(perform: cancel)
-                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .scrollDisabled(true)
+                .frame(height: CGFloat(rowCount) * Self.rowHeight)
             }
-            .listStyle(.bordered(alternatesRowBackgrounds: false))
-            .frame(height: CGFloat(max(items.count + (isAdding ? 1 : 0), 1)) * Self.rowHeight + 6)
 
             HStack(spacing: 0) {
                 Button(action: startAdding) {
@@ -403,7 +410,6 @@ private struct StringListEditor: View {
                 .accessibilityLabel(Text("\(title) 제거"))
             }
             .buttonStyle(.borderless)
-            .padding(.top, 4)
         }
         .onChange(of: items) { _, new in
             if let selected = selection, !new.contains(selected) { selection = nil }
