@@ -217,7 +217,7 @@ struct OnboardingScreen: View {
             browsers: client.installedBrowsers,
             defaultBrowserID: client.defaultBrowserBundleID,
             selectedID: selectedID,
-            connected: client.reachable && client.metrics.ext_connected
+            status: client.extensionStatus
         )
     }
 

@@ -5,7 +5,7 @@ struct OnboardingModel {
     var browsers: [ChromiumBrowser]
     var defaultBrowserID: String?
     var selectedID: String?
-    var connected: Bool
+    var status: ExtensionStatus
 }
 
 struct OnboardingActions {
@@ -40,7 +40,24 @@ struct OnboardingView: View {
     }
 
     private var visibleBrowsers: [ChromiumBrowser] {
-        model.connected ? Array([selectedBrowser].compactMap { $0 }) : model.browsers
+        model.status == .disconnected ? model.browsers : Array([selectedBrowser].compactMap { $0 })
+    }
+
+    private var title: String {
+        switch model.status {
+        case .connected: return String(localized: "브라우저 확장 연결됨")
+        case .reloadNeeded: return String(localized: "브라우저 확장 새로고침 필요")
+        case .disconnected: return String(localized: "브라우저 확장 설치 필요")
+        }
+    }
+
+    private var message: String {
+        switch model.status {
+        case .connected: return String(localized: "이제 샛길이 브라우저에서 동작합니다.")
+        case .reloadNeeded: return String(localized: "업데이트된 확장을 브라우저가 아직 불러오지 않았습니다.")
+        case .disconnected:
+            return String(localized: "샛길을 쓰려면 브라우저에 확장을 설치해야 합니다. 설치하기 전까지는 샛길이 동작하지 않습니다.")
+        }
     }
 
     var body: some View {
@@ -51,13 +68,11 @@ struct OnboardingView: View {
                 .frame(width: 64, height: 64)
                 .accessibilityHidden(true)
 
-            Text(model.connected ? String(localized: "브라우저 확장 연결됨") : String(localized: "브라우저 확장 설치 필요"))
+            Text(title)
                 .font(.system(size: 15, weight: .bold))
                 .padding(.top, 14)
 
-            Text(model.connected
-                 ? String(localized: "이제 샛길이 브라우저에서 동작합니다.")
-                 : String(localized: "샛길을 쓰려면 브라우저에 확장을 설치해야 합니다. 설치하기 전까지는 샛길이 동작하지 않습니다."))
+            Text(message)
                 .font(.system(size: 13))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -70,9 +85,20 @@ struct OnboardingView: View {
             } else {
                 browserCard
                     .padding(.top, 15)
-                if !model.connected {
+                switch model.status {
+                case .disconnected:
                     hint
                         .padding(.top, 16)
+                case .reloadNeeded:
+                    Text("확장 관리 페이지에서 샛길의 새로고침 버튼을 누르세요.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 16)
+                case .connected:
+                    EmptyView()
                 }
             }
 
@@ -167,7 +193,8 @@ struct OnboardingView: View {
                 }
             }
             Spacer(minLength: 8)
-            if model.connected {
+            switch model.status {
+            case .connected:
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 15))
@@ -176,7 +203,11 @@ struct OnboardingView: View {
                         .font(.system(size: 13))
                 }
                 .foregroundStyle(.green)
-            } else {
+            case .reloadNeeded:
+                Text(ExtensionStatus.reloadNeeded.label)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.orange)
+            case .disconnected:
                 Text("연결 안 됨")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
@@ -193,7 +224,7 @@ struct OnboardingView: View {
         .accessibilityElement(children: .combine)
 
         return Group {
-            if model.connected {
+            if model.status != .disconnected {
                 row
             } else {
                 Button {
@@ -261,7 +292,7 @@ struct OnboardingView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            if model.connected {
+            if model.status == .connected {
                 Button {
                     actions.close()
                 } label: {

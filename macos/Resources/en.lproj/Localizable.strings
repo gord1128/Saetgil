@@ -113,6 +113,10 @@
 /* Onboarding */
 "브라우저 확장 연결됨" = "Browser Extension Connected";
 "브라우저 확장 설치 필요" = "Browser Extension Required";
+"브라우저 확장 새로고침 필요" = "Browser Extension Needs Reload";
+"업데이트된 확장을 브라우저가 아직 불러오지 않았습니다." = "Your browser hasn't loaded the updated extension yet.";
+"확장 관리 페이지에서 샛길의 새로고침 버튼을 누르세요." = "On the extensions page, click Reload on Saetgil.";
+"새로고침…" = "Reload…";
 "이제 샛길이 브라우저에서 동작합니다." = "Saetgil is now active in your browser.";
 "샛길을 쓰려면 브라우저에 확장을 설치해야 합니다. 설치하기 전까지는 샛길이 동작하지 않습니다." = "Install the browser extension to use Saetgil. Saetgil will not work until it is installed.";
 "도움말" = "Help";

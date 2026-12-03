@@ -124,10 +124,17 @@ struct MainWindowView: View {
             subtitle: model.extensionStatus.label,
             warning: model.extensionStatus.isWarning
         ) {
-            if model.extensionStatus == .disconnected {
+            switch model.extensionStatus {
+            case .disconnected:
                 Button("연결…") { onConnectExtension() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+            case .reloadNeeded:
+                Button("새로고침…") { onConnectExtension() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            case .connected:
+                EmptyView()
             }
         }
     }
