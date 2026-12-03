@@ -1,0 +1,357 @@
+import SwiftUI
+
+// MARK: - Tabs
+
+enum SettingsTab: String, CaseIterable {
+    case general = "일반"
+    case connection = "연결"
+    case advanced = "고급"
+    case history = "기록"
+
+    var symbol: String {
+        switch self {
+        case .general: return "gearshape"
+        case .connection: return "network"
+        case .advanced: return "slider.horizontal.3"
+        case .history: return "clock"
+        }
+    }
+}
+
+// MARK: - Model and actions
+
+struct SettingsModel {
+    var launchAtLogin: Bool
+    var launchAtLoginBusy: Bool
+    var extensionConnected: Bool
+
+    var autoRecover: Bool
+    var server: ServerChoice
+    var wireGuard: WireGuardServerLabel?
+    var hasWireGuardConfig: Bool
+    var wireGuardState: String
+    var wireGuardFeedback: String?
+    var wireGuardFeedbackIsError: Bool
+
+    var proxyURL: String
+    var proxyUser: String
+    var proxyPassword: String
+    var proxyTesting: Bool
+    var proxyResult: String?
+    var proxyResultOK: Bool?
+
+    var splitSuffixes: [String]
+    var sinkholeIPs: [String]
+    var advancedFeedback: String?
+    var advancedFeedbackIsError: Bool
+
+    var counts: RecoveryCounts
+}
+
+struct SettingsActions {
+    var setLaunchAtLogin: (Bool) -> Void
+    var showInstallGuide: () -> Void
+    var revealExtensionFolder: () -> Void
+
+    var setAutoRecover: (Bool) -> Void
+    var chooseServer: (ServerChoice) -> Void
+    var importWireGuard: () -> Void
+    var testProxy: (String, String, String) -> Void
+    var saveProxy: (String, String, String) -> Void
+
+    var applyAdvanced: (String, String) -> Void
+    var openRecoveryLog: () -> Void
+    var resetSession: () -> Void
+}
+
+// MARK: - View
+
+struct SettingsView: View {
+    static let contentWidth: CGFloat = 480
+
+    let tab: SettingsTab
+    let model: SettingsModel
+    let actions: SettingsActions
+
+    @State private var proxyURLDraft: String
+    @State private var proxyUserDraft: String
+    @State private var proxyPasswordDraft: String
+    @State private var splitSuffixesDraft: String
+    @State private var sinkholeIPsDraft: String
+
+    init(tab: SettingsTab, model: SettingsModel, actions: SettingsActions) {
+        self.tab = tab
+        self.model = model
+        self.actions = actions
+        _proxyURLDraft = State(initialValue: model.proxyURL)
+        _proxyUserDraft = State(initialValue: model.proxyUser)
+        _proxyPasswordDraft = State(initialValue: model.proxyPassword)
+        _splitSuffixesDraft = State(initialValue: model.splitSuffixes.joined(separator: ", "))
+        _sinkholeIPsDraft = State(initialValue: model.sinkholeIPs.joined(separator: ", "))
+    }
+
+    var body: some View {
+        content
+            .frame(width: Self.contentWidth)
+            .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch tab {
+        case .general: generalTab
+        case .connection: connectionTab
+        case .advanced: advancedTab
+        case .history: historyTab
+        }
+    }
+
+    // MARK: - 일반
+
+    private var generalTab: some View {
+        Form {
+            Section {
+                Toggle("로그인 시 열기", isOn: Binding(
+                    get: { model.launchAtLogin },
+                    set: { actions.setLaunchAtLogin($0) }
+                ))
+                .toggleStyle(.switch)
+                .disabled(model.launchAtLoginBusy)
+            }
+
+            Section {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("브라우저 확장")
+                        Text("Aside, Chrome 등 Chromium 브라우저")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 12)
+                    Text(model.extensionConnected ? "연결됨" : "연결 해제됨")
+                    Button("설치 안내…") { actions.showInstallGuide() }
+                        .controlSize(.small)
+                }
+
+                HStack {
+                    Text("확장 폴더")
+                    Spacer(minLength: 12)
+                    Button("Finder에서 보기") { actions.revealExtensionFolder() }
+                        .controlSize(.small)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 연결
+
+    private var connectionTab: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { model.autoRecover },
+                    set: { actions.setAutoRecover($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("자동 복구")
+                        Text("DNS 오염·SNI 차단을 감지하면 우회")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.switch)
+            }
+
+            Section {
+                Picker(selection: Binding(
+                    get: { model.server },
+                    set: { actions.chooseServer($0) }
+                )) {
+                    ForEach(ServerChoice.allCases, id: \.self) { choice in
+                        Text(choice.title).tag(choice)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("서버")
+                        Text("IP 차단·451로 막힌 사이트에만 사용")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                switch model.server {
+                case .wireGuard:
+                    HStack(spacing: 8) {
+                        Text("WireGuard 구성")
+                        Spacer(minLength: 12)
+                        Text("\(wireGuardName) · \(wireGuardStateText)")
+                            .lineLimit(1)
+                        Button("가져오기…") { actions.importWireGuard() }
+                            .controlSize(.small)
+                    }
+                case .proxy:
+                    HStack(spacing: 12) {
+                        Text("서버 주소")
+                        Spacer(minLength: 12)
+                        TextField("", text: $proxyURLDraft, prompt: Text("https://example.com:8080"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .frame(width: 240)
+                            .accessibilityLabel(Text("서버 주소"))
+                    }
+                    HStack(spacing: 12) {
+                        Text("사용자 이름")
+                        Spacer(minLength: 12)
+                        TextField("", text: $proxyUserDraft)
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .frame(width: 240)
+                            .accessibilityLabel(Text("사용자 이름"))
+                    }
+                    HStack(spacing: 12) {
+                        Text("암호")
+                        Spacer(minLength: 12)
+                        SecureField("", text: $proxyPasswordDraft)
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                            .accessibilityLabel(Text("암호"))
+                    }
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 12)
+                        Button(model.proxyTesting ? "확인 중…" : "연결 테스트") {
+                            actions.testProxy(proxyURLDraft, proxyUserDraft, proxyPasswordDraft)
+                        }
+                        .disabled(model.proxyTesting)
+                        Button("저장") {
+                            actions.saveProxy(proxyURLDraft, proxyUserDraft, proxyPasswordDraft)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                case .off:
+                    EmptyView()
+                }
+            } footer: {
+                if model.server == .wireGuard, let feedback = model.wireGuardFeedback {
+                    Text(feedback)
+                        .foregroundStyle(model.wireGuardFeedbackIsError ? Color.orange : Color.green)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if model.server == .proxy, let result = model.proxyResult {
+                    Text(result)
+                        .foregroundStyle(proxyResultColor)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var wireGuardName: String {
+        model.wireGuard?.name ?? "구성 없음"
+    }
+
+    private var wireGuardStateText: String {
+        switch model.wireGuardState {
+        case "up": return "연결됨"
+        case "connecting": return "연결 중…"
+        case "error": return "오류"
+        default: return "끔"
+        }
+    }
+
+    private var proxyResultColor: Color {
+        switch model.proxyResultOK {
+        case true?: return .green
+        case false?: return .orange
+        case nil: return .secondary
+        }
+    }
+
+    // MARK: - 고급
+
+    private var advancedTab: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("제외된 도메인")
+                        Text("쉼표로 구분")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 12)
+                    TextField("", text: $splitSuffixesDraft, prompt: Text("쉼표로 구분"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: 190)
+                        .accessibilityLabel(Text("제외된 도메인"))
+                }
+
+                HStack(spacing: 12) {
+                    Text("싱크홀 IP")
+                    Spacer(minLength: 12)
+                    TextField("", text: $sinkholeIPsDraft, prompt: Text("쉼표로 구분"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: 190)
+                        .accessibilityLabel(Text("싱크홀 IP"))
+                }
+            } footer: {
+                HStack(spacing: 8) {
+                    Spacer()
+                    Button("적용") {
+                        actions.applyAdvanced(splitSuffixesDraft, sinkholeIPsDraft)
+                    }
+                }
+
+                if let feedback = model.advancedFeedback {
+                    Text(feedback)
+                        .foregroundStyle(model.advancedFeedbackIsError ? Color.orange : Color.green)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 기록
+
+    private var historyTab: some View {
+        Form {
+            Section {
+                countRow("오늘 복구", model.counts.today)
+            }
+
+            Section {
+                countRow("DoH 복구", model.counts.doh)
+                countRow("로컬 우회", model.counts.local)
+                countRow("서버 경유 복구", model.counts.server)
+            } footer: {
+                HStack(spacing: 8) {
+                    Button("복구 기록 열기…") { actions.openRecoveryLog() }
+                        .controlSize(.small)
+                    Button("세션 초기화") { actions.resetSession() }
+                        .controlSize(.small)
+                    Spacer()
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func countRow(_ title: String, _ value: UInt64) -> some View {
+        HStack {
+            Text(title)
+            Spacer(minLength: 12)
+            Text("\(value)건")
+                .foregroundStyle(.secondary)
+        }
+    }
+}
