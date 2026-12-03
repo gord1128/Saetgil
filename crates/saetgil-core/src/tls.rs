@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn test_pq_client_hello_sni_split_and_early_data_exclusion() {
-        let sni = "sni-block.freedns.test";
+        let sni = "sni-block.saetgil.test";
         let raw = build_synthetic_pq_client_hello(sni, false);
         assert!(raw.len() > 1800, "PQ ClientHello should exceed 1800 bytes");
 

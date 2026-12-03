@@ -46,12 +46,26 @@ func testSupportedBrowserChooser() {
 func testNativeMessagingManifestPath() {
     checkEqual(
         browser(named: "Arc").nativeMessagingManifestPath(home: "/Users/tester"),
-        "/Users/tester/Library/Application Support/Arc/User Data/NativeMessagingHosts/dev.hyeonm9.freedns.json",
+        "/Users/tester/Library/Application Support/Arc/User Data/NativeMessagingHosts/dev.hyeonm9.saetgil.json",
         "Arc manifest path"
     )
     checkEqual(
         browser(named: "Microsoft Edge").nativeMessagingManifestPath(home: "/Users/tester"),
-        "/Users/tester/Library/Application Support/Microsoft Edge/NativeMessagingHosts/dev.hyeonm9.freedns.json",
+        "/Users/tester/Library/Application Support/Microsoft Edge/NativeMessagingHosts/dev.hyeonm9.saetgil.json",
         "Edge manifest path"
+    )
+}
+
+func testAppPaths() {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    checkEqual(
+        AppPaths.supportDirectory.path,
+        "\(home)/Library/Application Support/Saetgil",
+        "support directory path"
+    )
+    checkEqual(
+        AppPaths.logsDirectory.path,
+        "\(home)/Library/Logs/Saetgil",
+        "logs directory path"
     )
 }

@@ -1,16 +1,16 @@
 # 샛길 (Saetgil)
 
 macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입니다.  
-시스템 DNS 설정을 전역으로 바꾸지 않고, 브라우저 확장(MV3 PAC + Native Messaging)과 로컬 Rust 데몬(`freednsd`), SwiftUI 메뉴바 앱(`Saetgil.app`, 예전 이름 FreeDNS)으로 동작합니다.
+시스템 DNS 설정을 전역으로 바꾸지 않고, 브라우저 확장(MV3 PAC + Native Messaging)과 로컬 Rust 데몬(`saetgild`), SwiftUI 메뉴바 앱(`Saetgil.app`, 예전 이름 FreeDNS)으로 동작합니다.
 
 ## 구성 요소
 
 | 구성 | 경로 | 역할 |
 |---|---|---|
-| Rust 코어 데몬 | `crates/freedns-core` | 로컬 HTTP/CONNECT 프록시, DNS 오염 판정, DoH 복구, ClientHello SNI 분할, 451 세션, IPC/상태 서버, 워치독 |
-| 벤치마크/E2E | `crates/freedns-bench` | 성능(A/A, 처리량), 목 DPI RST, 451, 워치독, 헤드리스 E2E(기본 Aside, `FREEDNS_BENCH_BROWSER`로 다른 Chromium 브라우저 지정) 검증 |
+| Rust 코어 데몬 | `crates/saetgil-core` | 로컬 HTTP/CONNECT 프록시, DNS 오염 판정, DoH 복구, ClientHello SNI 분할, 451 세션, IPC/상태 서버, 워치독 |
+| 벤치마크/E2E | `crates/saetgil-bench` | 성능(A/A, 처리량), 목 DPI RST, 451, 워치독, 헤드리스 E2E(기본 Aside, `SAETGIL_BENCH_BROWSER`로 다른 Chromium 브라우저 지정) 검증 |
 | 브라우저 확장 | `extension/` | Chromium 브라우저(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium) MV3. PAC 동적 적용, 원본 프록시 백업/복원, 451 감지/서킷브레이커, 상태 팝업 |
-| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바(`Saetgil.app`) + 시스템 스타일 메인·설정·온보딩 창, LaunchAgent 관리 |
+| macOS 앱 | `macos/SaetgilApp` | SwiftUI 메뉴바(`Saetgil.app`) + 시스템 스타일 메인·설정·온보딩 창, LaunchAgent 관리 |
 | 빌드 스크립트 | `scripts/build-app.sh` | `/Applications/Saetgil.app` 설치(기존 FreeDNS.app은 LaunchAgent 이전 후 제거), 릴리스 빌드 및 `.app` 조립/서명 (`--out` / `APP_PATH`로 staging 지원) |
 
 ## 연결 판정·복구 사다리
@@ -21,15 +21,15 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
    - 연결 시작 시 `tee_buf`에 ClientHello를 적재합니다. RST가 오면 같은 IP에 SNI 기준 2-레코드 분할(`LOCAL_SPLIT`) → DoH로 찾은 새 IP에 분할 ClientHello → 외부 서버(`Stage-2`, DoH 주소 우선) 순으로 복구합니다. 완전한 ClientHello에 4초간 응답이 없으면(blackhole) 원래 연결은 그대로 두고 같은 IP에 분할 ClientHello 연결을 하나 더 열어 5초 동안 먼저 답하는 쪽을 씁니다. 원래 연결이 이기면 느린 서버일 뿐이므로 분할 호스트로 기억하지 않습니다(`recovery.log` `blackhole origin`). 0-RTT `early_data`는 복구하지 않습니다.
    - 분할이 통한 호스트는 20분간 기억(`known_split_hosts`, 최대 512개)해 다음 연결부터 처음부터 분할해 보냅니다. 네트워크 변경·세션 초기화 시 비웁니다.
    - 모든 후보가 ECONNREFUSED이면(라우팅 불가한 주소 계열은 무시) DoH 재조회 → Stage-2 순으로 복구합니다. 연결 시간 초과(IP 차단)는 외부 서버가 있으면 같은 IP로 서버를 거쳐 연결하고, 서버가 열리면 10분간 기억해 이후 연결은 시간 초과를 기다리지 않고 바로 서버로 보냅니다(`known_ip_block`; 80/443 외 포트는 `호스트:포트`로 따로 기억). 서버가 없으면 502로 끝나며, 같은 기억으로 확장 팝업이 해당 사이트에서 "IP 차단, 외부 서버 필요"를 표시합니다(`host_failure` IPC).
-   - 복구 사건은 `~/Library/Logs/FreeDNS/recovery.log`에 `ts host trigger result ms` 한 줄씩 남습니다(0600, 512KB 넘으면 `.1` 1세대 회전).
+   - 복구 사건은 `~/Library/Logs/Saetgil/recovery.log`에 `ts host trigger result ms` 한 줄씩 남습니다(0600, 512KB 넘으면 `.1` 1세대 회전).
 4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 서버로 우회합니다. 외부 서버가 설정돼 있지 않으면 등록을 거부하고, 확장은 그 호스트를 5분간 다시 묻지 않으며 팝업에 "사이트가 한국 접속을 막고 있음(451)"을 표시합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
 5. **평문 HTTP 경고 리다이렉트**: ISP 필터는 차단 호스트의 평문 HTTP에 경고 페이지 리다이렉트를 끼워 넣습니다(`warning.or.kr`, 저작권 차단 `warninge.kcopa.or.kr`·`warning.kcopa.or.kr`, 게임물 차단 `gracwarning.or.kr`). `Host` 변형(끝 점·대소문자·분할)은 실측상 거의 통과하지 못하므로, GET/HEAD 응답이 이 리다이렉트면 같은 주소의 `https://`로 307을 돌려줘 3번의 SNI 분할 경로로 보냅니다(`http_https_upgrade` 메트릭, `recovery.log` `trigger=http_warning result=https_upgrade`).
-6. **외부 서버 (Stage-2)**: 내장 WireGuard 서버 또는 HTTP(S) 프록시. WireGuard는 별도 프로세스나 시스템 VPN 없이 데몬 안에서 돌며(boringtun + smoltcp 사용자 공간 TCP), 위 복구 경로가 고른 연결만 터널로 보내고 나머지는 계속 직통합니다. 앱의 "WireGuard 서버"에서 `.conf`(예: Proton VPN 무료 일본 서버)를 가져오면 `Application Support/FreeDNS/wireguard/exit.conf`(`0600`, 디렉터리 `0700`)에 저장되고 `wireguard_exit_enabled`가 켜집니다. 둘 다 설정돼 있으면 WireGuard가 우선합니다. 핸드셰이크가 5초 안에 성립하지 않으면 서버 연결은 바로 실패합니다.
+6. **외부 서버 (Stage-2)**: 내장 WireGuard 서버 또는 HTTP(S) 프록시. WireGuard는 별도 프로세스나 시스템 VPN 없이 데몬 안에서 돌며(boringtun + smoltcp 사용자 공간 TCP), 위 복구 경로가 고른 연결만 터널로 보내고 나머지는 계속 직통합니다. 앱의 "WireGuard 서버"에서 `.conf`(예: Proton VPN 무료 일본 서버)를 가져오면 `Application Support/Saetgil/wireguard/exit.conf`(`0600`, 디렉터리 `0700`)에 저장되고 `wireguard_exit_enabled`가 켜집니다. 둘 다 설정돼 있으면 WireGuard가 우선합니다. 핸드셰이크가 5초 안에 성립하지 않으면 서버 연결은 바로 실패합니다.
 
 ## 보안 및 상태 계약
 
 - **IPC (`ui.sock` / `nm.sock`)**: 실행 디렉터리 `0700`, 소켓 `0600`, `daemon.lock`(`flock`)으로 단일 인스턴스를 보장하고 `LOCAL_PEERTOKEN` + `SecCodeCopySigningInformation` CDHash/번들로 피어를 검증합니다.
-- **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-FreeDNS-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다. 동시 연결 32개, 요청 수신 0.5초 제한이며 확장은 포트를 두 바퀴 시도합니다. 워치독은 이 포트가 아니라 소유자 전용 `ui.sock`으로 생존을 확인하므로, 다른 로컬 사용자가 연결 슬롯을 점유해도 정상 데몬이 강제 종료되지 않습니다.
+- **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-Saetgil-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다. 동시 연결 32개, 요청 수신 0.5초 제한이며 확장은 포트를 두 바퀴 시도합니다. 워치독은 이 포트가 아니라 소유자 전용 `ui.sock`으로 생존을 확인하므로, 다른 로컬 사용자가 연결 슬롯을 점유해도 정상 데몬이 강제 종료되지 않습니다.
 - **에폭(`boot_id`) + `generation` + `config_revision`**: Split DNS 변화는 `config_revision`만 올려 리스너를 유지하고, `boot_id`로 데몬 재시작과 낡은 응답 역행을 구분합니다.
 - **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며(디렉터리 `0700`), 외부 프록시 비밀번호도 이 파일에 함께 보관합니다. WireGuard 개인 키는 `wireguard/exit.conf`(`0600`)에만 있고 로그·상태·오류 메시지에 나오지 않습니다. Keychain은 사용하지 않습니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
 
@@ -53,7 +53,7 @@ codesign --verify --deep --strict "$PWD/target/staging-qa/Saetgil.app"
 
 ## LaunchAgent·로그·문제 해결
 
-- **실행 파일/런타임 경로**: `~/Library/Application Support/FreeDNS/` (`config.json`, `run/ui.sock`, `run/nm.sock`, `run/daemon.pid`, `run/status.port`, `run/daemon.lock`)
-- **LaunchAgent 로그 경로**: `~/Library/Logs/FreeDNS/daemon.log`, `~/Library/Logs/FreeDNS/watchdog.log`
-- **강제 정리**: LaunchAgent 해제(`launchctl bootout gui/$(id -u)/dev.hyeonm9.freedns.watchdog` 및 `dev.hyeonm9.freedns.daemon`) 후 `freednsd ctl quit`으로 정상 종료할 수 있습니다.
+- **실행 파일/런타임 경로**: `~/Library/Application Support/Saetgil/` (`config.json`, `run/ui.sock`, `run/nm.sock`, `run/daemon.pid`, `run/status.port`, `run/daemon.lock`)
+- **LaunchAgent 로그 경로**: `~/Library/Logs/Saetgil/daemon.log`, `~/Library/Logs/Saetgil/watchdog.log`
+- **강제 정리**: LaunchAgent 해제(`launchctl bootout gui/$(id -u)/dev.hyeonm9.saetgil.watchdog` 및 `dev.hyeonm9.saetgil.daemon`) 후 `saetgild ctl quit`으로 정상 종료할 수 있습니다.
 - **제거**: `bash scripts/uninstall.sh`는 LaunchAgent·앱(`Saetgil.app`, 남아 있으면 예전 `FreeDNS.app`도)·데몬·네이티브 메시징 매니페스트(Chromium 브라우저(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium))·확장 사본·런타임 파일을 지웁니다. `config.json`(외부 프록시 비밀번호 포함)과 로그는 남기며, `--purge`면 함께 지웁니다. `--dry-run`으로 먼저 확인할 수 있습니다. 확장은 각 브라우저의 확장 페이지(예: `chrome://extensions`)에서 직접 제거해야 합니다.

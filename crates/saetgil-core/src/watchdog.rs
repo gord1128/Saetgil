@@ -8,7 +8,7 @@ extern "C" {
     fn proc_pidpath(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
 }
 
-fn is_freednsd_process(pid: i32) -> bool {
+fn is_saetgild_process(pid: i32) -> bool {
     let mut buf = [0u8; 4096];
     let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
     if len <= 0 {
@@ -19,13 +19,13 @@ fn is_freednsd_process(pid: i32) -> bool {
         return Path::new(path_str)
             .file_name()
             .and_then(|s| s.to_str())
-            == Some("freednsd");
+            == Some("saetgild");
     }
     let cstr = unsafe { CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
     Path::new(&cstr.to_string_lossy().into_owned())
         .file_name()
         .and_then(|s| s.to_str())
-        == Some("freednsd")
+        == Some("saetgild")
 }
 
 pub async fn run_watchdog(
@@ -68,7 +68,7 @@ pub async fn run_watchdog(
         if pid <= 0 {
             continue;
         }
-        let alive = unsafe { libc::kill(pid, 0) } == 0 && is_freednsd_process(pid);
+        let alive = unsafe { libc::kill(pid, 0) } == 0 && is_saetgild_process(pid);
         if !alive {
             consecutive_failures = 0;
             last_pid = None;
@@ -84,7 +84,7 @@ pub async fn run_watchdog(
         } else {
             consecutive_failures += 1;
             if consecutive_failures >= max_failures {
-                if is_freednsd_process(pid) {
+                if is_saetgild_process(pid) {
                     eprintln!(
                         "[watchdog] daemon pid={pid} missed {consecutive_failures} probes; sending SIGKILL"
                     );

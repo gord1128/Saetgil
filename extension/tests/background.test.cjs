@@ -210,16 +210,16 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     }),
     getStatus: () => {
       let reply = null;
-      runtime.onMessage.fire({ type: 'freedns_status' }, {}, (resp) => {
+      runtime.onMessage.fire({ type: 'saetgil_status' }, {}, (resp) => {
         reply = resp;
       });
       return reply;
     },
     getStatusAsync: () => new Promise((resolve) => {
-      runtime.onMessage.fire({ type: 'freedns_status' }, {}, resolve);
+      runtime.onMessage.fire({ type: 'saetgil_status' }, {}, resolve);
     }),
     siteStatus: (host) => new Promise((resolve) => {
-      runtime.onMessage.fire({ type: 'freedns_site_status', host }, {}, resolve);
+      runtime.onMessage.fire({ type: 'saetgil_site_status', host }, {}, resolve);
     }),
     fireProxyChange: (nextLevel) => {
       levelOfControl = nextLevel;
@@ -457,7 +457,7 @@ test('status_token rejects spoofed /status response and accepts valid SHA-256 pr
   let spoofed = true;
   const ext = boot({
     respond: async (_url, init) => {
-      const challenge = init?.headers?.['X-FreeDNS-Challenge'];
+      const challenge = init?.headers?.['X-Saetgil-Challenge'];
       if (spoofed) {
         return { enabled: true, proxy_port: 61999, generation: 9, boot_id: 'boot-x', auth_proof: 'bad-proof' };
       }
@@ -475,7 +475,7 @@ test('status_token rejects spoofed /status response and accepts valid SHA-256 pr
   assert.match(ext.value()?.pacScript.data ?? '', /:60777;/);
 });
 
-test('existing user proxy settings are backed up and restored when FreeDNS turns off', async () => {
+test('existing user proxy settings are backed up and restored when Saetgil turns off', async () => {
   const userProxy = { mode: 'fixed_servers', rules: { singleProxy: { host: '10.0.0.2', port: 8888 } } };
   const ext = boot({ value: userProxy, respond: () => on(60501) });
   await ext.sync();
@@ -526,7 +526,7 @@ test('fresh worker restores status_token and boot_id from chrome.storage.session
   const ext = boot({
     sessionInit: { knownStatusToken: token, lastBootId: 'boot-sess', lastStatusPort: 43127 },
     respond: async (_url, init) => {
-      const challenge = init?.headers?.['X-FreeDNS-Challenge'];
+      const challenge = init?.headers?.['X-Saetgil-Challenge'];
       const proof = nodeCrypto.createHash('sha256').update(`${token}:${challenge}`).digest('hex');
       return { enabled: true, proxy_port: 60888, generation: 3, boot_id: 'boot-sess', auth_proof: proof };
     },
@@ -582,7 +582,7 @@ test('refused 451 registration cools the host and skips further registration IPC
   assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'unregister_451').length, 0);
 });
 
-test('freedns_site_status reports geo-blocked 451 hosts only', async () => {
+test('saetgil_site_status reports geo-blocked 451 hosts only', async () => {
   const ext = boot({
     respond: () => on(60501),
     nmReply: (m) => {
@@ -605,7 +605,7 @@ test('freedns_site_status reports geo-blocked 451 hosts only', async () => {
   assert.equal(other.geo451, false);
 });
 
-test('freedns_site_status reports ip_block only from host_failure', async () => {
+test('saetgil_site_status reports ip_block only from host_failure', async () => {
   const blocked = boot({
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
@@ -816,17 +816,17 @@ test('a refused 451 on a main_frame badges that tab with the 451 title', async (
   assert.equal(title.title, '샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)');
 });
 
-test('freedns_open_app forwards a settings target to the native host', { timeout: 5000 }, async () => {
+test('saetgil_open_app forwards a settings target to the native host', { timeout: 5000 }, async () => {
   const ext = boot({
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'open_app' ? { ok: true } : undefined),
   });
   await ext.sync();
-  const resp = await ext.message({ type: 'freedns_open_app', target: 'settings' });
+  const resp = await ext.message({ type: 'saetgil_open_app', target: 'settings' });
   assert.equal(resp.ok, true);
   assert.ok(ext.sentPayloads.some((p) => p.cmd === 'open_app' && p.target === 'settings'));
   const before = ext.sentPayloads.length;
-  const rejected = await ext.message({ type: 'freedns_open_app', target: 'quit' });
+  const rejected = await ext.message({ type: 'saetgil_open_app', target: 'quit' });
   assert.equal(rejected.ok, false);
   assert.equal(ext.sentPayloads.slice(before).some((p) => p.cmd === 'open_app'), false);
 });

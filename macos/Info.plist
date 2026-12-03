@@ -7,13 +7,13 @@
     <key>CFBundleDisplayName</key>
     <string>Saetgil</string>
     <key>CFBundleExecutable</key>
-    <string>FreeDNS</string>
+    <string>Saetgil</string>
     <key>CFBundleIconFile</key>
     <string>Saetgil</string>
     <key>CFBundleIconName</key>
     <string>Saetgil</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.hyeonm9.freedns</string>
+    <string>dev.hyeonm9.saetgil</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -26,7 +26,7 @@
     <array>
         <dict>
             <key>CFBundleURLName</key>
-            <string>dev.hyeonm9.freedns</string>
+            <string>dev.hyeonm9.saetgil</string>
             <key>CFBundleURLSchemes</key>
             <array>
                 <string>saetgil</string>

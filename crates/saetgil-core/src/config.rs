@@ -64,7 +64,7 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from(home)
         .join("Library")
         .join("Application Support")
-        .join("FreeDNS")
+        .join("Saetgil")
         .join("config.json")
 }
 
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn test_config_0600_and_validation() {
-        let dir = std::env::temp_dir().join(format!("freedns-cfg-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saetgil-cfg-test-{}", std::process::id()));
         let path = dir.join("config.json");
         let mut cfg = AppConfig {
             external_proxy_enabled: true,
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn test_load_config_unreadable_path_starts_disabled() {
-        let dir = std::env::temp_dir().join(format!("freedns-cfg-dir-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saetgil-cfg-dir-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         // Reading a directory fails with a non-NotFound error; that must not be

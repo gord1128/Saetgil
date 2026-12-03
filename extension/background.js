@@ -1,5 +1,5 @@
 const STATUS_PORTS = [43127, 43128, 43129];
-const NM_HOST_NAME = "dev.hyeonm9.freedns";
+const NM_HOST_NAME = "dev.hyeonm9.saetgil";
 const PRIVATE_OR_TAILNET_RE = /^(0\.|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)/;
 
 let lastGeneration = 0;
@@ -423,7 +423,7 @@ async function fetchStatus() {
   for (const port of [...STATUS_PORTS, ...STATUS_PORTS]) {
     try {
       const challenge = canVerify ? randomChallenge() : null;
-      const headers = challenge ? { "X-FreeDNS-Challenge": challenge } : undefined;
+      const headers = challenge ? { "X-Saetgil-Challenge": challenge } : undefined;
       const resp = await fetch(`http://127.0.0.1:${port}/status`, {
         cache: "no-store",
         signal: AbortSignal.timeout(1500),
@@ -748,7 +748,7 @@ if (chrome.proxy?.settings?.onChange?.addListener) {
 }
 
 function ensureAlarm() {
-  chrome.alarms.create("freedns-sync", { delayInMinutes: 0.5, periodInMinutes: 0.5 });
+  chrome.alarms.create("saetgil-sync", { delayInMinutes: 0.5, periodInMinutes: 0.5 });
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -764,17 +764,17 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "freedns-sync") {
+  if (alarm.name === "saetgil-sync") {
     syncStatus();
   }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg && msg.type === "freedns_sync") {
+  if (msg && msg.type === "saetgil_sync") {
     syncStatus().then(sendResponse);
     return true;
   }
-  if (msg && msg.type === "freedns_status") {
+  if (msg && msg.type === "saetgil_status") {
     const status = () => ({
       active: Boolean(appliedPac),
       statusPort: lastStatusPort,
@@ -792,7 +792,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     sendResponse(status());
     return false;
   }
-  if (msg && msg.type === "freedns_open_app") {
+  if (msg && msg.type === "saetgil_open_app") {
     const target = msg.target;
     if (target !== "main" && target !== "settings") {
       sendResponse({ ok: false });
@@ -804,7 +804,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(() => sendResponse({ ok: false }));
     return true;
   }
-  if (msg && msg.type === "freedns_site_status") {
+  if (msg && msg.type === "saetgil_site_status") {
     const host = normalizeHost(msg.host);
     const reply = (failure) => ({
       geo451: Boolean(host) && isGeoBlocked(host),

@@ -414,7 +414,7 @@ mod tests {
 
         let started = Instant::now();
         let err = doh
-            .lookup_public_ips(&unique_name("freedns-nx"))
+            .lookup_public_ips(&unique_name("saetgil-nx"))
             .await
             .expect_err("NXDOMAIN-only lookup must not be Ok");
         let elapsed = started.elapsed();

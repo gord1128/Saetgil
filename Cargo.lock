@@ -320,34 +320,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "freedns-bench"
-version = "0.1.0"
-dependencies = [
- "base64 0.21.7",
- "libc",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "freedns-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.21.7",
- "boringtun",
- "hickory-resolver",
- "libc",
- "rustls",
- "serde",
- "serde_json",
- "smoltcp",
- "tokio",
- "tokio-rustls",
- "webpki-roots",
-]
-
-[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -967,6 +939,34 @@ checksum = "8b6275d1ee7a1cd780b64aca7726599a1dbc893b1e64144529e55c3c2f745765"
 dependencies = [
  "ring",
  "untrusted",
+]
+
+[[package]]
+name = "saetgil-bench"
+version = "0.1.0"
+dependencies = [
+ "base64 0.21.7",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "saetgil-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.21.7",
+ "boringtun",
+ "hickory-resolver",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "smoltcp",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -31,7 +31,7 @@ jobs:
         run: cargo test --locked --workspace -- --skip test_live_
       - name: Run recovery bench T2 (local mocks only)
         run: |
-          cargo build --locked -p freedns-core -p freedns-bench
-          FREEDNS_BENCH_BIN="$PWD/target/debug/freednsd" ./target/debug/freedns-bench --t2
+          cargo build --locked -p saetgil-core -p saetgil-bench
+          SAETGIL_BENCH_BIN="$PWD/target/debug/saetgild" ./target/debug/saetgil-bench --t2
       - name: Check diff whitespace
         run: git diff --check

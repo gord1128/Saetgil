@@ -72,7 +72,7 @@ pub fn should_run_as_nm_host(args: &[String]) -> bool {
         if Path::new(&arg0)
             .file_name()
             .and_then(|s| s.to_str())
-            .is_some_and(|n| n.ends_with("freedns-nm"))
+            .is_some_and(|n| n.ends_with("saetgil-nm"))
         {
             return true;
         }

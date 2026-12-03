@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>dev.hyeonm9.freedns.daemon</string>
+    <string>dev.hyeonm9.saetgil.daemon</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/Saetgil.app/Contents/MacOS/freednsd</string>
+        <string>/Applications/Saetgil.app/Contents/MacOS/saetgild</string>
         <string>daemon</string>
     </array>
     <key>ProcessType</key>

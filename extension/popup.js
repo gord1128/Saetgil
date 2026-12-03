@@ -64,7 +64,7 @@ function showFeedback(message, kind) {
 
 function loadStatus(onLoaded) {
   if (!hasChrome) return;
-  chrome.runtime.sendMessage({ type: "freedns_status" }, (resp) => {
+  chrome.runtime.sendMessage({ type: "saetgil_status" }, (resp) => {
     void chrome.runtime.lastError;
     renderStatus(resp);
     if (typeof onLoaded === "function") onLoaded(resp);
@@ -87,7 +87,7 @@ function loadSiteStatus(status) {
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return;
 
-    chrome.runtime.sendMessage({ type: "freedns_site_status", host: url.hostname }, (resp) => {
+    chrome.runtime.sendMessage({ type: "saetgil_site_status", host: url.hostname }, (resp) => {
       void chrome.runtime.lastError;
       if (!resp) return;
       renderSite(url.hostname, resp, status);
@@ -97,7 +97,7 @@ function loadSiteStatus(status) {
 
 function openApp(target) {
   if (hasChrome) {
-    chrome.runtime.sendMessage({ type: "freedns_open_app", target }, () => {
+    chrome.runtime.sendMessage({ type: "saetgil_open_app", target }, () => {
       void chrome.runtime.lastError;
     });
   }
@@ -114,7 +114,7 @@ document.getElementById("sync-btn").addEventListener("click", () => {
   btn.textContent = "동기화 중…";
   showFeedback("", "");
 
-  chrome.runtime.sendMessage({ type: "freedns_sync" }, () => {
+  chrome.runtime.sendMessage({ type: "saetgil_sync" }, () => {
     void chrome.runtime.lastError;
     btn.disabled = false;
     btn.textContent = "다시 동기화";

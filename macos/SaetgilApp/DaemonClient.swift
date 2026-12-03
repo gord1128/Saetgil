@@ -51,7 +51,7 @@ final class DaemonClient: ObservableObject {
     @Published var proxyTestSucceeded: Bool? = nil
     @Published var lastErrorMessage: String? = nil
     @Published var isTestingProxy: Bool = false
-    /// True when ~/Library/Application Support/FreeDNS/wireguard/exit.conf exists.
+    /// True when ~/Library/Application Support/Saetgil/wireguard/exit.conf exists.
     @Published var hasWireGuardExitConfig: Bool = false
     /// Server named in exit.conf's [Peer] comment (or Endpoint host); nil until a config exists.
     @Published var wireGuardServer: WireGuardServerLabel? = nil
@@ -61,10 +61,10 @@ final class DaemonClient: ObservableObject {
     private var timer: Timer?
     private let runDir: String
     /// Serializes state-changing/config IPC so requests reach the daemon in user order.
-    private let ipcQueue = DispatchQueue(label: "dev.hyeonm9.freedns.app.ipc", qos: .userInitiated)
+    private let ipcQueue = DispatchQueue(label: "dev.hyeonm9.saetgil.app.ipc", qos: .userInitiated)
     /// Serializes launchctl/process lifecycle work. May hop to `ipcQueue` asynchronously;
     /// `ipcQueue` must never call into this queue synchronously.
-    private let lifecycleQueue = DispatchQueue(label: "dev.hyeonm9.freedns.app.lifecycle", qos: .userInitiated)
+    private let lifecycleQueue = DispatchQueue(label: "dev.hyeonm9.saetgil.app.lifecycle", qos: .userInitiated)
     private var didCheckOnboarding = false
     private var didAutoStartDaemon = false
     private var toggleInFlightCount = 0
@@ -85,14 +85,13 @@ final class DaemonClient: ObservableObject {
     /// Both server flags can be set in configs saved by the old UI; fix that once per launch.
     private var didNormalizeServerChoice = false
 
-    private static let daemonLabel = "dev.hyeonm9.freedns.daemon"
-    private static let watchdogLabel = "dev.hyeonm9.freedns.watchdog"
+    private static let daemonLabel = "dev.hyeonm9.saetgil.daemon"
+    private static let watchdogLabel = "dev.hyeonm9.saetgil.watchdog"
     private static let visiblePollInterval: TimeInterval = 2
     private static let hiddenPollInterval: TimeInterval = 15
 
     private init() {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        self.runDir = "\(home)/Library/Application Support/FreeDNS/run"
+        self.runDir = AppPaths.supportDirectory.appendingPathComponent("run", isDirectory: true).path
         self.launchAtLogin = Self.isLaunchAgentInstalled()
         self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
         self.wireGuardServer = Self.loadWireGuardServerLabel()
@@ -140,7 +139,7 @@ final class DaemonClient: ObservableObject {
 
     private var isUIVisible: Bool { windowsVisible || menuVisible }
 
-    /// Main thread. Reports whether any FreeDNS window (main/settings/onboarding) is on screen.
+    /// Main thread. Reports whether any Saetgil window (main/settings/onboarding) is on screen.
     func setWindowsVisible(_ visible: Bool) {
         let wasVisible = isUIVisible
         windowsVisible = visible
@@ -498,9 +497,9 @@ final class DaemonClient: ObservableObject {
 
     // MARK: - WireGuard 터널
 
-    /// ~/Library/Application Support/FreeDNS/wireguard (directory 0700, exit.conf 0600).
-    static let wireGuardExitDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/FreeDNS/wireguard", isDirectory: true)
+    /// ~/Library/Application Support/Saetgil/wireguard (directory 0700, exit.conf 0600).
+    static let wireGuardExitDirectory: URL = AppPaths.supportDirectory
+        .appendingPathComponent("wireguard", isDirectory: true)
 
     static var wireGuardExitConfigURL: URL {
         wireGuardExitDirectory.appendingPathComponent("exit.conf")
@@ -739,7 +738,7 @@ final class DaemonClient: ObservableObject {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         let agentsDir = "\(home)/Library/LaunchAgents"
-        let logsDir = "\(home)/Library/Logs/FreeDNS"
+        let logsDir = AppPaths.logsDirectory.path
         let uid = getuid()
         let labels = [Self.daemonLabel, Self.watchdogLabel]
 
@@ -968,10 +967,10 @@ final class DaemonClient: ObservableObject {
     }
 
     /// Stable location for the unpacked extension. Browsers keep loading from this path even
-    /// when FreeDNS.app is rebuilt or replaced (build-app.sh wipes the bundle).
+    /// when Saetgil.app is rebuilt or replaced (build-app.sh wipes the bundle).
     private static var installedExtensionFolderURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/FreeDNS/Extension", isDirectory: true)
+        AppPaths.supportDirectory
+            .appendingPathComponent("Extension", isDirectory: true)
     }
 
     /// Mirrors the bundled extension into the stable folder when its contents changed.
@@ -1055,8 +1054,7 @@ final class DaemonClient: ObservableObject {
     /// Opens recovery.log (one line per recovery: time, host, trigger, result) in the default
     /// log viewer, so "why didn't this site open?" has an answer without a terminal.
     func openRecoveryLog() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/FreeDNS")
+        let dir = AppPaths.logsDirectory
         let log = dir.appendingPathComponent("recovery.log")
         if FileManager.default.fileExists(atPath: log.path) {
             NSWorkspace.shared.open(log)
@@ -1101,7 +1099,7 @@ final class DaemonClient: ObservableObject {
     }
 
     private func installNativeMessagingManifestIfBundled() {
-        guard let srcURL = Bundle.main.url(forResource: "dev.hyeonm9.freedns", withExtension: "json"),
+        guard let srcURL = Bundle.main.url(forResource: "dev.hyeonm9.saetgil", withExtension: "json"),
               let srcData = try? Data(contentsOf: srcURL) else {
             return
         }
@@ -1150,7 +1148,7 @@ final class DaemonClient: ObservableObject {
 
     private static func spawnBundledDaemon() {
         let daemonBin = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/freednsd")
+            .appendingPathComponent("Contents/MacOS/saetgild")
             .path
         guard FileManager.default.isExecutableFile(atPath: daemonBin) else { return }
         let task = Process()
@@ -1240,7 +1238,7 @@ final class DaemonClient: ObservableObject {
         let bytes = sockPath.utf8CString
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
         guard bytes.count <= maxLen else {
-            return .failure(NSError(domain: "FreeDNS", code: -1))
+            return .failure(NSError(domain: "Saetgil", code: -1))
         }
         withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dst in
@@ -1260,7 +1258,7 @@ final class DaemonClient: ObservableObject {
         }
 
         guard var payloadData = try? JSONEncoder().encode(request) else {
-            return .failure(NSError(domain: "FreeDNS", code: -2))
+            return .failure(NSError(domain: "Saetgil", code: -2))
         }
         payloadData.append(0x0A)
         let writeOk = payloadData.withUnsafeBytes { rawBuf -> Bool in
@@ -1300,7 +1298,7 @@ final class DaemonClient: ObservableObject {
             collected = Data(collected.prefix(upTo: newlineIdx))
         }
         guard !collected.isEmpty else {
-            return .failure(NSError(domain: "FreeDNS", code: -3))
+            return .failure(NSError(domain: "Saetgil", code: -3))
         }
         do {
             let decoded = try JSONDecoder().decode(IpcResponse.self, from: collected)

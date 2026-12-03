@@ -41,7 +41,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{watch, Mutex};
 
-const USAGE: &str = "usage: freednsd <daemon|watchdog|ctl|nm> [options]";
+const USAGE: &str = "usage: saetgild <daemon|watchdog|ctl|nm> [options]";
 
 /// Serializes read-modify-write of config.json between set_config and enable/disable.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -51,7 +51,7 @@ fn default_run_dir() -> PathBuf {
     PathBuf::from(home)
         .join("Library")
         .join("Application Support")
-        .join("FreeDNS")
+        .join("Saetgil")
         .join("run")
 }
 
@@ -636,7 +636,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
             // Another daemon owns the run dir. Exit 0 so launchd (KeepAlive SuccessfulExit=false)
             // does not respawn us every 10s while the app-started daemon keeps running.
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                eprintln!("freednsd: {err}; exiting");
+                eprintln!("saetgild: {err}; exiting");
                 return Ok(());
             }
             Err(err) => return Err(err),
@@ -648,7 +648,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let start_enabled = cfg.enabled_on_startup && !opts.start_disabled;
     let wg_exit = Arc::new(WgSlot::for_config(&opts.config_path));
     if let Err(err) = wg_exit.sync(cfg.wireguard_exit_enabled) {
-        eprintln!("freednsd: WireGuard exit not started: {err}");
+        eprintln!("saetgild: WireGuard exit not started: {err}");
     }
     let cli_split_suffixes = Arc::new(opts.extra_split_suffixes);
     let extra_split_suffixes = Arc::new(RwLock::new(cfg.extra_split_suffixes.clone()));
@@ -768,7 +768,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     );
 
     println!(
-        "freednsd ready: pid={} status_port={} proxy_port={} enabled={}",
+        "saetgild ready: pid={} status_port={} proxy_port={} enabled={}",
         std::process::id(),
         status_port,
         st.proxy_port,
@@ -924,10 +924,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{USAGE}");
         return Ok(());
     }
-    // Unknown flags used to be swallowed, so `freednsd daemon --help` started a daemon.
+    // Unknown flags used to be swallowed, so `saetgild daemon --help` started a daemon.
     if matches!(sub, "daemon" | "watchdog") {
         if let Some(arg) = positional.first() {
-            eprintln!("freednsd {sub}: unexpected argument {arg:?}\n{USAGE}");
+            eprintln!("saetgild {sub}: unexpected argument {arg:?}\n{USAGE}");
             std::process::exit(2);
         }
     }

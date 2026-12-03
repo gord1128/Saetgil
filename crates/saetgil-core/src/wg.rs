@@ -2199,12 +2199,12 @@ mod tests {
     }
 
     /// Live check against the real access server. Ignored unless a config is
-    /// supplied through `FREEDNS_WG_CONF`.
+    /// supplied through `SAETGIL_WG_CONF`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn test_live_wg_http() {
-        let path = std::env::var("FREEDNS_WG_CONF")
-            .expect("FREEDNS_WG_CONF must point at a WireGuard config");
+        let path = std::env::var("SAETGIL_WG_CONF")
+            .expect("SAETGIL_WG_CONF must point at a WireGuard config");
         let text = std::fs::read_to_string(&path).expect("read WireGuard config");
         let cfg = WgConfig::parse(&text).expect("parse WireGuard config");
         let exit = WgExit::start(cfg).expect("start WireGuard exit");

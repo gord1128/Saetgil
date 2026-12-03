@@ -398,7 +398,7 @@ pub fn acquire_daemon_lock(run_dir: &Path) -> io::Result<fs::File> {
         if err.kind() == io::ErrorKind::WouldBlock {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "another freednsd daemon is already running",
+                "another saetgild daemon is already running",
             ));
         }
         return Err(err);
@@ -449,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_local_peertoken_self_cdhash_verification() {
-        let dir = std::env::temp_dir().join(format!("freedns-ipc-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saetgil-ipc-test-{}", std::process::id()));
         ensure_secure_run_dir(&dir).expect("secure run dir");
         let sock = dir.join("nm.sock");
         let listener = bind_secure_socket(&sock).expect("bind socket");

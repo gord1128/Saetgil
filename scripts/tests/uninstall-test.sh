@@ -17,9 +17,12 @@ LOG_DIR="$ROOT/logs"
 mkdir -p "$TEST_HOME/Library/LaunchAgents" "$STUB_BIN" "$LOG_DIR" \
   "$APP_PATH/Contents/MacOS" "$LEGACY_APP_PATH/Contents/MacOS"
 
-DAEMON_LABEL="dev.hyeonm9.freedns.daemon"
-WATCHDOG_LABEL="dev.hyeonm9.freedns.watchdog"
-SUPPORT_DIR="$TEST_HOME/Library/Application Support/FreeDNS"
+DAEMON_LABEL="dev.hyeonm9.saetgil.daemon"
+WATCHDOG_LABEL="dev.hyeonm9.saetgil.watchdog"
+LEGACY_DAEMON_LABEL="dev.hyeonm9.freedns.daemon"
+LEGACY_WATCHDOG_LABEL="dev.hyeonm9.freedns.watchdog"
+SUPPORT_DIR="$TEST_HOME/Library/Application Support/Saetgil"
+LEGACY_SUPPORT_DIR="$TEST_HOME/Library/Application Support/FreeDNS"
 NM_BASES=(
   "$TEST_HOME/Library/Application Support/Aside"
   "$TEST_HOME/Library/Application Support/Google/Chrome"
@@ -32,7 +35,7 @@ NM_BASES=(
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 assert_file() { [[ -e "$1" ]] || fail "expected file to exist: $1"; }
-assert_no_file() { [[ ! -e "$1" ]] || fail "expected file to be absent: $1"; }
+assert_no_file() { [[ ! -e "$1" && ! -L "$1" ]] || fail "expected file to be absent: $1"; }
 assert_contains() { grep -q -- "$2" "$1" || fail "expected '$2' in $1"; }
 
 # ---- stubs (PATH shadows the real launchctl/osascript/pkill/pgrep) ----
@@ -57,40 +60,56 @@ EOF
 cat > "$STUB_BIN/pgrep" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_LOG_DIR/pgrep.log"
-# The app counts as running until it has been told to quit; nothing else ever runs.
+# Both Saetgil and FreeDNS apps count as running until quit via osascript.
+if [[ "${1:-}" == "-fx" && "${2:-}" == */Contents/MacOS/Saetgil ]] \
+   && ! grep -q '"dev.hyeonm9.saetgil" to quit' "$TEST_LOG_DIR/osascript.log" 2>/dev/null; then
+  exit 0
+fi
 if [[ "${1:-}" == "-fx" && "${2:-}" == */Contents/MacOS/FreeDNS ]] \
-   && ! grep -q 'to quit' "$TEST_LOG_DIR/osascript.log" 2>/dev/null; then
+   && ! grep -q '"dev.hyeonm9.freedns" to quit' "$TEST_LOG_DIR/osascript.log" 2>/dev/null; then
   exit 0
 fi
 exit 1
 EOF
 chmod +x "$STUB_BIN"/*
 
-for bundle in "$APP_PATH" "$LEGACY_APP_PATH"; do
-  cat > "$bundle/Contents/MacOS/freednsd" <<'EOF'
+cat > "$APP_PATH/Contents/MacOS/saetgild" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$TEST_LOG_DIR/freednsd.log"
+printf 'saetgild %s\n' "$*" >> "$TEST_LOG_DIR/daemon.log"
 exit 0
 EOF
-  cat > "$bundle/Contents/MacOS/FreeDNS" <<'EOF'
+cat > "$APP_PATH/Contents/MacOS/Saetgil" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
-  chmod +x "$bundle/Contents/MacOS/freednsd" "$bundle/Contents/MacOS/FreeDNS"
-done
+chmod +x "$APP_PATH/Contents/MacOS/saetgild" "$APP_PATH/Contents/MacOS/Saetgil"
+
+cat > "$LEGACY_APP_PATH/Contents/MacOS/freednsd" <<'EOF'
+#!/usr/bin/env bash
+printf 'freednsd %s\n' "$*" >> "$TEST_LOG_DIR/daemon.log"
+exit 0
+EOF
+cat > "$LEGACY_APP_PATH/Contents/MacOS/FreeDNS" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$LEGACY_APP_PATH/Contents/MacOS/freednsd" "$LEGACY_APP_PATH/Contents/MacOS/FreeDNS"
 
 # ---- sandbox state ----
-for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL"; do
+for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL" "$LEGACY_DAEMON_LABEL" "$LEGACY_WATCHDOG_LABEL"; do
   echo plist > "$TEST_HOME/Library/LaunchAgents/$label.plist"
 done
 for base in "${NM_BASES[@]}"; do
   mkdir -p "$base/NativeMessagingHosts"
-  echo manifest > "$base/NativeMessagingHosts/dev.hyeonm9.freedns.json"
+  echo manifest > "$base/NativeMessagingHosts/dev.hyeonm9.saetgil.json"
+  echo legacy_manifest > "$base/NativeMessagingHosts/dev.hyeonm9.freedns.json"
 done
 mkdir -p "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run" "$SUPPORT_DIR/.Extension-staging-123" \
-  "$TEST_HOME/Library/Logs/FreeDNS"
+  "$TEST_HOME/Library/Logs/Saetgil" "$TEST_HOME/Library/Logs/FreeDNS"
+ln -s "Saetgil" "$LEGACY_SUPPORT_DIR"
 echo '{"password":"secret"}' > "$SUPPORT_DIR/config.json"
-echo log > "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
+echo log > "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
+echo oldlog > "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
 
 run_uninstall() {
   # Absolute paths: a shell with its own pgrep/pkill builtins would bypass the PATH stubs.
@@ -106,6 +125,7 @@ run_uninstall() {
 count_nm_manifests() {
   local n=0 base
   for base in "${NM_BASES[@]}"; do
+    [[ -e "$base/NativeMessagingHosts/dev.hyeonm9.saetgil.json" ]] && n=$((n + 1))
     [[ -e "$base/NativeMessagingHosts/dev.hyeonm9.freedns.json" ]] && n=$((n + 1))
   done
   echo "$n"
@@ -115,57 +135,79 @@ count_nm_manifests() {
 DRY_OUT="$LOG_DIR/dry.out"
 run_uninstall --dry-run > "$DRY_OUT" 2>&1 || fail "--dry-run exited non-zero"
 grep -q '^+ ' "$DRY_OUT" || fail "--dry-run printed no '+ ' lines"
-assert_file "$APP_PATH/Contents/MacOS/freednsd"
+assert_file "$APP_PATH/Contents/MacOS/saetgild"
 assert_file "$LEGACY_APP_PATH/Contents/MacOS/freednsd"
-for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL"; do
+for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL" "$LEGACY_DAEMON_LABEL" "$LEGACY_WATCHDOG_LABEL"; do
   assert_file "$TEST_HOME/Library/LaunchAgents/$label.plist"
 done
-[[ "$(count_nm_manifests)" == "7" ]] || fail "--dry-run removed native-messaging manifests"
+[[ "$(count_nm_manifests)" == "14" ]] || fail "--dry-run removed native-messaging manifests"
 assert_file "$SUPPORT_DIR/config.json"
 assert_file "$SUPPORT_DIR/Extension"
 assert_file "$SUPPORT_DIR/run"
 assert_file "$SUPPORT_DIR/.Extension-staging-123"
+[[ -L "$LEGACY_SUPPORT_DIR" ]] || fail "--dry-run removed FreeDNS symlink"
+assert_file "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 assert_file "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
-grep -q '^ctl quit' "$LOG_DIR/freednsd.log" 2>/dev/null && fail "--dry-run ran freednsd ctl quit"
+grep -q 'ctl quit' "$LOG_DIR/daemon.log" 2>/dev/null && fail "--dry-run ran ctl quit"
 
-# (b) default run removes everything except config.json and logs.
+# (b) default run removes everything except config.json and logs (symlink is removed without deleting Saetgil/config.json).
 : > "$LOG_DIR/launchctl.log"
-: > "$LOG_DIR/freednsd.log"
+: > "$LOG_DIR/daemon.log"
 DEFAULT_OUT="$LOG_DIR/default.out"
 run_uninstall > "$DEFAULT_OUT" 2>&1 || fail "default run exited non-zero"
 
 assert_no_file "$APP_PATH"
 assert_no_file "$LEGACY_APP_PATH"
-for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL"; do
+for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL" "$LEGACY_DAEMON_LABEL" "$LEGACY_WATCHDOG_LABEL"; do
   assert_no_file "$TEST_HOME/Library/LaunchAgents/$label.plist"
 done
 [[ "$(count_nm_manifests)" == "0" ]] || fail "default run left native-messaging manifests"
 assert_no_file "$SUPPORT_DIR/Extension"
 assert_no_file "$SUPPORT_DIR/run"
 assert_no_file "$SUPPORT_DIR/.Extension-staging-123"
+assert_no_file "$LEGACY_SUPPORT_DIR"
 assert_file "$SUPPORT_DIR/config.json"
+assert_file "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 assert_file "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
 
-assert_contains "$LOG_DIR/launchctl.log" "bootout gui/[0-9]*/$WATCHDOG_LABEL"
-assert_contains "$LOG_DIR/launchctl.log" "bootout gui/[0-9]*/$DAEMON_LABEL"
-WATCHDOG_LINE="$(grep -n "bootout gui/[0-9]*/$WATCHDOG_LABEL" "$LOG_DIR/launchctl.log" | head -1 | cut -d: -f1)"
-DAEMON_LINE="$(grep -n "bootout gui/[0-9]*/$DAEMON_LABEL" "$LOG_DIR/launchctl.log" | head -1 | cut -d: -f1)"
-[[ -n "$WATCHDOG_LINE" && -n "$DAEMON_LINE" ]] || fail "missing bootout lines in launchctl log"
-(( WATCHDOG_LINE < DAEMON_LINE )) || fail "watchdog was not booted out before the daemon"
-assert_contains "$LOG_DIR/freednsd.log" "ctl quit"
+for pairs in "$WATCHDOG_LABEL:$DAEMON_LABEL" "$LEGACY_WATCHDOG_LABEL:$LEGACY_DAEMON_LABEL"; do
+  w="${pairs%%:*}"
+  d="${pairs##*:}"
+  assert_contains "$LOG_DIR/launchctl.log" "bootout gui/[0-9]*/$w"
+  assert_contains "$LOG_DIR/launchctl.log" "bootout gui/[0-9]*/$d"
+  w_line="$(grep -n "bootout gui/[0-9]*/$w" "$LOG_DIR/launchctl.log" | head -1 | cut -d: -f1)"
+  d_line="$(grep -n "bootout gui/[0-9]*/$d" "$LOG_DIR/launchctl.log" | head -1 | cut -d: -f1)"
+  (( w_line < d_line )) || fail "$w was not booted out before $d"
+done
+assert_contains "$LOG_DIR/daemon.log" "saetgild ctl quit"
+assert_contains "$LOG_DIR/daemon.log" "freednsd ctl quit"
+assert_contains "$LOG_DIR/osascript.log" 'tell application id "dev.hyeonm9.saetgil" to quit'
 assert_contains "$LOG_DIR/osascript.log" 'tell application id "dev.hyeonm9.freedns" to quit'
 assert_contains "$DEFAULT_OUT" "extensions page"
 grep -q '^+ ' "$DEFAULT_OUT" && fail "default run printed '+ ' commands"
 
-# (c) --purge removes config and logs.
+# (c) --purge removes config and logs (both Saetgil and legacy FreeDNS).
 run_uninstall --purge > "$LOG_DIR/purge.out" 2>&1 || fail "--purge exited non-zero"
 assert_no_file "$SUPPORT_DIR"
+assert_no_file "$LEGACY_SUPPORT_DIR"
+assert_no_file "$TEST_HOME/Library/Logs/Saetgil"
 assert_no_file "$TEST_HOME/Library/Logs/FreeDNS"
+
+# (c2) when FreeDNS is a real dir (unmigrated), default run preserves its config.json, --purge removes it.
+mkdir -p "$LEGACY_SUPPORT_DIR/Extension" "$LEGACY_SUPPORT_DIR/run"
+echo '{"old":true}' > "$LEGACY_SUPPORT_DIR/config.json"
+run_uninstall > "$LOG_DIR/legacy_default.out" 2>&1 || fail "legacy real-dir default run failed"
+assert_no_file "$LEGACY_SUPPORT_DIR/Extension"
+assert_no_file "$LEGACY_SUPPORT_DIR/run"
+assert_file "$LEGACY_SUPPORT_DIR/config.json"
+run_uninstall --purge > "$LOG_DIR/legacy_purge.out" 2>&1 || fail "legacy real-dir purge failed"
+assert_no_file "$LEGACY_SUPPORT_DIR"
 
 # (d) rerun on a clean system succeeds with nothing to do.
 RERUN_OUT="$LOG_DIR/rerun.out"
 run_uninstall --purge > "$RERUN_OUT" 2>&1 || fail "rerun after purge exited non-zero"
 assert_no_file "$SUPPORT_DIR"
+assert_no_file "$LEGACY_SUPPORT_DIR"
 assert_no_file "$APP_PATH"
 assert_no_file "$LEGACY_APP_PATH"
 

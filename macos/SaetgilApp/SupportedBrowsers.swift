@@ -1,6 +1,6 @@
 import Foundation
 
-/// The Chromium browsers FreeDNS can attach its extension to. This table is the single source
+/// The Chromium browsers Saetgil can attach its extension to. This table is the single source
 /// of truth for bundle IDs, per-user data directories, and extension pages; UI and daemon setup
 /// both read it.
 struct ChromiumBrowser: Identifiable, Equatable, Hashable {
@@ -57,12 +57,12 @@ struct ChromiumBrowser: Identifiable, Equatable, Hashable {
         ),
     ]
 
-    /// Native messaging manifest the browser reads for host `dev.hyeonm9.freedns`.
+    /// Native messaging manifest the browser reads for host `dev.hyeonm9.saetgil`.
     func nativeMessagingManifestPath(home: String) -> String {
-        "\(home)/Library/Application Support/\(appSupportPath)/NativeMessagingHosts/dev.hyeonm9.freedns.json"
+        "\(home)/Library/Application Support/\(appSupportPath)/NativeMessagingHosts/dev.hyeonm9.saetgil.json"
     }
 
-    /// The system default browser when FreeDNS supports it and it is installed, otherwise the
+    /// The system default browser when Saetgil supports it and it is installed, otherwise the
     /// first table entry when installed, otherwise the first installed browser in table order.
     static func preferred(
         installed: [ChromiumBrowser],

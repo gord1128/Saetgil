@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>dev.hyeonm9.freedns.watchdog</string>
+    <string>dev.hyeonm9.saetgil.watchdog</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/Saetgil.app/Contents/MacOS/freednsd</string>
+        <string>/Applications/Saetgil.app/Contents/MacOS/saetgild</string>
         <string>watchdog</string>
         <string>--interval-ms</string>
         <string>2000</string>
@@ -15,7 +15,7 @@
         <string>--max-failures</string>
         <string>2</string>
         <string>--kickstart-label</string>
-        <string>dev.hyeonm9.freedns.daemon</string>
+        <string>dev.hyeonm9.saetgil.daemon</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

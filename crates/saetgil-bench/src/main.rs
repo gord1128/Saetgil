@@ -482,7 +482,7 @@ async fn test_security_and_ipc(bin: &Path, run_dir: &Path, status_port: u16) -> 
     let st = run_ctl(bin, run_dir, "status")?;
     assert!(st.ok && st.enabled && st.proxy_port > 0, "unexpected ctl status: {st:?}");
 
-    // Test nm.sock rejects unauthorized foreign binary (freedns-bench != freednsd CDHash)
+    // Test nm.sock rejects unauthorized foreign binary (saetgil-bench != saetgild CDHash)
     let nm_sock = run_dir.join("nm.sock");
     let mut nm = tokio::net::UnixStream::connect(&nm_sock).await?;
     let _ = nm.write_all(b"{\"cmd\":\"enable\"}\n").await;
@@ -748,10 +748,10 @@ async fn run_perf_baseline(proxy_port: u16, origin_port: u16) -> io::Result<()> 
     Ok(())
 }
 
-/// Chromium executable the real-browser E2E suites drive: the path in `FREEDNS_BENCH_BROWSER`,
+/// Chromium executable the real-browser E2E suites drive: the path in `SAETGIL_BENCH_BROWSER`,
 /// defaulting to Aside.
 fn bench_browser_bin() -> PathBuf {
-    std::env::var_os("FREEDNS_BENCH_BROWSER")
+    std::env::var_os("SAETGIL_BENCH_BROWSER")
         .filter(|value| !value.is_empty())
         .map_or_else(
             || PathBuf::from("/Applications/Aside.app/Contents/MacOS/Aside"),
@@ -761,13 +761,13 @@ fn bench_browser_bin() -> PathBuf {
 
 async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port: u16, stats: Arc<OriginStats>) -> io::Result<()> {
     let browser_bin = bench_browser_bin();
-    let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
+    let ext_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
     if !browser_bin.exists() || !ext_dir.exists() {
         println!("[SKIP] Headless browser E2E: missing browser executable or extension/");
         return Ok(());
     }
 
-    let profile_dir = std::env::temp_dir().join(format!("freedns-t1-aside-{}", std::process::id()));
+    let profile_dir = std::env::temp_dir().join(format!("saetgil-t1-aside-{}", std::process::id()));
     let _ = fs::remove_dir_all(&profile_dir);
     fs::create_dir_all(&profile_dir)?;
 
@@ -777,7 +777,7 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--load-extension={}", ext_dir.display()))
         .arg(format!("--remote-debugging-port={cdp_port}"))
-        .arg("--host-resolver-rules=MAP bench.freedns.test 127.0.0.1")
+        .arg("--host-resolver-rules=MAP bench.saetgil.test 127.0.0.1")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("about:blank")
@@ -789,7 +789,7 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
     tokio::time::sleep(Duration::from_millis(2500)).await;
 
     // Open /e2e tab via CDP /json/new once DevTools port is ready
-    let e2e_url = format!("http://bench.freedns.test:{origin_port}/e2e");
+    let e2e_url = format!("http://bench.saetgil.test:{origin_port}/e2e");
     let cdp_deadline = Instant::now() + Duration::from_secs(6);
     let mut tab_opened = false;
     while Instant::now() < cdp_deadline {
@@ -811,7 +811,7 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
-    // Wait for /ping?phase=on1 routed through freednsd (Connection: close)
+    // Wait for /ping?phase=on1 routed through saetgild (Connection: close)
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut saw_on1_proxied = false;
     while tab_opened && Instant::now() < deadline {
@@ -832,7 +832,7 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
     let st_http_off = wait_for_status(status_port).await?;
     assert!(!st_http_off.enabled && st_http_off.proxy_port == 0);
 
-    // Wait for a DIRECT /ping while freednsd is OFF (Connection: keep-alive or non-close)
+    // Wait for a DIRECT /ping while saetgild is OFF (Connection: keep-alive or non-close)
     let reqs_at_off = stats.ping_reqs.load(Ordering::Relaxed);
     let off_deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_off_direct = false;
@@ -861,14 +861,14 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
     assert!(tab_opened, "CDP PUT /json/new failed to open /e2e tab");
     assert!(
         saw_on1_proxied,
-        "browser initial request did not route through freednsd proxy (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
+        "browser initial request did not route through saetgild proxy (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
     );
     assert!(
         saw_off_direct,
-        "browser did not fail open to DIRECT when freednsd turned OFF (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
+        "browser did not fail open to DIRECT when saetgild turned OFF (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
     );
     println!(
-        "[PASS] Headless browser E2E: /ping routed via freednsd (close), Fail-Open DIRECT on OFF (keep-alive), rotated port {} -> {}",
+        "[PASS] Headless browser E2E: /ping routed via saetgild (close), Fail-Open DIRECT on OFF (keep-alive), rotated port {} -> {}",
         st_before.proxy_port, en.proxy_port
     );
     Ok(())
@@ -1236,9 +1236,9 @@ async fn start_http_warning_injection_origin(
                 };
                 hosts.lock().await.push(host.clone());
                 let resp: &[u8] = match strip_host_port(&host) {
-                    "blocked.freedns.test" => WARN_WARNING_OR_KR,
-                    "always.freedns.test" => WARN_KCOPA,
-                    "clean.freedns.test" => OK_200,
+                    "blocked.saetgil.test" => WARN_WARNING_OR_KR,
+                    "always.saetgil.test" => WARN_KCOPA,
+                    "clean.saetgil.test" => OK_200,
                     _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 };
                 let _ = stream.write_all(resp).await;
@@ -1289,15 +1289,15 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let t2_dir = base_dir.join("t2");
     fs::create_dir_all(&t2_dir)?;
 
-    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test", DpiMode::Rst).await?;
+    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.saetgil.test", DpiMode::Rst).await?;
     let (blackhole_port, blackhole_splits, _blackhole_task) =
-        start_mock_dpi_server("blackhole.freedns.test", DpiMode::Blackhole).await?;
+        start_mock_dpi_server("blackhole.saetgil.test", DpiMode::Blackhole).await?;
     let (slow_port, slow_arrivals, _slow_task) = start_slow_origin_server().await?;
     let (stale_port, stale_splits, _stale_task) =
-        start_mock_dpi_server("stale.freedns.test", DpiMode::RstIdleClose).await?;
+        start_mock_dpi_server("stale.saetgil.test", DpiMode::RstIdleClose).await?;
     let (post_sh_port, _post_sh_task) = start_post_server_hello_rst_server().await?;
     let (ip_block_port, _ip_block_tasks) = start_rst_v4_echo_v6_pair().await?;
-    let (warn_port, warn_splits, _warn_tasks) = start_warning_v4_dpi_v6_pair("warn.freedns.test").await?;
+    let (warn_port, warn_splits, _warn_tasks) = start_warning_v4_dpi_v6_pair("warn.saetgil.test").await?;
     // Nothing listens on refused_port on either loopback; the mock exit dials the [::1] echo.
     let refused_port = free_port_on_both_loopbacks()?;
     // A local address whose connect only times out: what an IP-level block looks like.
@@ -1322,65 +1322,65 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("0")
         .arg("--test-allow-loopback-dest")
         .arg("--test-resolve")
-        .arg("he.freedns.test=::1,127.0.0.1")
+        .arg("he.saetgil.test=::1,127.0.0.1")
         .arg("--test-resolve")
-        .arg("poison.freedns.test=10.255.255.1")
+        .arg("poison.saetgil.test=10.255.255.1")
         .arg("--test-doh-resolve")
-        .arg("poison.freedns.test=127.0.0.1")
+        .arg("poison.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("sni-block.freedns.test=127.0.0.1")
+        .arg("sni-block.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("sni-block.freedns.test=127.0.0.1")
+        .arg("sni-block.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("post-sh.freedns.test=127.0.0.1")
+        .arg("post-sh.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("post-sh.freedns.test=127.0.0.1")
+        .arg("post-sh.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("blackhole.freedns.test=127.0.0.1")
+        .arg("blackhole.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("blackhole.freedns.test=127.0.0.1")
+        .arg("blackhole.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("slow.freedns.test=127.0.0.1")
+        .arg("slow.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("slow.freedns.test=127.0.0.1")
+        .arg("slow.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("ip-block.freedns.test=127.0.0.1")
+        .arg("ip-block.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("ip-block.freedns.test=::1")
+        .arg("ip-block.saetgil.test=::1")
         .arg("--test-resolve")
-        .arg("stale.freedns.test=127.0.0.1")
+        .arg("stale.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("stale.freedns.test=127.0.0.1")
+        .arg("stale.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("adblock.freedns.test=0.0.0.0,::")
+        .arg("adblock.saetgil.test=0.0.0.0,::")
         .arg("--test-doh-resolve")
-        .arg("adblock.freedns.test=127.0.0.1")
+        .arg("adblock.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("warn.freedns.test=127.0.0.1")
+        .arg("warn.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("warn.freedns.test=::1")
+        .arg("warn.saetgil.test=::1")
         .arg("--sinkhole-ip")
         .arg("127.0.0.9")
         .arg("--test-resolve")
-        .arg("sinkhttp.freedns.test=127.0.0.9")
+        .arg("sinkhttp.saetgil.test=127.0.0.9")
         .arg("--test-doh-resolve")
-        .arg("sinkhttp.freedns.test=127.0.0.1")
+        .arg("sinkhttp.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("refused.freedns.test=127.0.0.1")
+        .arg("refused.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("refused.freedns.test=::1")
+        .arg("refused.saetgil.test=::1")
         .arg("--test-resolve")
-        .arg("mixed6.freedns.test=::,127.0.0.1")
+        .arg("mixed6.saetgil.test=::,127.0.0.1")
         .arg("--test-resolve")
-        .arg("mixedpriv.freedns.test=10.255.255.1,127.0.0.1")
+        .arg("mixedpriv.saetgil.test=10.255.255.1,127.0.0.1")
         .arg("--test-resolve")
-        .arg("blocked.freedns.test=127.0.0.1")
+        .arg("blocked.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("always.freedns.test=127.0.0.1")
+        .arg("always.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("clean.freedns.test=127.0.0.1");
+        .arg("clean.saetgil.test=127.0.0.1");
     if let Some(d) = &silent_dest {
-        cmd.arg("--test-resolve").arg(format!("ipblock.freedns.test={}", d.ip));
+        cmd.arg("--test-resolve").arg(format!("ipblock.saetgil.test={}", d.ip));
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -1391,7 +1391,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let res: Result<(), Box<dyn std::error::Error>> = async {
         // Test 1: Happy Eyeballs 0 false positives (::1 fails, 127.0.0.1 succeeds)
         let mut s_he = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_he = format!("CONNECT he.freedns.test:{echo_port} HTTP/1.1\r\nHost: he.freedns.test:{echo_port}\r\n\r\n");
+        let req_he = format!("CONNECT he.saetgil.test:{echo_port} HTTP/1.1\r\nHost: he.saetgil.test:{echo_port}\r\n\r\n");
         s_he.write_all(req_he.as_bytes()).await?;
         let mut hbuf = [0u8; 256];
         let hn = s_he.read(&mut hbuf).await?;
@@ -1408,7 +1408,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
 
         // Test 2: Rule 1 DNS poisoning -> DoH recovery
         let mut s_p = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_p = format!("CONNECT poison.freedns.test:{echo_port} HTTP/1.1\r\nHost: poison.freedns.test:{echo_port}\r\n\r\n");
+        let req_p = format!("CONNECT poison.saetgil.test:{echo_port} HTTP/1.1\r\nHost: poison.saetgil.test:{echo_port}\r\n\r\n");
         s_p.write_all(req_p.as_bytes()).await?;
         let pn = s_p.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..pn]).starts_with("HTTP/1.1 200"));
@@ -1426,12 +1426,12 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         for run_idx in 1..=2 {
             let before = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
             let mut s_dpi = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-            let req_dpi = format!("CONNECT sni-block.freedns.test:{dpi_port} HTTP/1.1\r\nHost: sni-block.freedns.test:{dpi_port}\r\n\r\n");
+            let req_dpi = format!("CONNECT sni-block.saetgil.test:{dpi_port} HTTP/1.1\r\nHost: sni-block.saetgil.test:{dpi_port}\r\n\r\n");
             s_dpi.write_all(req_dpi.as_bytes()).await?;
             let dn = s_dpi.read(&mut hbuf).await?;
             assert!(String::from_utf8_lossy(&hbuf[..dn]).starts_with("HTTP/1.1 200"));
 
-            let pq_ch = build_pq_client_hello("sni-block.freedns.test", false);
+            let pq_ch = build_pq_client_hello("sni-block.saetgil.test", false);
             assert!(pq_ch.len() > 1800);
             s_dpi.write_all(&pq_ch).await?;
 
@@ -1460,11 +1460,11 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // Test 3b: split fails on the same IP (IP-level block) -> DoH new IP recovers
         let before_3b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_ip = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_ip = format!("CONNECT ip-block.freedns.test:{ip_block_port} HTTP/1.1\r\nHost: ip-block.freedns.test:{ip_block_port}\r\n\r\n");
+        let req_ip = format!("CONNECT ip-block.saetgil.test:{ip_block_port} HTTP/1.1\r\nHost: ip-block.saetgil.test:{ip_block_port}\r\n\r\n");
         s_ip.write_all(req_ip.as_bytes()).await?;
         let ipn = s_ip.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..ipn]).starts_with("HTTP/1.1 200"));
-        let ch_ip = build_pq_client_hello("ip-block.freedns.test", false);
+        let ch_ip = build_pq_client_hello("ip-block.saetgil.test", false);
         s_ip.write_all(&ch_ip).await?;
         let mut echo_head = [0u8; 3];
         tokio::time::timeout(Duration::from_secs(5), s_ip.read_exact(&mut echo_head)).await??;
@@ -1480,10 +1480,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // Test 4: 0-RTT early_data (0x002a) exclusion
         let m_before_0rtt = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_0rtt = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_0rtt = format!("CONNECT sni-block.freedns.test:{dpi_port} HTTP/1.1\r\nHost: sni-block.freedns.test:{dpi_port}\r\n\r\n");
+        let req_0rtt = format!("CONNECT sni-block.saetgil.test:{dpi_port} HTTP/1.1\r\nHost: sni-block.saetgil.test:{dpi_port}\r\n\r\n");
         s_0rtt.write_all(req_0rtt.as_bytes()).await?;
         let _ = s_0rtt.read(&mut hbuf).await?;
-        let pq_0rtt = build_pq_client_hello("sni-block.freedns.test", true);
+        let pq_0rtt = build_pq_client_hello("sni-block.saetgil.test", true);
         s_0rtt.write_all(&pq_0rtt).await?;
         let mut zbuf = [0u8; 64];
         let zres = s_0rtt.read(&mut zbuf).await;
@@ -1496,10 +1496,10 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // Test 5: Post-ServerHello RST exclusion
         let m_before_post = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_post = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_post = format!("CONNECT post-sh.freedns.test:{post_sh_port} HTTP/1.1\r\nHost: post-sh.freedns.test:{post_sh_port}\r\n\r\n");
+        let req_post = format!("CONNECT post-sh.saetgil.test:{post_sh_port} HTTP/1.1\r\nHost: post-sh.saetgil.test:{post_sh_port}\r\n\r\n");
         s_post.write_all(req_post.as_bytes()).await?;
         let _ = s_post.read(&mut hbuf).await?;
-        let pq_post = build_pq_client_hello("post-sh.freedns.test", false);
+        let pq_post = build_pq_client_hello("post-sh.saetgil.test", false);
         s_post.write_all(&pq_post).await?;
         let mut shbuf = [0u8; 64];
         let shn = s_post.read(&mut shbuf).await?;
@@ -1517,11 +1517,11 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let before_bh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let t_bh = Instant::now();
         let mut s_bh = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_bh = format!("CONNECT blackhole.freedns.test:{blackhole_port} HTTP/1.1\r\nHost: blackhole.freedns.test:{blackhole_port}\r\n\r\n");
+        let req_bh = format!("CONNECT blackhole.saetgil.test:{blackhole_port} HTTP/1.1\r\nHost: blackhole.saetgil.test:{blackhole_port}\r\n\r\n");
         s_bh.write_all(req_bh.as_bytes()).await?;
         let bhn = s_bh.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..bhn]).starts_with("HTTP/1.1 200"));
-        s_bh.write_all(&build_pq_client_hello("blackhole.freedns.test", false)).await?;
+        s_bh.write_all(&build_pq_client_hello("blackhole.saetgil.test", false)).await?;
         let mut bh_resp = [0u8; 64];
         let bh_rn = tokio::time::timeout(Duration::from_secs(8), s_bh.read(&mut bh_resp)).await??;
         let bh_elapsed = t_bh.elapsed();
@@ -1543,11 +1543,11 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let before_slow = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let t_slow = Instant::now();
         let mut s_slow = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_slow = format!("CONNECT slow.freedns.test:{slow_port} HTTP/1.1\r\nHost: slow.freedns.test:{slow_port}\r\n\r\n");
+        let req_slow = format!("CONNECT slow.saetgil.test:{slow_port} HTTP/1.1\r\nHost: slow.saetgil.test:{slow_port}\r\n\r\n");
         s_slow.write_all(req_slow.as_bytes()).await?;
         let slown = s_slow.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..slown]).starts_with("HTTP/1.1 200"));
-        s_slow.write_all(&build_pq_client_hello("slow.freedns.test", false)).await?;
+        s_slow.write_all(&build_pq_client_hello("slow.saetgil.test", false)).await?;
         let mut slow_resp = [0u8; 9];
         tokio::time::timeout(Duration::from_secs(10), s_slow.read_exact(&mut slow_resp)).await??;
         let slow_elapsed = t_slow.elapsed();
@@ -1570,11 +1570,11 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // Second CONNECT: the host was never learned as split, so the first connection must
         // carry the unsplit ClientHello (the race split only comes later).
         let mut s_slow2 = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_slow2 = format!("CONNECT slow.freedns.test:{slow_port} HTTP/1.1\r\nHost: slow.freedns.test:{slow_port}\r\n\r\n");
+        let req_slow2 = format!("CONNECT slow.saetgil.test:{slow_port} HTTP/1.1\r\nHost: slow.saetgil.test:{slow_port}\r\n\r\n");
         s_slow2.write_all(req_slow2.as_bytes()).await?;
         let slown2 = s_slow2.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..slown2]).starts_with("HTTP/1.1 200"));
-        s_slow2.write_all(&build_pq_client_hello("slow.freedns.test", false)).await?;
+        s_slow2.write_all(&build_pq_client_hello("slow.saetgil.test", false)).await?;
         let arrivals_deadline = Instant::now() + Duration::from_secs(3);
         while slow_arrivals.lock().await.len() < 3 && Instant::now() < arrivals_deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1591,11 +1591,11 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
 
         // Test 8: known split host behind a stale preconnect. Learn the host first, then open a
         // tunnel and stay idle past the server's idle close before sending the ClientHello.
-        let ch_stale = build_pq_client_hello("stale.freedns.test", false);
+        let ch_stale = build_pq_client_hello("stale.saetgil.test", false);
         let before_stale = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         for idle in [Duration::ZERO, Duration::from_millis(800)] {
             let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-            let req = format!("CONNECT stale.freedns.test:{stale_port} HTTP/1.1\r\nHost: stale.freedns.test:{stale_port}\r\n\r\n");
+            let req = format!("CONNECT stale.saetgil.test:{stale_port} HTTP/1.1\r\nHost: stale.saetgil.test:{stale_port}\r\n\r\n");
             s.write_all(req.as_bytes()).await?;
             let n = s.read(&mut hbuf).await?;
             assert!(String::from_utf8_lossy(&hbuf[..n]).starts_with("HTTP/1.1 200"));
@@ -1619,8 +1619,8 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // Test 9: a 0.0.0.0/:: answer is the user's DNS blocklist -> 403 without a DoH bypass
         let before_ab = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         for req_ab in [
-            format!("CONNECT adblock.freedns.test:{echo_port} HTTP/1.1\r\nHost: adblock.freedns.test:{echo_port}\r\n\r\n"),
-            format!("GET http://adblock.freedns.test:{echo_port}/ HTTP/1.1\r\nHost: adblock.freedns.test:{echo_port}\r\n\r\n"),
+            format!("CONNECT adblock.saetgil.test:{echo_port} HTTP/1.1\r\nHost: adblock.saetgil.test:{echo_port}\r\n\r\n"),
+            format!("GET http://adblock.saetgil.test:{echo_port}/ HTTP/1.1\r\nHost: adblock.saetgil.test:{echo_port}\r\n\r\n"),
         ] {
             let mut s_ab = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
             s_ab.write_all(req_ab.as_bytes()).await?;
@@ -1639,11 +1639,11 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // the DoH address must get the split ClientHello, or the DPI resets it again.
         let before_warn = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_warn = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_warn = format!("CONNECT warn.freedns.test:{warn_port} HTTP/1.1\r\nHost: warn.freedns.test:{warn_port}\r\n\r\n");
+        let req_warn = format!("CONNECT warn.saetgil.test:{warn_port} HTTP/1.1\r\nHost: warn.saetgil.test:{warn_port}\r\n\r\n");
         s_warn.write_all(req_warn.as_bytes()).await?;
         let wn = s_warn.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..wn]).starts_with("HTTP/1.1 200"));
-        s_warn.write_all(&build_pq_client_hello("warn.freedns.test", false)).await?;
+        s_warn.write_all(&build_pq_client_hello("warn.saetgil.test", false)).await?;
         let mut warn_resp = [0u8; 64];
         let warn_rn = tokio::time::timeout(Duration::from_secs(8), s_warn.read(&mut warn_resp)).await??;
         assert!(warn_resp[..warn_rn].windows(8).any(|w| w == b"OK-SPLIT"), "DoH origin behind SNI DPI must get the split form");
@@ -1657,7 +1657,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // Test 11: plain HTTP honours configured sinkhole IPs (DoH retry instead of the sinkhole)
         let before_sh = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_sh = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_sh = format!("GET http://sinkhttp.freedns.test:{echo_port}/ HTTP/1.1\r\nHost: sinkhttp.freedns.test:{echo_port}\r\n\r\n");
+        let req_sh = format!("GET http://sinkhttp.saetgil.test:{echo_port}/ HTTP/1.1\r\nHost: sinkhttp.saetgil.test:{echo_port}\r\n\r\n");
         s_sh.write_all(req_sh.as_bytes()).await?;
         let shn = tokio::time::timeout(Duration::from_secs(5), s_sh.read(&mut hbuf)).await??;
         assert!(
@@ -1677,7 +1677,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         // (a) blocked name: warning 302 -> local 307 to the same host over HTTPS, query preserved
         let mut s_wd = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         let req_wd = format!(
-            "GET http://blocked.freedns.test:{http_port}/p?q=1 HTTP/1.1\r\nHost: blocked.freedns.test:{http_port}\r\n\r\n"
+            "GET http://blocked.saetgil.test:{http_port}/p?q=1 HTTP/1.1\r\nHost: blocked.saetgil.test:{http_port}\r\n\r\n"
         );
         s_wd.write_all(req_wd.as_bytes()).await?;
         let resp_wd = read_full_http_response(&mut s_wd).await?;
@@ -1689,7 +1689,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
             "warning injection must become a 307: {text_wd:?}"
         );
         assert!(
-            lower_wd.contains("location: https://blocked.freedns.test/p?q=1"),
+            lower_wd.contains("location: https://blocked.saetgil.test/p?q=1"),
             "upgrade must keep host and path/query without the port: {text_wd:?}"
         );
         assert!(lower_wd.contains("cache-control: no-store"), "no-store required: {text_wd:?}");
@@ -1697,7 +1697,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         {
             let hosts = http_hosts.lock().await;
             assert_eq!(hosts.len(), 1, "upgrade must not retry the upstream: {hosts:?}");
-            assert_eq!(hosts[0], format!("blocked.freedns.test:{http_port}"));
+            assert_eq!(hosts[0], format!("blocked.saetgil.test:{http_port}"));
         }
         let after_wd = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_wd.http_https_upgrade - before_wd.http_https_upgrade, 1);
@@ -1706,7 +1706,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let before_b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_b = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         let req_b = format!(
-            "GET http://always.freedns.test:{http_port}/ HTTP/1.1\r\nHost: always.freedns.test:{http_port}\r\n\r\n"
+            "GET http://always.saetgil.test:{http_port}/ HTTP/1.1\r\nHost: always.saetgil.test:{http_port}\r\n\r\n"
         );
         s_b.write_all(req_b.as_bytes()).await?;
         let resp_b = read_full_http_response(&mut s_b).await?;
@@ -1718,13 +1718,13 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
             "kcopa warning must become a 307: {text_b:?}"
         );
         assert!(
-            lower_b.contains("location: https://always.freedns.test/"),
+            lower_b.contains("location: https://always.saetgil.test/"),
             "upgrade must target the requested host: {text_b:?}"
         );
         {
             let hosts = http_hosts.lock().await;
             assert_eq!(hosts.len(), 2, "kcopa warning must not be retried: {hosts:?}");
-            assert_eq!(hosts[1], format!("always.freedns.test:{http_port}"));
+            assert_eq!(hosts[1], format!("always.saetgil.test:{http_port}"));
         }
         let after_b = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_b.http_https_upgrade - before_b.http_https_upgrade, 1);
@@ -1733,7 +1733,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let before_c = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_c = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         let req_c = format!(
-            "GET http://clean.freedns.test:{http_port}/ HTTP/1.1\r\nHost: clean.freedns.test:{http_port}\r\n\r\n"
+            "GET http://clean.saetgil.test:{http_port}/ HTTP/1.1\r\nHost: clean.saetgil.test:{http_port}\r\n\r\n"
         );
         s_c.write_all(req_c.as_bytes()).await?;
         let resp_c = read_full_http_response(&mut s_c).await?;
@@ -1746,7 +1746,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         {
             let hosts = http_hosts.lock().await;
             assert_eq!(hosts.len(), 3, "non-warning response must not upgrade: {hosts:?}");
-            assert_eq!(hosts[2], format!("clean.freedns.test:{http_port}"));
+            assert_eq!(hosts[2], format!("clean.saetgil.test:{http_port}"));
         }
         let after_c = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_c.http_https_upgrade, before_c.http_https_upgrade);
@@ -1755,7 +1755,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let before_d = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_d = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
         let req_d = format!(
-            "POST http://blocked.freedns.test:{http_port}/ HTTP/1.1\r\nHost: blocked.freedns.test:{http_port}\r\nContent-Length: 0\r\n\r\n"
+            "POST http://blocked.saetgil.test:{http_port}/ HTTP/1.1\r\nHost: blocked.saetgil.test:{http_port}\r\nContent-Length: 0\r\n\r\n"
         );
         s_d.write_all(req_d.as_bytes()).await?;
         let resp_d = read_full_http_response(&mut s_d).await?;
@@ -1771,7 +1771,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         {
             let hosts = http_hosts.lock().await;
             assert_eq!(hosts.len(), 4, "POST must be forwarded exactly once: {hosts:?}");
-            assert_eq!(hosts[3], format!("blocked.freedns.test:{http_port}"));
+            assert_eq!(hosts[3], format!("blocked.saetgil.test:{http_port}"));
         }
         let after_d = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         assert_eq!(after_d.http_https_upgrade, before_d.http_https_upgrade);
@@ -1793,7 +1793,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert!(set.ok, "set_config failed: {:?}", set.message);
         let before_rf = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
         let mut s_rf = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_rf = format!("CONNECT refused.freedns.test:{refused_port} HTTP/1.1\r\nHost: refused.freedns.test:{refused_port}\r\n\r\n");
+        let req_rf = format!("CONNECT refused.saetgil.test:{refused_port} HTTP/1.1\r\nHost: refused.saetgil.test:{refused_port}\r\n\r\n");
         s_rf.write_all(req_rf.as_bytes()).await?;
         let rfn = tokio::time::timeout(Duration::from_secs(5), s_rf.read(&mut hbuf)).await??;
         assert!(String::from_utf8_lossy(&hbuf[..rfn]).starts_with("HTTP/1.1 200"));
@@ -1816,7 +1816,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
 
         // Test 13: a stray `::` (IPv6 suppression) or private record next to a usable address is
         // filtered, not treated as poisoning (DoH would return the same set and end in a 502).
-        for mixed in ["mixed6.freedns.test", "mixedpriv.freedns.test"] {
+        for mixed in ["mixed6.saetgil.test", "mixedpriv.saetgil.test"] {
             let before_mx = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
             let mut s_mx = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
             let req_mx = format!("CONNECT {mixed}:{echo_port} HTTP/1.1\r\nHost: {mixed}:{echo_port}\r\n\r\n");
@@ -1839,7 +1839,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         if let Some(silent) = silent_dest.as_ref() {
             let authority = format!("{}:{}", silent.ip, silent.port);
             let req_ip = format!(
-                "CONNECT ipblock.freedns.test:{} HTTP/1.1\r\nHost: ipblock.freedns.test:{}\r\n\r\n",
+                "CONNECT ipblock.saetgil.test:{} HTTP/1.1\r\nHost: ipblock.saetgil.test:{}\r\n\r\n",
                 silent.port, silent.port
             );
             let before_ip = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
@@ -1869,7 +1869,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
                 1,
                 "the mock exit must see the Stage-2 CONNECT"
             );
-            let hf = send_ui_ipc(bin, &t2_dir, &serde_json::json!({ "cmd": "host_failure", "host": "ipblock.freedns.test" }).to_string()).await?;
+            let hf = send_ui_ipc(bin, &t2_dir, &serde_json::json!({ "cmd": "host_failure", "host": "ipblock.saetgil.test" }).to_string()).await?;
             assert!(hf.ok, "host_failure failed: {:?}", hf.message);
             assert!(hf.failure.is_none(), "with an exit configured there is nothing to report");
 
@@ -1930,7 +1930,7 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
             );
             drop(s_502);
             // Off the web ports the memory is kept per host:port, so a side port never marks the site.
-            let blocked_key = format!("ipblock.freedns.test:{}", silent.port);
+            let blocked_key = format!("ipblock.saetgil.test:{}", silent.port);
             let hf_no_exit = send_ui_ipc(bin, &t2_dir, &serde_json::json!({ "cmd": "host_failure", "host": blocked_key }).to_string()).await?;
             assert!(hf_no_exit.ok, "host_failure failed: {:?}", hf_no_exit.message);
             assert_eq!(hf_no_exit.failure.as_ref().map(|f| f.reason.as_str()), Some("ip_block"));
@@ -2345,22 +2345,22 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("43127")
         .arg("--test-allow-loopback-dest")
         .arg("--test-resolve")
-        .arg("sni-hard.freedns.test=127.0.0.1")
+        .arg("sni-hard.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("sni-hard.freedns.test=127.0.0.1")
+        .arg("sni-hard.saetgil.test=127.0.0.1")
         // Stage-2 targets come from DoH first; map them so no real DoH query is made.
         .arg("--test-resolve")
-        .arg("legal451.freedns.test=127.0.0.1")
+        .arg("legal451.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("legal451.freedns.test=127.0.0.1")
+        .arg("legal451.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("legal451b.freedns.test=127.0.0.1")
+        .arg("legal451b.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("legal451b.freedns.test=127.0.0.1")
+        .arg("legal451b.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("legal451c.freedns.test=127.0.0.1")
+        .arg("legal451c.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("legal451c.freedns.test=127.0.0.1")
+        .arg("legal451c.saetgil.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -2390,12 +2390,12 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
 
         // T3-1: Stage-2 IP-literal CONNECT + Basic Auth when Stage-1 split fails
         let mut s_s2 = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_s2 = format!("CONNECT sni-hard.freedns.test:{hard_dpi_port} HTTP/1.1\r\nHost: sni-hard.freedns.test:{hard_dpi_port}\r\n\r\n");
+        let req_s2 = format!("CONNECT sni-hard.saetgil.test:{hard_dpi_port} HTTP/1.1\r\nHost: sni-hard.saetgil.test:{hard_dpi_port}\r\n\r\n");
         s_s2.write_all(req_s2.as_bytes()).await?;
         let mut hbuf = [0u8; 256];
         let hn = s_s2.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..hn]).starts_with("HTTP/1.1 200"));
-        let pq_ch = build_pq_client_hello("sni-hard.freedns.test", false);
+        let pq_ch = build_pq_client_hello("sni-hard.saetgil.test", false);
         s_s2.write_all(&pq_ch).await?;
         let mut rbuf = [0u8; 64];
         let rn = tokio::time::timeout(Duration::from_secs(3), s_s2.read(&mut rbuf)).await??;
@@ -2412,7 +2412,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(m_s2.stage2_ok, 1);
         println!("[PASS] T3-1 Stage-2 IP-literal CONNECT + Basic Auth + 0600 config + test_proxy ({:?})", tp_resp.message);
 
-        // T3-2: freednsd nm stdio framing + 451 direct tunnel kill + TTL expiry exit tunnel kill
+        // T3-2: saetgild nm stdio framing + 451 direct tunnel kill + TTL expiry exit tunnel kill
         let mut nm_child = tokio::process::Command::new(bin)
             .arg("nm")
             .arg("--run-dir")
@@ -2426,9 +2426,9 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let bad_nm = nm_stdio_exchange(&mut nm_in, &mut nm_out, "{\"cmd\":\"enable\"}").await?;
         assert!(!bad_nm.ok, "nm.sock must reject enable");
 
-        // Open direct tunnel for legal451.freedns.test
+        // Open direct tunnel for legal451.saetgil.test
         let mut direct_legal = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_dl = format!("CONNECT legal451.freedns.test:{echo_port} HTTP/1.1\r\nHost: legal451.freedns.test:{echo_port}\r\n\r\n");
+        let req_dl = format!("CONNECT legal451.saetgil.test:{echo_port} HTTP/1.1\r\nHost: legal451.saetgil.test:{echo_port}\r\n\r\n");
         direct_legal.write_all(req_dl.as_bytes()).await?;
         let dln = direct_legal.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..dln]).starts_with("HTTP/1.1 200"));
@@ -2441,7 +2441,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         let ack = nm_stdio_exchange(
             &mut nm_in,
             &mut nm_out,
-            "{\"cmd\":\"register_451\",\"host\":\"legal451.freedns.test\",\"ttl_secs\":2}",
+            "{\"cmd\":\"register_451\",\"host\":\"legal451.saetgil.test\",\"ttl_secs\":2}",
         )
         .await?;
         assert!(ack.ok);
@@ -2449,7 +2449,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
 
         // Open Stage-2 exit tunnel while TTL is active -> verify it stays open until TTL expiry kills it
         let mut exit_legal = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
-        let req_el = format!("CONNECT legal451.freedns.test:{echo_port} HTTP/1.1\r\nHost: legal451.freedns.test:{echo_port}\r\n\r\n");
+        let req_el = format!("CONNECT legal451.saetgil.test:{echo_port} HTTP/1.1\r\nHost: legal451.saetgil.test:{echo_port}\r\n\r\n");
         exit_legal.write_all(req_el.as_bytes()).await?;
         let eln = exit_legal.read(&mut hbuf).await?;
         assert!(String::from_utf8_lossy(&hbuf[..eln]).starts_with("HTTP/1.1 200"));
@@ -2469,8 +2469,8 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
 
         // T3-3: real browser HTTP 451 1x retry + double-451 unregister + POST 0-retry
         let browser_bin = bench_browser_bin();
-        let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
-        let profile_dir = std::env::temp_dir().join(format!("freedns-t3-aside-{}", std::process::id()));
+        let ext_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
+        let profile_dir = std::env::temp_dir().join(format!("saetgil-t3-aside-{}", std::process::id()));
         let _ = fs::remove_dir_all(&profile_dir);
         let nm_dir = profile_dir.join("NativeMessagingHosts");
         fs::create_dir_all(&nm_dir)?;
@@ -2486,13 +2486,13 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         )?;
         fs::set_permissions(&nm_wrapper, fs::Permissions::from_mode(0o755))?;
         let nm_manifest = serde_json::json!({
-            "name": "dev.hyeonm9.freedns",
-            "description": "FreeDNS T3 NM Host",
+            "name": "dev.hyeonm9.saetgil",
+            "description": "Saetgil T3 NM Host",
             "path": nm_wrapper.to_string_lossy(),
             "type": "stdio",
             "allowed_origins": ["chrome-extension://ifilhpkeceknadgajjlnfppdbjpjpdmh/"]
         });
-        fs::write(nm_dir.join("dev.hyeonm9.freedns.json"), serde_json::to_string_pretty(&nm_manifest)?)?;
+        fs::write(nm_dir.join("dev.hyeonm9.saetgil.json"), serde_json::to_string_pretty(&nm_manifest)?)?;
 
         let cdp_port: u16 = 43135;
         let mut aside = Command::new(&browser_bin)
@@ -2500,7 +2500,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg(format!("--load-extension={}", ext_dir.display()))
             .arg(format!("--remote-debugging-port={cdp_port}"))
-            .arg("--host-resolver-rules=MAP legal451.freedns.test 127.0.0.1,MAP legal451b.freedns.test 127.0.0.1,MAP legal451c.freedns.test 127.0.0.1")
+            .arg("--host-resolver-rules=MAP legal451.saetgil.test 127.0.0.1,MAP legal451b.saetgil.test 127.0.0.1,MAP legal451c.saetgil.test 127.0.0.1")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("about:blank")
@@ -2511,7 +2511,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         tokio::time::sleep(Duration::from_millis(2800)).await;
 
         // (a) GET /legal-ok -> 451 -> NM register -> reload bypassCache -> 200 via exit proxy
-        assert!(cdp_open_tab(cdp_port, &format!("http://legal451.freedns.test:{direct_451_port}/legal-ok")).await);
+        assert!(cdp_open_tab(cdp_port, &format!("http://legal451.saetgil.test:{direct_451_port}/legal-ok")).await);
         let dl = Instant::now() + Duration::from_secs(6);
         while Instant::now() < dl {
             if hits451.direct_legal_ok.load(Ordering::Relaxed) >= 1 && hits451.exit_legal_ok.load(Ordering::Relaxed) >= 1 {
@@ -2523,7 +2523,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(hits451.exit_legal_ok.load(Ordering::Relaxed), 1);
 
         // (b) GET /legal-double-451 -> 451 direct -> 451 exit -> unregister_451 -> 0 extra retries
-        assert!(cdp_open_tab(cdp_port, &format!("http://legal451b.freedns.test:{direct_451_port}/legal-double-451")).await);
+        assert!(cdp_open_tab(cdp_port, &format!("http://legal451b.saetgil.test:{direct_451_port}/legal-double-451")).await);
         let dl2 = Instant::now() + Duration::from_secs(6);
         while Instant::now() < dl2 {
             if hits451.direct_double.load(Ordering::Relaxed) >= 1 && hits451.exit_double.load(Ordering::Relaxed) >= 1 {
@@ -2536,7 +2536,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(hits451.exit_double.load(Ordering::Relaxed), 1);
 
         // (c) POST /legal-post -> 451 -> 0 retries
-        assert!(cdp_open_tab(cdp_port, &format!("http://legal451c.freedns.test:{direct_451_port}/post-form")).await);
+        assert!(cdp_open_tab(cdp_port, &format!("http://legal451c.saetgil.test:{direct_451_port}/post-form")).await);
         let dl3 = Instant::now() + Duration::from_secs(5);
         while Instant::now() < dl3 {
             if hits451.direct_post.load(Ordering::Relaxed) >= 1 {
@@ -2586,7 +2586,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
 }
 
 async fn verify_pac_scope_js() -> Result<(), Box<dyn std::error::Error>> {
-    let bg_js = fs::read_to_string("/Volumes/Hyeonssd/Developer/FreeDNS/extension/background.js")?;
+    let bg_js = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension/background.js"))?;
     let start = bg_js
         .find("function buildPacScript(")
         .ok_or("buildPacScript not found in extension/background.js")?;
@@ -2680,7 +2680,7 @@ async fn run_t4_suite(
     let t4_dir = base_dir.join("t4-main");
     fs::create_dir_all(&t4_dir)?;
     let status_port: u16 = 43127;
-    let mut daemon = spawn_daemon(bin, &t4_dir, status_port, Some("bench.freedns.test=127.0.0.1"))?;
+    let mut daemon = spawn_daemon(bin, &t4_dir, status_port, Some("bench.saetgil.test=127.0.0.1"))?;
     let st = wait_for_status(status_port).await?;
 
     let res: Result<(), Box<dyn std::error::Error>> = async {
@@ -2704,10 +2704,10 @@ async fn run_t4_suite(
         let m_after_nb = run_ctl(bin, &t4_dir, "metrics")?.metrics.unwrap();
         assert_eq!(
             m_after_nb.proxy_total_conns, m_before_nb.proxy_total_conns,
-            "non-browser macOS curl traffic must never touch freednsd"
+            "non-browser macOS curl traffic must never touch saetgild"
         );
 
-        // SC-02b Real live HTTPS normal site via freednsd (0 DoH, 0 split, 0 Stage-2)
+        // SC-02b Real live HTTPS normal site via saetgild (0 DoH, 0 split, 0 Stage-2)
         let live_out = Command::new("curl")
             .args([
                 "-sS",
@@ -2722,7 +2722,7 @@ async fn run_t4_suite(
                 "https://example.com",
             ])
             .output()?;
-        assert!(live_out.status.success(), "live curl via freednsd failed");
+        assert!(live_out.status.success(), "live curl via saetgild failed");
         assert_eq!(String::from_utf8_lossy(&live_out.stdout).trim(), "200");
         let m_after_live = run_ctl(bin, &t4_dir, "metrics")?.metrics.unwrap();
         assert!(m_after_live.proxy_total_conns > m_after_nb.proxy_total_conns);
@@ -2741,8 +2741,8 @@ async fn run_t4_suite(
 
         // SC-04a Real-time NM push ON -> OFF -> ON (<3s recovery to new ephemeral port) in the browser
         let browser_bin = bench_browser_bin();
-        let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
-        let profile_dir = std::env::temp_dir().join(format!("freedns-t4-aside-{}", std::process::id()));
+        let ext_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
+        let profile_dir = std::env::temp_dir().join(format!("saetgil-t4-aside-{}", std::process::id()));
         let _ = fs::remove_dir_all(&profile_dir);
         let nm_dir = profile_dir.join("NativeMessagingHosts");
         fs::create_dir_all(&nm_dir)?;
@@ -2757,14 +2757,14 @@ async fn run_t4_suite(
         )?;
         fs::set_permissions(&nm_wrapper, fs::Permissions::from_mode(0o755))?;
         let nm_manifest = serde_json::json!({
-            "name": "dev.hyeonm9.freedns",
-            "description": "FreeDNS T4 NM Host",
+            "name": "dev.hyeonm9.saetgil",
+            "description": "Saetgil T4 NM Host",
             "path": nm_wrapper.to_string_lossy(),
             "type": "stdio",
             "allowed_origins": ["chrome-extension://ifilhpkeceknadgajjlnfppdbjpjpdmh/"]
         });
         fs::write(
-            nm_dir.join("dev.hyeonm9.freedns.json"),
+            nm_dir.join("dev.hyeonm9.saetgil.json"),
             serde_json::to_string_pretty(&nm_manifest)?,
         )?;
 
@@ -2774,7 +2774,7 @@ async fn run_t4_suite(
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg(format!("--load-extension={}", ext_dir.display()))
             .arg(format!("--remote-debugging-port={cdp_port}"))
-            .arg("--host-resolver-rules=MAP bench.freedns.test 127.0.0.1")
+            .arg("--host-resolver-rules=MAP bench.saetgil.test 127.0.0.1")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("about:blank")
@@ -2783,7 +2783,7 @@ async fn run_t4_suite(
             .spawn()?;
 
         tokio::time::sleep(Duration::from_millis(2600)).await;
-        assert!(cdp_open_tab(cdp_port, &format!("http://bench.freedns.test:{origin_port}/e2e")).await);
+        assert!(cdp_open_tab(cdp_port, &format!("http://bench.saetgil.test:{origin_port}/e2e")).await);
 
         let dl_on1 = Instant::now() + Duration::from_secs(6);
         let mut on1_ok = false;
@@ -2794,7 +2794,7 @@ async fn run_t4_suite(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(on1_ok, "browser initial ON via NM did not route through freednsd");
+        assert!(on1_ok, "browser initial ON via NM did not route through saetgild");
 
         // Disable -> must fail open to DIRECT (<1.5s)
         let dis = run_ctl(bin, &t4_dir, "disable")?;
@@ -3304,9 +3304,9 @@ async fn run_t5_suite(
 
         // A2: Real browser Navigation Timing on Real WAN (https://example.com/, n=20 interleaved)
         let browser_bin = bench_browser_bin();
-        let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
-        let prof_off = std::env::temp_dir().join(format!("freedns-t5-aside-off-{}", std::process::id()));
-        let prof_on = std::env::temp_dir().join(format!("freedns-t5-aside-on-{}", std::process::id()));
+        let ext_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
+        let prof_off = std::env::temp_dir().join(format!("saetgil-t5-aside-off-{}", std::process::id()));
+        let prof_on = std::env::temp_dir().join(format!("saetgil-t5-aside-on-{}", std::process::id()));
         let _ = fs::remove_dir_all(&prof_off);
         let _ = fs::remove_dir_all(&prof_on);
         fs::create_dir_all(&prof_off)?;
@@ -3324,14 +3324,14 @@ async fn run_t5_suite(
         )?;
         fs::set_permissions(&nm_wrapper, fs::Permissions::from_mode(0o755))?;
         let nm_manifest = serde_json::json!({
-            "name": "dev.hyeonm9.freedns",
-            "description": "FreeDNS T5 NM Host",
+            "name": "dev.hyeonm9.saetgil",
+            "description": "Saetgil T5 NM Host",
             "path": nm_wrapper.to_string_lossy(),
             "type": "stdio",
             "allowed_origins": ["chrome-extension://ifilhpkeceknadgajjlnfppdbjpjpdmh/"]
         });
         fs::write(
-            nm_dir.join("dev.hyeonm9.freedns.json"),
+            nm_dir.join("dev.hyeonm9.saetgil.json"),
             serde_json::to_string_pretty(&nm_manifest)?,
         )?;
 
@@ -3372,7 +3372,7 @@ async fn run_t5_suite(
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        assert!(ext_ok, "browser ON profile did not connect to FreeDNS NM within 6s");
+        assert!(ext_ok, "browser ON profile did not connect to Saetgil NM within 6s");
 
         let conns_before_a2 = run_ctl(bin, &t5_perf_dir, "metrics")?.metrics.unwrap().proxy_total_conns;
         let a2_res: Result<(), Box<dyn std::error::Error>> = async {
@@ -3448,7 +3448,7 @@ async fn run_t5_suite(
         println!("Browser ON proxied TCP CONNECT tunnels opened: {a2_new_conns} (H2 multiplexed)");
         assert!(
             m_a2.proxy_total_conns > conns_before_a2,
-            "browser ON requests must traverse freednsd (before={}, after={})",
+            "browser ON requests must traverse saetgild (before={}, after={})",
             conns_before_a2,
             m_a2.proxy_total_conns
         );
@@ -3554,7 +3554,7 @@ async fn run_t5_suite(
     fs::create_dir_all(&sc07_dir)?;
     let sc07_cfg_path = sc07_dir.join("config.json");
 
-    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.freedns.test", DpiMode::Rst).await?;
+    let (dpi_port, dpi_splits, _dpi_task) = start_mock_dpi_server("sni-block.saetgil.test", DpiMode::Rst).await?;
     let (hard_dpi_port, _hard_task) = start_always_rst_server().await?;
     let (exit_sh_port, _exit_sh_task) = start_exit_server_hello_server().await?;
     let (direct_451_port, exit_451_port, hits451, _h451) = start_451_origin_pair().await?;
@@ -3581,31 +3581,31 @@ async fn run_t5_suite(
         .arg(status_port.to_string())
         .arg("--test-allow-loopback-dest")
         .arg("--test-resolve")
-        .arg("poison.freedns.test=10.255.255.1")
+        .arg("poison.saetgil.test=10.255.255.1")
         .arg("--test-doh-resolve")
-        .arg("poison.freedns.test=127.0.0.1")
+        .arg("poison.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("sni-block.freedns.test=127.0.0.1")
+        .arg("sni-block.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("sni-block.freedns.test=127.0.0.1")
+        .arg("sni-block.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("refused.freedns.test=127.0.0.1")
+        .arg("refused.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("refused.freedns.test=127.0.0.1")
+        .arg("refused.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("sni-hard.freedns.test=127.0.0.1")
+        .arg("sni-hard.saetgil.test=127.0.0.1")
         .arg("--test-doh-resolve")
-        .arg("sni-hard.freedns.test=127.0.0.1")
+        .arg("sni-hard.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("legal451-1.freedns.test=127.0.0.1")
+        .arg("legal451-1.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("legal451-2.freedns.test=127.0.0.1")
+        .arg("legal451-2.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("legal451-3.freedns.test=127.0.0.1")
+        .arg("legal451-3.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("legal451-4.freedns.test=127.0.0.1")
+        .arg("legal451-4.saetgil.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("legal451-5.freedns.test=127.0.0.1")
+        .arg("legal451-5.saetgil.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut sc07_daemon = cmd.spawn()?;
@@ -3638,7 +3638,7 @@ async fn run_t5_suite(
         for _ in 0..10 {
             let t0 = Instant::now();
             let mut s = TcpStream::connect(("127.0.0.1", p07)).await?;
-            let req = format!("CONNECT poison.freedns.test:{echo_port} HTTP/1.1\r\nHost: poison.freedns.test:{echo_port}\r\n\r\n");
+            let req = format!("CONNECT poison.saetgil.test:{echo_port} HTTP/1.1\r\nHost: poison.saetgil.test:{echo_port}\r\n\r\n");
             s.write_all(req.as_bytes()).await?;
             let mut hbuf = [0u8; 256];
             let hn = s.read(&mut hbuf).await?;
@@ -3656,13 +3656,13 @@ async fn run_t5_suite(
         assert_eq!(m_after_b1.doh_recover_ok - m_before.doh_recover_ok, 10);
 
         // Bucket 2: LOCAL_SPLIT (n=10)
-        let pq_sni = build_pq_client_hello("sni-block.freedns.test", false);
+        let pq_sni = build_pq_client_hello("sni-block.saetgil.test", false);
         let mut b2_ms = Vec::with_capacity(10);
         let mut b2_ok = 0usize;
         for _ in 0..10 {
             let t0 = Instant::now();
             let mut s = TcpStream::connect(("127.0.0.1", p07)).await?;
-            let req = format!("CONNECT sni-block.freedns.test:{dpi_port} HTTP/1.1\r\nHost: sni-block.freedns.test:{dpi_port}\r\n\r\n");
+            let req = format!("CONNECT sni-block.saetgil.test:{dpi_port} HTTP/1.1\r\nHost: sni-block.saetgil.test:{dpi_port}\r\n\r\n");
             s.write_all(req.as_bytes()).await?;
             let mut hbuf = [0u8; 256];
             let hn = s.read(&mut hbuf).await?;
@@ -3688,7 +3688,7 @@ async fn run_t5_suite(
         for _ in 0..10 {
             let t0 = Instant::now();
             let mut s = TcpStream::connect(("127.0.0.1", p07)).await?;
-            let req = format!("CONNECT refused.freedns.test:{closed_port} HTTP/1.1\r\nHost: refused.freedns.test:{closed_port}\r\n\r\n");
+            let req = format!("CONNECT refused.saetgil.test:{closed_port} HTTP/1.1\r\nHost: refused.saetgil.test:{closed_port}\r\n\r\n");
             s.write_all(req.as_bytes()).await?;
             let mut hbuf = [0u8; 256];
             let hn = s.read(&mut hbuf).await?;
@@ -3707,13 +3707,13 @@ async fn run_t5_suite(
         assert_eq!(m_after_b3.stage2_ok - m_after_b2.stage2_ok, 10);
 
         // Bucket 4: STAGE2_TLS_RST (n=10)
-        let pq_hard = build_pq_client_hello("sni-hard.freedns.test", false);
+        let pq_hard = build_pq_client_hello("sni-hard.saetgil.test", false);
         let mut b4_ms = Vec::with_capacity(10);
         let mut b4_ok = 0usize;
         for _ in 0..10 {
             let t0 = Instant::now();
             let mut s = TcpStream::connect(("127.0.0.1", p07)).await?;
-            let req = format!("CONNECT sni-hard.freedns.test:{hard_dpi_port} HTTP/1.1\r\nHost: sni-hard.freedns.test:{hard_dpi_port}\r\n\r\n");
+            let req = format!("CONNECT sni-hard.saetgil.test:{hard_dpi_port} HTTP/1.1\r\nHost: sni-hard.saetgil.test:{hard_dpi_port}\r\n\r\n");
             s.write_all(req.as_bytes()).await?;
             let mut hbuf = [0u8; 256];
             let hn = s.read(&mut hbuf).await?;
@@ -3735,8 +3735,8 @@ async fn run_t5_suite(
 
         // Bucket 5: HTTP_451 in the real browser (n=5 distinct hostnames)
         let browser_bin = bench_browser_bin();
-        let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
-        let prof_451 = std::env::temp_dir().join(format!("freedns-t5-451-{}", std::process::id()));
+        let ext_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extension");
+        let prof_451 = std::env::temp_dir().join(format!("saetgil-t5-451-{}", std::process::id()));
         let _ = fs::remove_dir_all(&prof_451);
         let nm_dir = prof_451.join("NativeMessagingHosts");
         fs::create_dir_all(&nm_dir)?;
@@ -3752,19 +3752,19 @@ async fn run_t5_suite(
         )?;
         fs::set_permissions(&nm_wrapper, fs::Permissions::from_mode(0o755))?;
         let nm_manifest = serde_json::json!({
-            "name": "dev.hyeonm9.freedns",
-            "description": "FreeDNS T5 451 NM Host",
+            "name": "dev.hyeonm9.saetgil",
+            "description": "Saetgil T5 451 NM Host",
             "path": nm_wrapper.to_string_lossy(),
             "type": "stdio",
             "allowed_origins": ["chrome-extension://ifilhpkeceknadgajjlnfppdbjpjpdmh/"]
         });
         fs::write(
-            nm_dir.join("dev.hyeonm9.freedns.json"),
+            nm_dir.join("dev.hyeonm9.saetgil.json"),
             serde_json::to_string_pretty(&nm_manifest)?,
         )?;
 
         let cdp_451: u16 = 43139;
-        let rules = "MAP legal451-1.freedns.test 127.0.0.1,MAP legal451-2.freedns.test 127.0.0.1,MAP legal451-3.freedns.test 127.0.0.1,MAP legal451-4.freedns.test 127.0.0.1,MAP legal451-5.freedns.test 127.0.0.1";
+        let rules = "MAP legal451-1.saetgil.test 127.0.0.1,MAP legal451-2.saetgil.test 127.0.0.1,MAP legal451-3.saetgil.test 127.0.0.1,MAP legal451-4.saetgil.test 127.0.0.1,MAP legal451-5.saetgil.test 127.0.0.1";
         let mut aside_451 = Command::new(&browser_bin)
             .arg("--headless=new")
             .arg(format!("--user-data-dir={}", prof_451.display()))
@@ -3787,7 +3787,7 @@ async fn run_t5_suite(
                 let t0 = Instant::now();
                 let (tid, _ws) = cdp_new_tab_info(
                     cdp_451,
-                    &format!("http://legal451-{k}.freedns.test:{direct_451_port}/legal-ok"),
+                    &format!("http://legal451-{k}.saetgil.test:{direct_451_port}/legal-ok"),
                 )
                 .await?;
                 let dl = Instant::now() + Duration::from_secs(6);
@@ -3907,7 +3907,7 @@ async fn read_connect_head(s: &mut TcpStream) -> io::Result<()> {
 
 fn perf_connect_request(origin_port: u16) -> String {
     format!(
-        "CONNECT perf.freedns.test:{origin_port} HTTP/1.1\r\nHost: perf.freedns.test:{origin_port}\r\n\r\n"
+        "CONNECT perf.saetgil.test:{origin_port} HTTP/1.1\r\nHost: perf.saetgil.test:{origin_port}\r\n\r\n"
     )
 }
 
@@ -4032,7 +4032,7 @@ async fn run_perf_connect(bin: &Path, base_dir: &Path) -> Result<(), Box<dyn std
         .arg("0")
         .arg("--test-allow-loopback-dest")
         .arg("--test-resolve")
-        .arg("perf.freedns.test=127.0.0.1")
+        .arg("perf.saetgil.test=127.0.0.1")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
@@ -4061,15 +4061,15 @@ async fn run_perf_connect(bin: &Path, base_dir: &Path) -> Result<(), Box<dyn std
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // FREEDNS_BENCH_BIN points the bench at a staged build instead of the installed app.
-    let bin = std::env::var_os("FREEDNS_BENCH_BIN")
+    // SAETGIL_BENCH_BIN points the bench at a staged build instead of the installed app.
+    let bin = std::env::var_os("SAETGIL_BENCH_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Applications/Saetgil.app/Contents/MacOS/freednsd"));
+        .unwrap_or_else(|| PathBuf::from("/Applications/Saetgil.app/Contents/MacOS/saetgild"));
     if !bin.exists() {
         return Err(format!("missing {}; run scripts/build-app.sh first", bin.display()).into());
     }
 
-    let base_dir = std::env::temp_dir().join(format!("freedns-t1-bench-{}", std::process::id()));
+    let base_dir = std::env::temp_dir().join(format!("saetgil-t1-bench-{}", std::process::id()));
     let run_dir = base_dir.join("main");
     fs::create_dir_all(&run_dir)?;
     let status_port: u16 = 43127;
@@ -4112,7 +4112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return t5_res;
     }
 
-    let mut daemon = spawn_daemon(&bin, &run_dir, status_port, Some("bench.freedns.test=127.0.0.1"))?;
+    let mut daemon = spawn_daemon(&bin, &run_dir, status_port, Some("bench.saetgil.test=127.0.0.1"))?;
     let st = wait_for_status(status_port).await?;
 
     let e2e_only = std::env::args().any(|a| a == "--e2e-only");

@@ -150,7 +150,8 @@ pub fn spawn_status_server(
                             "sec-fetch-site" => {
                                 fetch_site_ok = val.eq_ignore_ascii_case("none");
                             }
-                            "x-freedns-challenge" if !val.is_empty() && val.len() <= 128 => {
+                            // Keep x-freedns-challenge temporarily so an un-reloaded pre-1.0 extension keeps authenticating.
+                            "x-saetgil-challenge" | "x-freedns-challenge" if !val.is_empty() && val.len() <= 128 => {
                                 challenge = Some(val.to_string());
                             }
                             _ => {}
@@ -249,7 +250,7 @@ mod tests {
 
         let mut good = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let req_good = format!(
-            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {PINNED_EXTENSION_ORIGIN}\r\nSec-Fetch-Site: none\r\nX-FreeDNS-Challenge: nonce-99\r\nConnection: close\r\n\r\n"
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {PINNED_EXTENSION_ORIGIN}\r\nSec-Fetch-Site: none\r\nX-Saetgil-Challenge: nonce-99\r\nConnection: close\r\n\r\n"
         );
         good.write_all(req_good.as_bytes()).await.unwrap();
         let mut resp_good = String::new();

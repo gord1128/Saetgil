@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_freednsd");
+const BIN: &str = env!("CARGO_BIN_EXE_saetgild");
 const TIMEOUT: Duration = Duration::from_secs(8);
 static SERIAL: Mutex<()> = Mutex::new(());
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -69,7 +69,7 @@ impl Scratch {
             }
         });
         let line = rx.recv_timeout(TIMEOUT).expect("daemon readiness deadline");
-        assert!(line.starts_with("freednsd ready:"), "{line:?}");
+        assert!(line.starts_with("saetgild ready:"), "{line:?}");
         p
     }
 }
@@ -185,7 +185,7 @@ fn native_host_exits_after_its_binary_is_replaced() {
     let home = Scratch::new();
     let mut d = home.daemon(&[]);
     // A private copy stands in for the installed binary that an app update swaps out.
-    let exe = home.0.join("freednsd-copy");
+    let exe = home.0.join("saetgild-copy");
     fs::copy(BIN, &exe).unwrap();
     let mut nm = Process(
         Command::new(&exe)

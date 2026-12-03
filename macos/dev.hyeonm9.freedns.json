@@ -1,9 +1,0 @@
-{
-  "name": "dev.hyeonm9.freedns",
-  "description": "FreeDNS Native Messaging Host",
-  "path": "/Applications/Saetgil.app/Contents/MacOS/freednsd",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://ifilhpkeceknadgajjlnfppdbjpjpdmh/"
-  ]
-}

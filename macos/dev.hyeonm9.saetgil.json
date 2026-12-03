@@ -1,0 +1,9 @@
+{
+  "name": "dev.hyeonm9.saetgil",
+  "description": "Saetgil Native Messaging Host",
+  "path": "/Applications/Saetgil.app/Contents/MacOS/saetgild",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://ifilhpkeceknadgajjlnfppdbjpjpdmh/"
+  ]
+}

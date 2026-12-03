@@ -183,10 +183,10 @@ pub fn spawn_netwatch(
 
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     std::thread::Builder::new()
-        .name("freedns-scdynamicstore".into())
+        .name("saetgil-scdynamicstore".into())
         .spawn(move || unsafe {
             let tx_box = Box::into_raw(Box::new(tx));
-            let name_c = CString::new("dev.hyeonm9.freedns.netwatch").unwrap();
+            let name_c = CString::new("dev.hyeonm9.saetgil.netwatch").unwrap();
             let name_cf = CFStringCreateWithCString(
                 kCFAllocatorDefault,
                 name_c.as_ptr(),

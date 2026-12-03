@@ -1,10 +1,10 @@
 [package]
-name = "freedns-core"
+name = "saetgil-core"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "freednsd"
+name = "saetgild"
 path = "src/main.rs"
 
 [dependencies]

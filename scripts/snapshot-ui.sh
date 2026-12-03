@@ -15,7 +15,7 @@ fi
 screen="$1"
 out_dir="$2"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-app_dir="$root/macos/FreeDNSApp"
+app_dir="$root/macos/SaetgilApp"
 entry="$root/scripts/snapshots/$screen.swift"
 
 if [[ ! -f "$entry" ]]; then

@@ -1,10 +1,10 @@
 [package]
-name = "freedns-bench"
+name = "saetgil-bench"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "freedns-bench"
+name = "saetgil-bench"
 path = "src/main.rs"
 
 [dependencies]

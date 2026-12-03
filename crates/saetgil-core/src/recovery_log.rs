@@ -27,7 +27,7 @@ impl RecoveryLog {
         PathBuf::from(home)
             .join("Library")
             .join("Logs")
-            .join("FreeDNS")
+            .join("Saetgil")
             .join("recovery.log")
     }
 
@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn test_recovery_log_appends_and_rotates_one_generation() {
-        let dir = std::env::temp_dir().join(format!("freedns-reclog-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saetgil-reclog-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("recovery.log");
         let log = RecoveryLog::new(path.clone());
