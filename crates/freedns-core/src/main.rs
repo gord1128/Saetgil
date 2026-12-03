@@ -12,6 +12,7 @@ mod session451;
 mod status;
 mod tls;
 mod watchdog;
+mod wg;
 
 use crate::config::{default_config_path, load_config, save_config};
 use crate::doh::{DohClient, NegativeDnsCache};
