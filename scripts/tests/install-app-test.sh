@@ -234,6 +234,7 @@ exit 0
 EOF
 cat > "$STUB_BIN_5/pgrep" <<EOF
 #!/usr/bin/env bash
+[[ "\${1:-}" == "-a" ]] && shift
 if [[ "\${1:-}" != "-f" ]]; then
   exit 1
 fi
@@ -285,6 +286,7 @@ exit 0
 EOF
 cat > "$STUB_BIN_6/pgrep" <<EOF
 #!/usr/bin/env bash
+[[ "\${1:-}" == "-a" ]] && shift
 if [[ "\${1:-}" == "-f" && "\${2:-}" == ^*/Contents/MacOS/Saetgil'( |$)' ]]; then
   if [[ ! -f "$STUB_STATE_DIR/case6_app_stopped" ]]; then
     echo "33333"
@@ -306,5 +308,34 @@ if PATH="$STUB_BIN_6:$PATH" HOME="$H6" APP_PATH="$APPS6/Saetgil.app" SAETGIL_INS
 fi
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS6/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 6 original bundle lost"
 grep -Fxq "$APPS6/Saetgil.app" "$STUB_STATE_DIR/open.log" || fail "case 6 did not relaunch stopped app"
+
+# ---- Case 7: In-app update: the installer is a child of the app it must stop ----
+# BSD pgrep/pkill skip their own ancestors unless given -a; without it the running app is never
+# found, never stopped, and keeps running the replaced binary.
+H7="$ROOT/home7"
+APPS7="$ROOT/apps7"
+mkdir -p "$H7/Library/Application Support" "$APPS7"
+make_bundle "$APPS7/Saetgil.app" "1.0.0" "ext-v1" 0
+SRC7="$ROOT/src7/Saetgil.app"
+make_bundle "$SRC7" "2.0.0" "ext-v2" 0
+APP7_BIN="$APPS7/Saetgil.app/Contents/MacOS/Saetgil"
+LOG7="$ROOT/case7.log"
+: > "$STUB_STATE_DIR/open.log"
+# perl renames itself to the app's executable path, then runs the installer as its child.
+HOME="$H7" SAETGIL_INSTALL_FULL=1 perl -e '$0 = shift; system(@ARGV); sleep 30' "$APP7_BIN" \
+  bash "$SRC7/Contents/Resources/install-app.sh" --dest "$APPS7/Saetgil.app" --relaunch "$SRC7" \
+  > "$LOG7" 2>&1 &
+APP7_PID=$!
+for _ in $(seq 1 150); do
+  grep -q "Relaunching" "$LOG7" && break
+  sleep 0.1
+done
+grep -q "Relaunching" "$LOG7" || { kill "$APP7_PID" 2>/dev/null || true; fail "case 7 installer did not finish"; }
+if kill -0 "$APP7_PID" 2>/dev/null; then
+  kill "$APP7_PID" 2>/dev/null || true
+  fail "case 7 installer did not stop the app that launched it"
+fi
+wait "$APP7_PID" 2>/dev/null || true
+[[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS7/Saetgil.app/Contents/Info.plist")" == "2.0.0" ]] || fail "case 7 bundle not updated"
 
 echo "All install-app tests passed."

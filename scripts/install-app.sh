@@ -101,9 +101,11 @@ proc_prefix_pattern() {
 }
 
 # Waits up to 5s for no process to match `pgrep <args>`; returns 1 if one is still running.
+# -a everywhere: BSD pgrep/pkill skip their own ancestors, and an in-app update runs this script
+# as a child of the very app it has to stop.
 wait_gone() {
   for _ in $(seq 1 50); do
-    pgrep "$@" >/dev/null || return 0
+    pgrep -a "$@" >/dev/null || return 0
     sleep 0.1
   done
   return 1
@@ -116,7 +118,7 @@ stop_app_at() {
   pat="$(proc_prefix_pattern "$app_bin")"
   osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
   if ! wait_gone -f "$pat"; then
-    pkill -TERM -f "$pat" || true
+    pkill -TERM -a -f "$pat" || true
     wait_gone -f "$pat" || return 1
   fi
   return 0
@@ -131,7 +133,7 @@ stop_daemon_at() {
   # until a kickstart restarts it.
   "$daemon_bin" ctl quit >/dev/null 2>&1 || true
   if ! wait_gone -f "$pat"; then
-    pkill -TERM -f "$pat" || true
+    pkill -TERM -a -f "$pat" || true
     wait_gone -f "$pat" || return 1
   fi
   return 0
@@ -244,10 +246,10 @@ if (( LIVE_INSTALL )); then
   # pre-1.0 Saetgil.app (FreeDNS/freednsd) and legacy FreeDNS.app are handled.
   HAS_LEGACY=0
   if [[ -e "$LEGACY_APP_PATH" ]] \
-    || pgrep -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null \
-    || pgrep -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null \
-    || pgrep -f "$(proc_prefix_pattern "$PRE_V1_DAEMON_BIN daemon")" >/dev/null \
-    || pgrep -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
+    || pgrep -a -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null \
+    || pgrep -a -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null \
+    || pgrep -a -f "$(proc_prefix_pattern "$PRE_V1_DAEMON_BIN daemon")" >/dev/null \
+    || pgrep -a -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
     HAS_LEGACY=1
   fi
   if (( HAS_LEGACY )); then
@@ -258,32 +260,32 @@ if (( LIVE_INSTALL )); then
 
   launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && LAUNCHAGENT_LOADED=1 || true
   launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1 && WATCHDOG_LOADED=1 || true
-  if pgrep -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null; then
+  if pgrep -a -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null; then
     APP_WAS_RUNNING=1
     STATE_MUTATED=1
     stop_app_at "$APP_BIN" "dev.hyeonm9.saetgil" || { echo "Saetgil app did not quit; aborting before install" >&2; exit 1; }
   fi
-  if pgrep -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null; then
+  if pgrep -a -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null; then
     APP_WAS_RUNNING=1
     STATE_MUTATED=1
     stop_app_at "$PRE_V1_APP_BIN" "dev.hyeonm9.freedns" || { echo "Saetgil (FreeDNS) app did not quit; aborting before install" >&2; exit 1; }
   fi
-  if pgrep -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
+  if pgrep -a -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
     APP_WAS_RUNNING=1
     STATE_MUTATED=1
     stop_app_at "$LEGACY_APP_BIN" "dev.hyeonm9.freedns" || { echo "FreeDNS app did not quit; aborting before install" >&2; exit 1; }
   fi
-  if pgrep -f "$(proc_prefix_pattern "$DAEMON_BIN daemon")" >/dev/null; then
+  if pgrep -a -f "$(proc_prefix_pattern "$DAEMON_BIN daemon")" >/dev/null; then
     DAEMON_WAS_RUNNING=1
     STATE_MUTATED=1
     stop_daemon || { echo "saetgild did not stop; aborting before install" >&2; exit 1; }
   fi
-  if pgrep -f "$(proc_prefix_pattern "$PRE_V1_DAEMON_BIN daemon")" >/dev/null; then
+  if pgrep -a -f "$(proc_prefix_pattern "$PRE_V1_DAEMON_BIN daemon")" >/dev/null; then
     DAEMON_WAS_RUNNING=1
     STATE_MUTATED=1
     stop_daemon_at "$PRE_V1_DAEMON_BIN" || { echo "freednsd did not stop; aborting before install" >&2; exit 1; }
   fi
-  if pgrep -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
+  if pgrep -a -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
     DAEMON_WAS_RUNNING=1
     STATE_MUTATED=1
     stop_daemon_at "$LEGACY_DAEMON_BIN" || { echo "FreeDNS freednsd did not stop; aborting before install" >&2; exit 1; }
@@ -291,12 +293,12 @@ if (( LIVE_INSTALL )); then
 else
   echo "[6/6] Installing..."
   if (( RELAUNCH )); then
-    if pgrep -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null; then
+    if pgrep -a -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null; then
       APP_WAS_RUNNING=1
       STATE_MUTATED=1
       stop_app_at "$APP_BIN" "dev.hyeonm9.saetgil" || { echo "Saetgil app did not quit; aborting before install" >&2; exit 1; }
     fi
-    if pgrep -f "$(proc_prefix_pattern "$DAEMON_BIN daemon")" >/dev/null; then
+    if pgrep -a -f "$(proc_prefix_pattern "$DAEMON_BIN daemon")" >/dev/null; then
       DAEMON_WAS_RUNNING=1
       STATE_MUTATED=1
       stop_daemon || { echo "saetgild did not stop; aborting before install" >&2; exit 1; }
@@ -403,7 +405,7 @@ elif (( RELAUNCH )); then
 fi
 
 if (( LIVE_INSTALL )) && [[ -e "$LEGACY_APP_PATH" ]]; then
-  if pgrep -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
+  if pgrep -a -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
     stop_daemon_at "$LEGACY_DAEMON_BIN" || true
   fi
   echo "Removing the migrated $LEGACY_APP_PATH..."
