@@ -26,7 +26,7 @@ func actions() -> SettingsActions {
     )
 }
 
-func model(server: ServerChoice = .wireGuard) -> SettingsModel {
+func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil) -> SettingsModel {
     SettingsModel(
         launchAtLogin: true,
         launchAtLoginBusy: false,
@@ -48,12 +48,14 @@ func model(server: ServerChoice = .wireGuard) -> SettingsModel {
         sinkholeIPs: ["121.189.57.82"],
         advancedFeedback: nil,
         advancedFeedbackIsError: false,
-        counts: RecoveryCounts(metrics())
+        counts: RecoveryCounts(metrics()),
+        errorMessage: errorMessage
     )
 }
 
-func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard) -> SettingsView {
-    SettingsView(tab: tab, model: model(server: server), actions: actions())
+func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
+                  errorMessage: String? = nil) -> SettingsView {
+    SettingsView(tab: tab, model: model(server: server, errorMessage: errorMessage), actions: actions())
 }
 
 let variants: [(name: String, view: SettingsView, size: CGSize, appearance: NSAppearance.Name)] = [
@@ -63,6 +65,9 @@ let variants: [(name: String, view: SettingsView, size: CGSize, appearance: NSAp
     ("settings-connection-proxy-light.png", settingsView(.connection, server: .proxy), CGSize(width: 480, height: 350), .aqua),
     ("settings-advanced-light.png", settingsView(.advanced), CGSize(width: 480, height: 150), .aqua),
     ("settings-history-light.png", settingsView(.history), CGSize(width: 480, height: 210), .aqua),
+    ("settings-general-error-light.png",
+     settingsView(.general, errorMessage: "로그인 항목 설정에 실패했습니다"),
+     CGSize(width: 480, height: 215), .aqua),
 ]
 
 do {
