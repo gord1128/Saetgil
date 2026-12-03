@@ -11,7 +11,11 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     private var settingsWindow: NSWindow?
     private var onboardingSheet: NSWindow?
     private weak var client: DaemonClient?
-    private var settingsTab: SettingsTab = .general
+    private let settingsSelection = SettingsSelection()
+    private var settingsTab: SettingsTab {
+        get { settingsSelection.tab }
+        set { settingsSelection.tab = newValue }
+    }
 
     // MARK: - Main window
 
@@ -54,7 +58,10 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
             return win
         }
 
-        let host = makeSettingsHost(tab: target, client: client)
+        settingsTab = target
+        let host = NSHostingController(rootView: SettingsRoot(client: client, selection: settingsSelection))
+        host.safeAreaRegions = []
+        host.sizingOptions = []
         let win = NSWindow(contentViewController: host)
         win.setContentSize(settingsContentSize(tab: target, client: client))
         win.title = target.rawValue
@@ -69,7 +76,6 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         toolbar.displayMode = .iconAndLabel
         win.toolbar = toolbar
         win.toolbar?.selectedItemIdentifier = Self.identifier(for: target)
-        settingsTab = target
         win.center()
         settingsWindow = win
         activate(win)
@@ -80,43 +86,28 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     /// SwiftUI size: with `.preferredContentSize` the two keep resizing each other until AppKit
     /// aborts ("needing another Update Constraints in Window pass"). The window is sized once per
     /// tab from a throwaway measuring view instead; taller content scrolls inside the Form.
-    private func makeSettingsHost(
-        tab: SettingsTab,
-        client: DaemonClient
-    ) -> NSHostingController<SettingsScreen> {
-        let host = NSHostingController(rootView: SettingsScreen(client: client, tab: tab))
-        host.safeAreaRegions = []
-        host.sizingOptions = []
-        return host
-    }
-
     private func settingsContentSize(tab: SettingsTab, client: DaemonClient) -> NSSize {
         let fitting = NSHostingView(rootView: SettingsScreen(client: client, tab: tab)).fittingSize
         return NSSize(width: max(fitting.width, 480), height: max(fitting.height, 1))
     }
 
-    /// Replaces the settings content and keeps the window's top edge steady while the new
-    /// content height is applied.
+    /// Switches the tab inside the one hosted view (no new view, so nothing blanks out) and
+    /// resizes the window around it with the top edge held still.
     private func setSettingsContent(_ tab: SettingsTab, client: DaemonClient, animate: Bool) {
         guard let win = settingsWindow else { return }
         let oldFrame = win.frame
         let chromeHeight = max(0, win.frame.height - win.contentLayoutRect.height)
-
         let contentSize = settingsContentSize(tab: tab, client: client)
-        win.contentViewController = makeSettingsHost(tab: tab, client: client)
+
+        settingsTab = tab
         win.title = tab.rawValue
         win.toolbar?.selectedItemIdentifier = Self.identifier(for: tab)
-        settingsTab = tab
 
         var target = oldFrame
         target.size = NSSize(width: oldFrame.width, height: contentSize.height + chromeHeight)
         target.origin.y = oldFrame.maxY - target.height
-
-        if animate && oldFrame.size != target.size {
-            win.setFrame(target, display: true, animate: true)
-        } else {
-            win.setFrame(target, display: true)
-        }
+        guard target != oldFrame else { return }
+        win.setFrame(target, display: true, animate: animate)
     }
 
     // MARK: - Onboarding sheet
@@ -270,5 +261,19 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
             return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
         }
         DaemonClient.shared.setWindowsVisible(visible)
+    }
+}
+/// The settings tab shown inside the one settings hosting view.
+final class SettingsSelection: ObservableObject {
+    @Published var tab: SettingsTab = .general
+}
+
+/// Settings window content: a single SwiftUI view whose tab changes in place.
+struct SettingsRoot: View {
+    @ObservedObject var client: DaemonClient
+    @ObservedObject var selection: SettingsSelection
+
+    var body: some View {
+        SettingsScreen(client: client, tab: selection.tab)
     }
 }
