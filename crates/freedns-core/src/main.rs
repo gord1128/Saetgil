@@ -474,7 +474,7 @@ async fn handle_ipc_line(
                     let wg_enabled = app_config_now.read().unwrap().wireguard_exit_enabled;
                     let mut r = simple_resp(cur_st, true, None);
                     if let Err(err) = wg_exit.sync(wg_enabled) {
-                        r.message = Some(format!("설정은 저장했지만 WireGuard 출구를 시작하지 못했습니다: {err}"));
+                        r.message = Some(format!("설정은 저장했지만 WireGuard 서버를 시작하지 못했습니다: {err}"));
                     }
                     r.config = Some(saved_cfg);
                     r

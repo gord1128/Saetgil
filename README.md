@@ -10,7 +10,7 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 | Rust 코어 데몬 | `crates/freedns-core` | 로컬 HTTP/CONNECT 프록시, DNS 오염 판정, DoH 복구, ClientHello SNI 분할, 451 세션, IPC/상태 서버, 워치독 |
 | 벤치마크/E2E | `crates/freedns-bench` | 성능(A/A, 처리량), 목 DPI RST, 451, 워치독, 헤드리스 E2E(기본 Aside, `FREEDNS_BENCH_BROWSER`로 다른 Chromium 브라우저 지정) 검증 |
 | 브라우저 확장 | `extension/` | Chromium 브라우저(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium) MV3. PAC 동적 적용, 원본 프록시 백업/복원, 451 감지/서킷브레이커, 상태 팝업 |
-| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바(`Saetgil.app`) + Refracted Glass 홈/설정/온보딩, LaunchAgent 관리 |
+| macOS 앱 | `macos/FreeDNSApp` | SwiftUI 메뉴바(`Saetgil.app`) + 시스템 스타일 메인·설정·온보딩 창, LaunchAgent 관리 |
 | 빌드 스크립트 | `scripts/build-app.sh` | `/Applications/Saetgil.app` 설치(기존 FreeDNS.app은 LaunchAgent 이전 후 제거), 릴리스 빌드 및 `.app` 조립/서명 (`--out` / `APP_PATH`로 staging 지원) |
 
 ## 연결 판정·복구 사다리
@@ -18,13 +18,13 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 1. **제외 대역(Stage-0 직통)**: `localhost`/`*.localhost`, 단일 레이블 호스트, `.local`, `.ts.net`, 사설·Tailnet 대역, `scutil --dns` 기본 섹션의 Supplemental/Scoped Split DNS 접미사 및 사용자 제외 도메인은 검사 없이 직접 연결합니다. IP 리터럴은 DNS 검사만 건너뛰고 목적지 정책은 따릅니다: 루프백·`0.0.0.0`·사설·링크로컬 리터럴(`[::ffff:127.0.0.1]` 포함)은 프록시를 통해 403, 공인·Tailnet 리터럴은 직통(PAC는 사설 대역과 `0.x`를 애초에 `DIRECT`로 보냄).
 2. **오염 판정 및 DoH 복구**: 시스템 DNS 응답에 쓸 수 있는 공인 IP가 하나도 없거나(사설/예약 대역, Tailnet CGNAT 제외), A 레코드가 전부 사설이거나, 설정된 싱크홀 IP가 섞여 있으면 `1.1.1.1`/`8.8.8.8`(실패 시 `9.9.9.9`, 둘 다 닿지 않으면 같은 서버의 IPv6 주소) IP-literal DoH로 재조회해 검증된 공인 IP로 연결합니다(긍정 캐시 60s, 일시 오류 30s, 반복 무변화 120s). 업스트림마다 연속 3회 전송 실패(시간 초과·연결 불가, 업스트림당 5초 상한)면 30초간 순서 맨 뒤로 밀리고, 네트워크가 바뀌면 초기화됩니다. 같은 계열의 공인 IP 옆에 섞인 `::`(IPv6 억제)나 사설 레코드는 걸러내고 그대로 직통합니다. 응답이 전부 `0.0.0.0`/`::`이거나 `0.0.0.0` A 레코드에 공인 AAAA만 붙어 있으면(A만 거르는 차단 목록) 사용자 DNS 차단으로 보고 DoH로 우회하지 않고 403을 돌려줍니다. 평문 HTTP도 CONNECT와 같은 판정(DoH 재시도, 아니면 403)을 따릅니다.
 3. **ECONNREFUSED / TLS RST·무응답 복구**:
-   - 연결 시작 시 `tee_buf`에 ClientHello를 적재합니다. RST가 오면 같은 IP에 SNI 기준 2-레코드 분할(`LOCAL_SPLIT`) → DoH로 찾은 새 IP에 분할 ClientHello → 외부 출구(`Stage-2`, DoH 주소 우선) 순으로 복구합니다. 완전한 ClientHello에 4초간 응답이 없으면(blackhole) 원래 연결은 그대로 두고 같은 IP에 분할 ClientHello 연결을 하나 더 열어 5초 동안 먼저 답하는 쪽을 씁니다. 원래 연결이 이기면 느린 서버일 뿐이므로 분할 호스트로 기억하지 않습니다(`recovery.log` `blackhole origin`). 0-RTT `early_data`는 복구하지 않습니다.
+   - 연결 시작 시 `tee_buf`에 ClientHello를 적재합니다. RST가 오면 같은 IP에 SNI 기준 2-레코드 분할(`LOCAL_SPLIT`) → DoH로 찾은 새 IP에 분할 ClientHello → 외부 서버(`Stage-2`, DoH 주소 우선) 순으로 복구합니다. 완전한 ClientHello에 4초간 응답이 없으면(blackhole) 원래 연결은 그대로 두고 같은 IP에 분할 ClientHello 연결을 하나 더 열어 5초 동안 먼저 답하는 쪽을 씁니다. 원래 연결이 이기면 느린 서버일 뿐이므로 분할 호스트로 기억하지 않습니다(`recovery.log` `blackhole origin`). 0-RTT `early_data`는 복구하지 않습니다.
    - 분할이 통한 호스트는 20분간 기억(`known_split_hosts`, 최대 512개)해 다음 연결부터 처음부터 분할해 보냅니다. 네트워크 변경·세션 초기화 시 비웁니다.
-   - 모든 후보가 ECONNREFUSED이면(라우팅 불가한 주소 계열은 무시) DoH 재조회 → Stage-2 순으로 복구합니다. 연결 시간 초과(IP 차단)는 외부 출구가 있으면 같은 IP로 출구를 거쳐 연결하고, 출구가 열리면 10분간 기억해 이후 연결은 시간 초과를 기다리지 않고 바로 출구로 보냅니다(`known_ip_block`; 80/443 외 포트는 `호스트:포트`로 따로 기억). 출구가 없으면 502로 끝나며, 같은 기억으로 확장 팝업이 해당 사이트에서 "IP 차단, 외부 출구 필요"를 표시합니다(`host_failure` IPC).
+   - 모든 후보가 ECONNREFUSED이면(라우팅 불가한 주소 계열은 무시) DoH 재조회 → Stage-2 순으로 복구합니다. 연결 시간 초과(IP 차단)는 외부 서버가 있으면 같은 IP로 서버를 거쳐 연결하고, 서버가 열리면 10분간 기억해 이후 연결은 시간 초과를 기다리지 않고 바로 서버로 보냅니다(`known_ip_block`; 80/443 외 포트는 `호스트:포트`로 따로 기억). 서버가 없으면 502로 끝나며, 같은 기억으로 확장 팝업이 해당 사이트에서 "IP 차단, 외부 서버 필요"를 표시합니다(`host_failure` IPC).
    - 복구 사건은 `~/Library/Logs/FreeDNS/recovery.log`에 `ts host trigger result ms` 한 줄씩 남습니다(0600, 512KB 넘으면 `.1` 1세대 회전).
-4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 출구로 우회합니다. 외부 출구가 설정돼 있지 않으면 등록을 거부하고, 확장은 그 호스트를 5분간 다시 묻지 않으며 팝업에 "사이트가 한국 접속을 막고 있음(451)"을 표시합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
+4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 서버로 우회합니다. 외부 서버가 설정돼 있지 않으면 등록을 거부하고, 확장은 그 호스트를 5분간 다시 묻지 않으며 팝업에 "사이트가 한국 접속을 막고 있음(451)"을 표시합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
 5. **평문 HTTP 경고 리다이렉트**: ISP 필터는 차단 호스트의 평문 HTTP에 경고 페이지 리다이렉트를 끼워 넣습니다(`warning.or.kr`, 저작권 차단 `warninge.kcopa.or.kr`·`warning.kcopa.or.kr`, 게임물 차단 `gracwarning.or.kr`). `Host` 변형(끝 점·대소문자·분할)은 실측상 거의 통과하지 못하므로, GET/HEAD 응답이 이 리다이렉트면 같은 주소의 `https://`로 307을 돌려줘 3번의 SNI 분할 경로로 보냅니다(`http_https_upgrade` 메트릭, `recovery.log` `trigger=http_warning result=https_upgrade`).
-6. **외부 출구 (Stage-2)**: 내장 WireGuard 출구 또는 HTTP(S) 프록시. WireGuard는 별도 프로세스나 시스템 VPN 없이 데몬 안에서 돌며(boringtun + smoltcp 사용자 공간 TCP), 위 복구 경로가 고른 연결만 터널로 보내고 나머지는 계속 직통합니다. 앱의 "WireGuard 출구"에서 `.conf`(예: Proton VPN 무료 일본 서버)를 가져오면 `Application Support/FreeDNS/wireguard/exit.conf`(`0600`, 디렉터리 `0700`)에 저장되고 `wireguard_exit_enabled`가 켜집니다. 둘 다 설정돼 있으면 WireGuard가 우선합니다. 핸드셰이크가 5초 안에 성립하지 않으면 출구 연결은 바로 실패합니다.
+6. **외부 서버 (Stage-2)**: 내장 WireGuard 서버 또는 HTTP(S) 프록시. WireGuard는 별도 프로세스나 시스템 VPN 없이 데몬 안에서 돌며(boringtun + smoltcp 사용자 공간 TCP), 위 복구 경로가 고른 연결만 터널로 보내고 나머지는 계속 직통합니다. 앱의 "WireGuard 서버"에서 `.conf`(예: Proton VPN 무료 일본 서버)를 가져오면 `Application Support/FreeDNS/wireguard/exit.conf`(`0600`, 디렉터리 `0700`)에 저장되고 `wireguard_exit_enabled`가 켜집니다. 둘 다 설정돼 있으면 WireGuard가 우선합니다. 핸드셰이크가 5초 안에 성립하지 않으면 서버 연결은 바로 실패합니다.
 
 ## 보안 및 상태 계약
 

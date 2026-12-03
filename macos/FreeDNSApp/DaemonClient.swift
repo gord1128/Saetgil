@@ -45,11 +45,8 @@ final class DaemonClient: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var proxyTestResult: String? = nil
     @Published var proxyTestSucceeded: Bool? = nil
-    @Published var saveFeedback: String? = nil
     @Published var lastErrorMessage: String? = nil
     @Published var isTestingProxy: Bool = false
-    @Published var showingSettings: Bool = false
-    @Published var onboardingSessionID = UUID()
     /// True when ~/Library/Application Support/FreeDNS/wireguard/exit.conf exists.
     @Published var hasWireGuardExitConfig: Bool = false
     /// Server named in exit.conf's [Peer] comment (or Endpoint host); nil until a config exists.
@@ -183,10 +180,6 @@ final class DaemonClient: ObservableObject {
             enabled: enabled,
             extConnected: metrics.ext_connected
         )
-    }
-
-    var todayRecoveryCount: UInt64 {
-        RecoveryCounts(metrics).today
     }
 
     static func localizeDaemonError(_ raw: String) -> String {
@@ -362,7 +355,6 @@ final class DaemonClient: ObservableObject {
 
     func saveConfig(
         _ newCfg: AppConfig,
-        notifyUser: Bool = false,
         completion: ((Result<AppConfig, DaemonMessageError>) -> Void)? = nil
     ) {
         let previousConfig = self.config
@@ -377,14 +369,6 @@ final class DaemonClient: ObservableObject {
                     if reply.ok, let saved = reply.config {
                         self.config = saved
                         self.lastErrorMessage = nil
-                        if notifyUser {
-                            self.saveFeedback = "저장됨"
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                                if self?.saveFeedback == "저장됨" {
-                                    self?.saveFeedback = nil
-                                }
-                            }
-                        }
                         completion?(.success(saved))
                     } else {
                         let msg = Self.localizeDaemonError(reply.error ?? "설정을 저장할 수 없음")
@@ -402,8 +386,14 @@ final class DaemonClient: ObservableObject {
         }
     }
 
-    /// The new UI exposes one server at a time; this writes both flags together.
+    /// The new UI exposes one server at a time; this writes both flags together. WireGuard without
+    /// a config would be rejected by the daemon, so the choice opens the import panel instead and
+    /// is saved only once the file lands (the import itself switches the server).
     func chooseServer(_ choice: ServerChoice) {
+        if choice == .wireGuard && !hasWireGuardExitConfig {
+            importWireGuardExitConfig()
+            return
+        }
         saveConfig(choice.applied(to: config))
     }
 
@@ -461,7 +451,6 @@ final class DaemonClient: ObservableObject {
         isTestingProxy = true
         proxyTestResult = nil
         proxyTestSucceeded = nil
-        saveFeedback = nil
         var draft = config
         draft.external_proxy_enabled = true
         draft.external_proxy_url = url
@@ -667,10 +656,8 @@ final class DaemonClient: ObservableObject {
         hasWireGuardExitConfig = true
         wireGuardServer = Self.loadWireGuardServerLabel()
         showWireGuardImportFeedback("설정 파일을 가져왔습니다", isError: false)
-        // Same path as the 외부 프록시 toggle: optimistic config + set_config IPC.
-        var next = config
-        next.wireguard_exit_enabled = true
-        saveConfig(next)
+        // Only now is the choice valid; write both server flags the way the picker does.
+        saveConfig(ServerChoice.wireGuard.applied(to: config))
     }
 
     /// Writes 0600 bytes to a fresh temp file in the same directory, then renames over exit.conf.
@@ -846,6 +833,15 @@ final class DaemonClient: ObservableObject {
         }
     }
 
+    /// Migrated installs keep the daemon/watchdog LaunchAgents but the app itself was never
+    /// registered, so the menu bar icon would not appear at login. Register it once at launch.
+    /// Failures (e.g. the app is not in /Applications) stay silent; the toggle reports them when
+    /// the user asks.
+    func reconcileMainAppLoginItem() {
+        guard launchAtLogin, SMAppService.mainApp.status == .notRegistered else { return }
+        try? SMAppService.mainApp.register()
+    }
+
     /// Registers/unregisters the app itself (menu bar icon at login) alongside the daemons.
     /// Returns a Korean description on failure; the caller reports it with the LaunchAgent result.
     private static func updateMainAppLoginItem(enabled: Bool) -> String? {
@@ -929,19 +925,24 @@ final class DaemonClient: ObservableObject {
     /// to open the page.
     @discardableResult
     func openExtensionsPage(in browser: ChromiumBrowser) -> Bool {
+        let notFound = "\(browser.name) 앱을 찾을 수 없어 주소를 복사했습니다"
+        let openFailed = "\(browser.name) 앱을 열지 못해 주소를 복사했습니다"
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID),
               let pageURL = URL(string: browser.extensionsURL) else {
             copyExtensionsURL(browser.extensionsURL)
-            lastErrorMessage = "\(browser.name) 앱을 찾을 수 없어 주소를 복사했습니다"
+            lastErrorMessage = notFound
             return false
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
         NSWorkspace.shared.open([pageURL], withApplicationAt: appURL, configuration: config) { [weak self] _, error in
-            if error != nil {
-                DispatchQueue.main.async {
-                    self?.copyExtensionsURL(browser.extensionsURL)
-                    self?.lastErrorMessage = "\(browser.name) 앱을 열지 못해 주소를 복사했습니다"
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if error != nil {
+                    self.copyExtensionsURL(browser.extensionsURL)
+                    self.lastErrorMessage = openFailed
+                } else if self.lastErrorMessage == notFound || self.lastErrorMessage == openFailed {
+                    self.lastErrorMessage = nil
                 }
             }
         }
@@ -1020,12 +1021,17 @@ final class DaemonClient: ObservableObject {
         return nil
     }
 
+    private static let missingExtensionFolderMessage = "Extension 폴더를 찾을 수 없습니다"
+
     func openExtensionFolder() {
         guard let folder = resolvedExtensionFolderURL() else {
-            lastErrorMessage = "Extension 폴더를 찾을 수 없습니다"
+            lastErrorMessage = Self.missingExtensionFolderMessage
             return
         }
         NSWorkspace.shared.activateFileViewerSelecting([folder])
+        if lastErrorMessage == Self.missingExtensionFolderMessage {
+            lastErrorMessage = nil
+        }
     }
 
     /// Opens recovery.log (one line per recovery: time, host, trigger, result) in the default
@@ -1046,12 +1052,15 @@ final class DaemonClient: ObservableObject {
     @discardableResult
     func copyExtensionFolderPath() -> Bool {
         guard let folder = resolvedExtensionFolderURL() else {
-            lastErrorMessage = "Extension 폴더를 찾을 수 없습니다"
+            lastErrorMessage = Self.missingExtensionFolderMessage
             return false
         }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(folder.path, forType: .string)
+        if lastErrorMessage == Self.missingExtensionFolderMessage {
+            lastErrorMessage = nil
+        }
         return true
     }
 

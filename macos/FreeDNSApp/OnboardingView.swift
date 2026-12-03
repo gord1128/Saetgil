@@ -6,7 +6,6 @@ struct OnboardingModel {
     var defaultBrowserID: String?
     var selectedID: String?
     var connected: Bool
-    var extensionFolder: URL?
 }
 
 struct OnboardingActions {
@@ -61,6 +60,7 @@ struct OnboardingView: View {
                 .font(.system(size: 13))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 280)
                 .padding(.top, 8)
 
             if model.browsers.isEmpty {
@@ -151,15 +151,18 @@ struct OnboardingView: View {
 
     private func browserRow(_ browser: ChromiumBrowser) -> some View {
         let isDefault = browser.bundleID == model.defaultBrowserID
+        let isSelected = browser.bundleID == selectedBrowser?.bundleID
         let row = HStack(spacing: 12) {
             browserIcon(browser)
                 .frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: 1) {
                 Text(browser.name)
                     .font(.system(size: 13, weight: .semibold))
-                Text(isDefault ? "기본 브라우저" : "기본 브라우저 아님")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                if isDefault {
+                    Text("기본 브라우저")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
             }
             Spacer(minLength: 8)
             if model.connected {
@@ -174,6 +177,11 @@ struct OnboardingView: View {
                 Text("연결 안 됨")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -281,95 +289,5 @@ struct OnboardingView: View {
         }
         .controlSize(.extraLarge)
         .buttonBorderShape(.roundedRectangle)
-    }
-}
-
-/// Drags the folder itself as a `public.file-url`. SwiftUI's `.onDrag` hands file URLs to the
-/// drop target as a copy under ~/Library/Caches/com.apple.SwiftUI.Drag-*, so the browser would load
-/// that throwaway copy instead of the folder the app keeps in sync.
-struct FileURLDragSource: NSViewRepresentable {
-    let url: URL?
-    let help: String
-    let onHover: (Bool) -> Void
-
-    func makeNSView(context: Context) -> DragView {
-        let view = DragView()
-        updateNSView(view, context: context)
-        return view
-    }
-
-    func updateNSView(_ view: DragView, context: Context) {
-        view.url = url
-        view.toolTip = help
-        view.onHover = onHover
-    }
-
-    final class DragView: NSView, NSDraggingSource {
-        var url: URL?
-        var onHover: (Bool) -> Void = { _ in }
-        private var mouseDownEvent: NSEvent?
-        private static let dragThreshold: CGFloat = 3
-
-        // The onboarding window moves by its background; the tile must start a drag instead.
-        override var mouseDownCanMoveWindow: Bool { url == nil }
-
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { url != nil }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            trackingAreas.forEach(removeTrackingArea)
-            addTrackingArea(NSTrackingArea(
-                rect: .zero,
-                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                owner: self
-            ))
-        }
-
-        override func mouseEntered(with event: NSEvent) { onHover(true) }
-        override func mouseExited(with event: NSEvent) { onHover(false) }
-
-        override func mouseDown(with event: NSEvent) {
-            guard url != nil else {
-                super.mouseDown(with: event)
-                return
-            }
-            mouseDownEvent = event
-        }
-
-        override func mouseUp(with event: NSEvent) {
-            mouseDownEvent = nil
-        }
-
-        override func mouseDragged(with event: NSEvent) {
-            guard let url, let down = mouseDownEvent else { return }
-            let dx = event.locationInWindow.x - down.locationInWindow.x
-            let dy = event.locationInWindow.y - down.locationInWindow.y
-            guard hypot(dx, dy) >= Self.dragThreshold else { return }
-            mouseDownEvent = nil
-            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            let side = min(bounds.height, 32)
-            let origin = convert(down.locationInWindow, from: nil)
-            item.setDraggingFrame(
-                NSRect(x: origin.x - side / 2, y: origin.y - side / 2, width: side, height: side),
-                contents: NSWorkspace.shared.icon(forFile: url.path)
-            )
-            beginDraggingSession(with: [item], event: down, source: self)
-        }
-
-        func draggingSession(
-            _ session: NSDraggingSession,
-            sourceOperationMaskFor context: NSDraggingContext
-        ) -> NSDragOperation {
-            context == .outsideApplication ? [.copy, .link, .generic] : []
-        }
-
-        func draggingSession(
-            _ session: NSDraggingSession,
-            endedAt screenPoint: NSPoint,
-            operation: NSDragOperation
-        ) {
-            // The pointer usually ends outside the tile; mouseExited is not delivered during a drag.
-            onHover(false)
-        }
     }
 }

@@ -27,7 +27,8 @@ struct MainScreen: View {
                 wireGuard: client.wireGuardServer,
                 hasWireGuardConfig: client.hasWireGuardExitConfig,
                 wireGuardError: client.metrics.wg_exit_error,
-                proxyURL: client.config.external_proxy_url
+                proxyURL: client.config.external_proxy_url,
+                proxyError: client.proxyTestSucceeded == false ? client.proxyTestResult : nil
             ),
             serverChoice: choice,
             extensionConnected: client.reachable && client.metrics.ext_connected
@@ -59,6 +60,7 @@ struct SettingsScreen: View {
             wireGuard: client.wireGuardServer,
             hasWireGuardConfig: client.hasWireGuardExitConfig,
             wireGuardState: client.metrics.wg_exit_state,
+            wireGuardError: client.metrics.wg_exit_error,
             wireGuardFeedback: client.wireGuardImportFeedback,
             wireGuardFeedbackIsError: client.wireGuardImportIsError,
             proxyURL: client.config.external_proxy_url,
@@ -102,7 +104,7 @@ struct SettingsScreen: View {
                 next.external_proxy_password = password
                 client.proxyTestResult = nil
                 client.proxyTestSucceeded = nil
-                client.saveConfig(next, notifyUser: true) { result in
+                client.saveConfig(next) { result in
                     switch result {
                     case .success:
                         client.proxyTestSucceeded = true
@@ -125,8 +127,13 @@ struct SettingsScreen: View {
             openRecoveryLog: { client.openRecoveryLog() },
             resetSession: {
                 client.resetSession { ok in
-                    if !ok {
-                        client.lastErrorMessage = "세션 초기화에 실패했습니다"
+                    let message = "세션 초기화에 실패했습니다"
+                    if ok {
+                        if client.lastErrorMessage == message {
+                            client.lastErrorMessage = nil
+                        }
+                    } else {
+                        client.lastErrorMessage = message
                     }
                 }
             }
@@ -194,8 +201,7 @@ struct OnboardingScreen: View {
             browsers: client.installedBrowsers,
             defaultBrowserID: client.defaultBrowserBundleID,
             selectedID: selectedID,
-            connected: client.reachable && client.metrics.ext_connected,
-            extensionFolder: client.resolvedExtensionFolderURL()
+            connected: client.reachable && client.metrics.ext_connected
         )
     }
 

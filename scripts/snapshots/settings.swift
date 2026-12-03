@@ -36,6 +36,7 @@ func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil) -> Se
         wireGuard: WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP"),
         hasWireGuardConfig: true,
         wireGuardState: "up",
+        wireGuardError: "",
         wireGuardFeedback: nil,
         wireGuardFeedbackIsError: false,
         proxyURL: "https://proxy.example.com:8080",

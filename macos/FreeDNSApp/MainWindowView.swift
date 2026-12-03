@@ -22,7 +22,7 @@ struct MainWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Toggle("", isOn: Binding(get: { model.isOn }, set: { onToggle($0) }))
+            Toggle("연결", isOn: Binding(get: { model.isOn }, set: { onToggle($0) }))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.large)

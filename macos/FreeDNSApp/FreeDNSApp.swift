@@ -20,6 +20,7 @@ struct SaetgilApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DaemonClient.shared.reconcileMainAppLoginItem()
         WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
     }
 

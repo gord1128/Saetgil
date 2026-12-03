@@ -220,7 +220,7 @@ struct ServerCardText: Equatable {
     }
 
     init(choice: ServerChoice, wireGuard: WireGuardServerLabel?, hasWireGuardConfig: Bool,
-         wireGuardError: String, proxyURL: String) {
+         wireGuardError: String, proxyURL: String, proxyError: String? = nil) {
         switch choice {
         case .wireGuard:
             if let wireGuard {
@@ -242,7 +242,11 @@ struct ServerCardText: Equatable {
             }
         case .proxy:
             let host = URL(string: proxyURL)?.host ?? proxyURL
-            if host.isEmpty {
+            if let proxyError {
+                title = host.isEmpty ? "프록시" : host
+                subtitle = proxyError
+                isWarning = true
+            } else if host.isEmpty {
                 title = "프록시"
                 subtitle = "서버 주소 필요"
                 isWarning = true

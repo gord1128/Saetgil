@@ -89,6 +89,7 @@ function loadSiteStatus() {
 
     chrome.runtime.sendMessage({ type: "freedns_site_status", host: url.hostname }, (resp) => {
       void chrome.runtime.lastError;
+      if (!resp) return;
       renderSite(url.hostname, resp);
     });
   });

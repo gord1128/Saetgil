@@ -30,6 +30,7 @@ struct SettingsModel: Equatable {
     var wireGuard: WireGuardServerLabel?
     var hasWireGuardConfig: Bool
     var wireGuardState: String
+    var wireGuardError: String
     var wireGuardFeedback: String?
     var wireGuardFeedbackIsError: Bool
 
@@ -222,17 +223,25 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.menu)
 
-                switch model.server {
-                case .wireGuard:
+                if model.server == .wireGuard || !model.hasWireGuardConfig {
                     HStack(spacing: 8) {
                         Text("WireGuard 구성")
                         Spacer(minLength: 12)
-                        Text("\(wireGuardName) · \(wireGuardStateText)")
+                        Text(wireGuardRowText)
                             .lineLimit(1)
                         Button("가져오기…") { actions.importWireGuard() }
                             .controlSize(.small)
                     }
-                case .proxy:
+                    if !model.wireGuardError.isEmpty {
+                        Text(model.wireGuardError)
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                if model.server == .proxy {
                     HStack(spacing: 12) {
                         Text("서버 주소")
                         Spacer(minLength: 12)
@@ -273,11 +282,10 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                case .off:
-                    EmptyView()
                 }
             } footer: {
-                if model.server == .wireGuard, let feedback = model.wireGuardFeedback {
+                if model.server == .wireGuard || !model.hasWireGuardConfig,
+                   let feedback = model.wireGuardFeedback {
                     Text(feedback)
                         .foregroundStyle(model.wireGuardFeedbackIsError ? Color.orange : Color.green)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -292,8 +300,9 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    private var wireGuardName: String {
-        model.wireGuard?.name ?? "구성 없음"
+    private var wireGuardRowText: String {
+        guard model.hasWireGuardConfig, let name = model.wireGuard?.name else { return "구성 없음" }
+        return "\(name) · \(wireGuardStateText)"
     }
 
     private var wireGuardStateText: String {
@@ -366,14 +375,16 @@ struct SettingsView: View {
 
     private var historyTab: some View {
         Form {
-            Section {
-                countRow("오늘 복구", model.counts.today)
+            Section("오늘") {
+                countRow("복구", model.counts.today)
             }
 
             Section {
                 countRow("DoH 복구", model.counts.doh)
                 countRow("로컬 우회", model.counts.local)
                 countRow("서버 경유 복구", model.counts.server)
+            } header: {
+                Text("이번 세션")
             } footer: {
                 HStack(spacing: 8) {
                     Button("복구 기록 열기…") { actions.openRecoveryLog() }

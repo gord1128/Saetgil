@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -161,6 +162,9 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
                     Some(url) => {
                         let opened = std::process::Command::new("/usr/bin/open")
                             .arg(url)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
                             .status()
                             .is_ok_and(|s| s.success());
                         NmReply {

@@ -68,6 +68,10 @@ func testServerCardText() {
                ServerCardText(title: "p.example.net", subtitle: "프록시 서버", isWarning: false), "proxy")
     checkEqual(ServerCardText(choice: .proxy, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: ""),
                ServerCardText(title: "프록시", subtitle: "서버 주소 필요", isWarning: true), "proxy empty")
+    checkEqual(ServerCardText(choice: .proxy, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "",
+                              proxyURL: "https://p.example.net:8443", proxyError: "프록시 서버에 연결할 수 없음"),
+               ServerCardText(title: "p.example.net", subtitle: "프록시 서버에 연결할 수 없음", isWarning: true),
+               "proxy error")
     checkEqual(ServerCardText(choice: .off, wireGuard: jp, hasWireGuardConfig: true, wireGuardError: "", proxyURL: ""),
                ServerCardText(title: "서버 끔", subtitle: "IP 차단 사이트는 열리지 않음", isWarning: false), "off")
 }
