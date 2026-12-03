@@ -16,6 +16,8 @@ struct NmIncoming {
     host: Option<String>,
     #[serde(default)]
     ttl_secs: Option<u64>,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,6 +55,15 @@ fn write_framed_locked(stdout: &Arc<Mutex<io::Stdout>>, payload: &[u8]) -> io::R
     out.write_all(&len)?;
     out.write_all(payload)?;
     out.flush()
+}
+
+/// URL the menu bar app registers for an extension-requested app target.
+pub fn open_app_url(target: Option<&str>) -> Option<&'static str> {
+    match target {
+        Some("main") => Some("saetgil://main"),
+        Some("settings") => Some("saetgil://settings"),
+        _ => None,
+    }
 }
 
 pub fn should_run_as_nm_host(args: &[String]) -> bool {
@@ -145,6 +156,38 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
             };
 
             let req_id = req.id;
+            if req.cmd == "open_app" {
+                let out = match open_app_url(req.target.as_deref()) {
+                    Some(url) => {
+                        let opened = std::process::Command::new("/usr/bin/open")
+                            .arg(url)
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        NmReply {
+                            id: req_id,
+                            ok: opened,
+                            enabled: false,
+                            error: if opened { None } else { Some("open failed") },
+                        }
+                    }
+                    None => NmReply {
+                        id: req_id,
+                        ok: false,
+                        enabled: false,
+                        error: Some("unknown target"),
+                    },
+                };
+                let write_res = serde_json::to_vec(&out)
+                    .map_err(io::Error::other)
+                    .and_then(|bytes| write_framed_locked(&rpc_out, &bytes));
+                if let Err(e) = write_res {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
+                continue;
+            }
             let fwd = serde_json::json!({
                 "cmd": req.cmd,
                 "host": req.host,
@@ -226,4 +269,23 @@ async fn forward_to_nm_sock(sock_path: &Path, line: &str) -> io::Result<Vec<u8>>
     tokio::time::timeout(Duration::from_secs(3), fut)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon timeout"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_app_url_maps_known_targets() {
+        assert_eq!(open_app_url(Some("main")), Some("saetgil://main"));
+        assert_eq!(open_app_url(Some("settings")), Some("saetgil://settings"));
+    }
+
+    #[test]
+    fn open_app_url_rejects_unknown_targets() {
+        assert_eq!(open_app_url(None), None);
+        assert_eq!(open_app_url(Some("")), None);
+        assert_eq!(open_app_url(Some("quit")), None);
+        assert_eq!(open_app_url(Some("main; rm")), None);
+    }
 }
