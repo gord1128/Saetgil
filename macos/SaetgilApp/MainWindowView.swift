@@ -8,7 +8,7 @@ struct MainWindowState {
     var server: ServerCardText
     var serverChoice: ServerChoice
     var wireGuardServer: WireGuardServerLabel? = nil
-    var extensionConnected: Bool
+    var extensionStatus: ExtensionStatus
 }
 
 struct MainWindowView: View {
@@ -121,10 +121,10 @@ struct MainWindowView: View {
         cardLabel(
             icon: "puzzlepiece.extension",
             title: String(localized: "브라우저 확장"),
-            subtitle: model.extensionConnected ? String(localized: "연결됨") : String(localized: "연결 해제됨"),
-            warning: false
+            subtitle: model.extensionStatus.label,
+            warning: model.extensionStatus.isWarning
         ) {
-            if !model.extensionConnected {
+            if model.extensionStatus == .disconnected {
                 Button("연결…") { onConnectExtension() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

@@ -33,6 +33,7 @@ const pending451 = new Map();
 const retriedKeys = new Set();
 const failed451Cooldown = new Map();
 const FAIL_451_COOLDOWN_MS = 5 * 60 * 1000;
+const EXIT_UNAVAILABLE_451_COOLDOWN_MS = 60 * 1000;
 // Hosts that answered 451 and whose external-exit registration was refused.
 const geoBlocked451 = new Map();
 const GEO_451_TTL_MS = 10 * 60 * 1000;
@@ -40,6 +41,20 @@ const GEO_451_MAX = 64;
 
 function normalizeHost(host) {
   return String(host || "").toLowerCase().replace(/\.+$/, "");
+}
+
+function extensionVersion() {
+  try {
+    const v = globalThis.chrome?.runtime?.getManifest?.()?.version;
+    return typeof v === "string" && v.length > 0 ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildExtPing() {
+  const version = extensionVersion();
+  return version ? { cmd: "ext_ping", ext_version: version } : { cmd: "ext_ping" };
 }
 
 function markGeoBlocked(host) {
@@ -350,7 +365,7 @@ function ensureNmPort() {
         nativeState = msg.event === "offline" ? null : msg;
         daemonReachable = msg.event === "state";
         applyState(nativeState, lastStatusPort);
-        if (wasUnavailable && nativeState) sendNmRequest({ cmd: "ext_ping" });
+        if (wasUnavailable && nativeState) sendNmRequest(buildExtPing());
         return;
       }
       if (msg && msg.id != null) {
@@ -533,7 +548,7 @@ async function syncStatusImpl() {
   const hydrate = restoreSessionState();
   if (hydrate) await hydrate;
   const revision = nativeRevision;
-  const ping = sendNmRequest({ cmd: "ext_ping" });
+  const ping = sendNmRequest(buildExtPing());
   if (nativeState === null) {
     daemonReachable = false;
     return applyState(null, lastStatusPort);
@@ -662,7 +677,6 @@ chrome.webRequest.onCompleted.addListener(
     const ack = await sendNmRequest({
       cmd: "register_451",
       host: entry.host,
-      ttl_secs: 30,
     });
     if (ack && ack.ok) {
       if (entry.type === "main_frame") {
@@ -671,8 +685,12 @@ chrome.webRequest.onCompleted.addListener(
     } else {
       retriedKeys.delete(key);
       // Only a refused external exit means this site is geo-blocking without a route.
-      if (ack && ack.error === "no external proxy") {
-        failed451Cooldown.set(normalizeHost(entry.host), Date.now() + FAIL_451_COOLDOWN_MS);
+      if (ack && (ack.error === "no external proxy" || ack.error === "exit unavailable")) {
+        const cooldownMs =
+          ack.error === "exit unavailable"
+            ? EXIT_UNAVAILABLE_451_COOLDOWN_MS
+            : FAIL_451_COOLDOWN_MS;
+        failed451Cooldown.set(normalizeHost(entry.host), Date.now() + cooldownMs);
         markGeoBlocked(entry.host);
         if (entry.type === "main_frame") markTabBlocked(entry.tabId, "geo451");
       }

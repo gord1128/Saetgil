@@ -29,7 +29,9 @@ testWireGuardServerLabel()
 testServerCardText()
 testAppRoute()
 testRecoveryCounts()
+testExtensionStatus()
 testUpdateLogic()
+testStaleUpdateCacheEntries()
 testAppAppearance()
 
 if failures > 0 {

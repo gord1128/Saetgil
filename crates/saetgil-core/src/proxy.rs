@@ -374,6 +374,7 @@ async fn handle_inner(
 
     // If host is in active 451 session table and external proxy is configured, tunnel plain HTTP via Stage-2 exit.
     if !excluded && config.session451.is_active(&host) {
+        let started = Instant::now();
         if let Some(ext_proxy) = config.exit() {
             if let Some(_slot) = config.session451.try_acquire_exit_slot(&host) {
                 if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config, &ext_proxy).await {
@@ -394,6 +395,9 @@ async fn handle_inner(
                                 exit_stream.write_all(&leftover).await?;
                             }
                             config.metrics.http_451_ok.fetch_add(1, Ordering::Relaxed);
+                            if config.session451.mark_recovery_logged(&host) {
+                                config.record_recovery(&host, "http_451", "stage2", started);
+                            }
                             tokio::select! {
                                 _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut exit_stream, COPY_BUF_SIZE, COPY_BUF_SIZE) => {}
                                 _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut exit_kill) => {}
@@ -607,6 +611,7 @@ async fn handle_connect(
 
     // Active HTTP 451 session -> Stage-2 external exit directly (with exit_kill watch)
     if !excluded && config.session451.is_active(&host) {
+        let started = Instant::now();
         if let Some(ext_proxy) = config.exit() {
             if let Some(_slot) = config.session451.try_acquire_exit_slot(&host) {
                 if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config, &ext_proxy).await {
@@ -629,6 +634,9 @@ async fn handle_connect(
                                 exit_stream.write_all(&leftover).await?;
                             }
                             config.metrics.http_451_ok.fetch_add(1, Ordering::Relaxed);
+                            if config.session451.mark_recovery_logged(&host) {
+                                config.record_recovery(&host, "http_451", "stage2", started);
+                            }
                             tokio::select! {
                                 _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut exit_stream, COPY_BUF_SIZE, COPY_BUF_SIZE) => {}
                                 _ = wait_for_kill_or_host(&mut state_rx, my_generation, &mut exit_kill) => {}

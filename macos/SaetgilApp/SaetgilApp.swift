@@ -154,9 +154,7 @@ final class StatusMenu: NSObject {
             button.image = MenuBarGlyphImage.image(for: MenuBarGlyph(state))
             button.setAccessibilityLabel(String(localized: "샛길: \(state.menuLabel)"))
         }
-        let extensionConnected = client.reachable && client.metrics.ext_connected
-        let extensionStatus = extensionConnected ? String(localized: "연결됨") : String(localized: "연결 해제됨")
-        extensionItem.title = String(localized: "브라우저 확장: \(extensionStatus)")
+        extensionItem.title = String(localized: "브라우저 확장: \(client.extensionStatus.label)")
         let current = ServerChoice(config: client.config)
         for entry in serverItems {
             entry.item.title = entry.choice.menuTitle(wireGuard: client.wireGuardServer)

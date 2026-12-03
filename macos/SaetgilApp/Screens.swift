@@ -26,13 +26,14 @@ struct MainScreen: View {
                 choice: choice,
                 wireGuard: client.wireGuardServer,
                 hasWireGuardConfig: client.hasWireGuardExitConfig,
+                wireGuardState: client.metrics.wg_exit_state,
                 wireGuardError: client.localizedWireGuardError,
                 proxyURL: client.config.external_proxy_url,
                 proxyError: client.proxyTestSucceeded == false ? client.proxyTestResult : nil
             ),
             serverChoice: choice,
             wireGuardServer: client.wireGuardServer,
-            extensionConnected: client.reachable && client.metrics.ext_connected
+            extensionStatus: client.extensionStatus
         )
     }
 }
@@ -57,7 +58,7 @@ struct SettingsScreen: View {
         SettingsModel(
             launchAtLogin: client.launchAtLogin,
             launchAtLoginBusy: client.isUpdatingLaunchAtLogin,
-            extensionConnected: client.reachable && client.metrics.ext_connected,
+            extensionStatus: client.extensionStatus,
             autoRecover: client.config.auto_recover,
             server: ServerChoice(config: client.config),
             wireGuard: client.wireGuardServer,

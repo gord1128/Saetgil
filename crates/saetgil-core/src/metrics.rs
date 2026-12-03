@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
@@ -25,6 +25,7 @@ pub struct SessionMetrics {
     pub recovery_total_ms: AtomicU64,
     pub exit_node_active: AtomicBool,
     pub ext_last_seen_unix: AtomicU64,
+    pub ext_version: Mutex<Option<String>>,
     /// Open `subscribe` streams on nm.sock, i.e. live extension native hosts.
     pub nm_subscribers: AtomicUsize,
 }
@@ -51,6 +52,8 @@ pub struct MetricsSnapshot {
     pub recovery_total_ms: u64,
     pub exit_node_active: bool,
     pub ext_connected: bool,
+    #[serde(default)]
+    pub ext_version: Option<String>,
     /// Embedded WireGuard exit: "off" | "connecting" | "up" | "error"; filled in by the daemon.
     #[serde(default)]
     pub wg_exit_state: String,
@@ -87,6 +90,15 @@ impl SessionMetrics {
             .store(now_unix_secs(), Ordering::Relaxed);
     }
 
+    pub fn mark_ext_seen_with_version(&self, version: Option<&str>) {
+        self.mark_ext_seen();
+        let cleaned = version
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 64)
+            .map(str::to_string);
+        *self.ext_version.lock().unwrap_or_else(|e| e.into_inner()) = cleaned;
+    }
+
     pub fn reset_counters(&self) {
         self.proxy_total_conns.store(0, Ordering::Relaxed);
         self.doh_queries.store(0, Ordering::Relaxed);
@@ -113,6 +125,11 @@ impl SessionMetrics {
         let last = self.ext_last_seen_unix.load(Ordering::Relaxed);
         let ext_connected = self.nm_subscribers.load(Ordering::Relaxed) > 0
             || (last > 0 && now_unix_secs().saturating_sub(last) <= 45);
+        let ext_version = if ext_connected {
+            self.ext_version.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            None
+        };
         MetricsSnapshot {
             proxy_total_conns: self.proxy_total_conns.load(Ordering::Relaxed),
             doh_queries: self.doh_queries.load(Ordering::Relaxed),
@@ -133,9 +150,38 @@ impl SessionMetrics {
             recovery_total_ms: self.recovery_total_ms.load(Ordering::Relaxed),
             exit_node_active: self.exit_node_active.load(Ordering::Relaxed),
             ext_connected,
+            ext_version,
             wg_exit_state: "off".into(),
             wg_last_handshake_secs_ago: None,
             wg_exit_error: String::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ext_version_tracking() {
+        let metrics = SessionMetrics::default();
+        assert_eq!(metrics.snapshot().ext_version, None);
+
+        metrics.mark_ext_seen_with_version(Some(" 1.0.4 "));
+        let snap = metrics.snapshot();
+        assert!(snap.ext_connected);
+        assert_eq!(snap.ext_version.as_deref(), Some("1.0.4"));
+
+        // Counter reset must not discard the connected extension's reported version.
+        metrics.reset_counters();
+        assert_eq!(metrics.snapshot().ext_version.as_deref(), Some("1.0.4"));
+
+        // Other commands calling mark_ext_seen() preserve the previously reported version.
+        metrics.mark_ext_seen();
+        assert_eq!(metrics.snapshot().ext_version.as_deref(), Some("1.0.4"));
+
+        // An ext_ping without a version clears it to None (so an un-versioned older extension is caught).
+        metrics.mark_ext_seen_with_version(None);
+        assert_eq!(metrics.snapshot().ext_version, None);
     }
 }

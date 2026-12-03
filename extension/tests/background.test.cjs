@@ -28,7 +28,7 @@ const off = { enabled: false, proxy_port: 0, generation: 0 };
 const on = (port) => ({ enabled: true, proxy_port: port, generation: 1 });
 const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
 
-function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false } = {}) {
+function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false, manifestVersion = '1.0.4' } = {}) {
   levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
   const event = () => ({ addListener(fn) { this.fire = fn; } });
   const messages = [];
@@ -36,6 +36,17 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   const timers = new Map();
   const storageData = {};
   const sessionData = { ...sessionInit };
+  let nowOffset = 0;
+  const RealDate = Date;
+  class MockDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(RealDate.now() + nowOffset);
+      else super(...args);
+    }
+    static now() {
+      return RealDate.now() + nowOffset;
+    }
+  }
   let reloadCount = 0;
   let nextTimer = 0;
   const native = {
@@ -51,7 +62,13 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       }
     },
   };
-  const runtime = { connectNative: () => native, onInstalled: event(), onStartup: event(), onMessage: event() };
+  const runtime = {
+    connectNative: () => native,
+    onInstalled: event(),
+    onStartup: event(),
+    onMessage: event(),
+    ...(manifestVersion !== null ? { getManifest: () => ({ version: manifestVersion }) } : {}),
+  };
   const badgeHistory = [];
   const globalBadge = { text: '', color: undefined, title: '샛길' };
   const tabBadges = new Map();
@@ -109,6 +126,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   const tabs = { onRemoved: event(), onUpdated: event(), reload: async () => { reloadCount++; } };
   const context = vm.createContext({
     crypto: nodeCrypto.webcrypto,
+    Date: MockDate,
     TextEncoder,
     URL,
     chrome: {
@@ -273,6 +291,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       return false;
     },
     fireProxyError: (details) => vm.runInContext('chrome.proxy.onProxyError', context).fire(details),
+    advanceTime: (ms) => { nowOffset += ms; },
     settle: async () => {
       await vm.runInContext('syncInFlight ?? Promise.resolve()', context);
       await vm.runInContext('stateApplyChain', context);
@@ -849,4 +868,56 @@ test('saetgil_open_app forwards a settings target to the native host', { timeout
   const rejected = await ext.message({ type: 'saetgil_open_app', target: 'quit' });
   assert.equal(rejected.ok, false);
   assert.equal(ext.sentPayloads.slice(before).some((p) => p.cmd === 'open_app'), false);
+});
+
+test('ext_ping includes manifest version on startup and native recovery, and register_451 omits ttl_secs', async () => {
+  const ext = boot({ respond: () => on(60501), manifestVersion: '1.0.4' });
+  await ext.sync();
+  const firstPing = ext.sentPayloads.find((p) => p.cmd === 'ext_ping');
+  assert.equal(firstPing?.ext_version, '1.0.4');
+
+  await ext.state(on(60501));
+  await ext.state(null);
+  const before = ext.sentPayloads.length;
+  await ext.state(on(60502));
+  const recoveryPing = ext.sentPayloads.slice(before).find((p) => p.cmd === 'ext_ping');
+  assert.equal(recoveryPing?.ext_version, '1.0.4');
+
+  const p = ext.trigger451(1, 'https://ttl451.example/page');
+  await new Promise(setImmediate);
+  const reg = ext.sentPayloads.find((m) => m.cmd === 'register_451');
+  assert.equal(reg.host, 'ttl451.example');
+  assert.equal('ttl_secs' in reg, false);
+  ext.fireNative({ id: reg.id, ok: true, enabled: true });
+  await p;
+});
+
+test('exit unavailable on register_451 badges tab without reload and retries after 60s cooldown', async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'host_failure') return { ok: true };
+      if (m.cmd === 'register_451') return { ok: false, error: 'exit unavailable' };
+      return undefined;
+    },
+  });
+  await ext.sync();
+  await ext.trigger451(5, 'https://wgdown451.example/page');
+
+  assert.equal(ext.reloadCount(), 0);
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 5 && b.text === '!'));
+  const title = ext.badgeHistory.find((b) => b.tabId === 5 && b.title);
+  assert.equal(title.title, '샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)');
+  assert.equal((await ext.siteStatus('wgdown451.example')).geo451, true);
+
+  // Within 60s cooldown -> skipped
+  ext.advanceTime(10_000);
+  await ext.trigger451(6, 'https://wgdown451.example/other');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+
+  // Past 60s cooldown -> retries register_451
+  ext.advanceTime(51_000);
+  await ext.trigger451(6, 'https://wgdown451.example/other');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 2);
 });

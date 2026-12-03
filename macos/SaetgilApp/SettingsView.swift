@@ -32,7 +32,7 @@ enum SettingsTab: String, CaseIterable {
 struct SettingsModel: Equatable {
     var launchAtLogin: Bool
     var launchAtLoginBusy: Bool
-    var extensionConnected: Bool
+    var extensionStatus: ExtensionStatus
 
     var autoRecover: Bool
     var server: ServerChoice
@@ -197,7 +197,8 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 12)
-                    Text(model.extensionConnected ? String(localized: "연결됨") : String(localized: "연결 해제됨"))
+                    Text(model.extensionStatus.label)
+                        .foregroundStyle(model.extensionStatus.isWarning ? Color.orange : Color.primary)
                     Button("설치 안내…") { actions.showInstallGuide() }
                         .controlSize(.small)
                 }
@@ -250,6 +251,23 @@ struct SettingsView: View {
             Button("지금 업데이트") { actions.installUpdate() }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+        case .downloading(let progress):
+            if let progress {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+                    .frame(width: 120)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+                    .frame(width: 120)
+            }
+            Text("내려받는 중…")
+                .foregroundStyle(.secondary)
+        case .verifying:
+            Text("확인 중…")
+                .foregroundStyle(.secondary)
         case .installing:
             Text("업데이트 중…")
                 .foregroundStyle(.secondary)
@@ -408,11 +426,8 @@ struct SettingsView: View {
 
     private var historyTab: some View {
         SettingsPage {
-            SettingsSection("오늘") {
-                countRow("복구", model.counts.today)
-            }
-
             SettingsSection("이번 세션") {
+                countRow("합계", model.counts.total)
                 countRow("DoH 복구", model.counts.doh)
                 countRow("로컬 우회", model.counts.local)
                 countRow("서버 경유 복구", model.counts.server)

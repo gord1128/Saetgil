@@ -18,6 +18,8 @@ struct NmIncoming {
     #[serde(default)]
     ttl_secs: Option<u64>,
     #[serde(default)]
+    ext_version: Option<String>,
+    #[serde(default)]
     target: Option<String>,
 }
 
@@ -196,6 +198,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
                 "cmd": req.cmd,
                 "host": req.host,
                 "ttl_secs": req.ttl_secs,
+                "ext_version": req.ext_version,
             });
 
             let reply = handle.block_on(forward_to_nm_sock(&rpc_sock, &fwd.to_string()));

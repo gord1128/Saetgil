@@ -238,7 +238,7 @@ struct ServerCardText: Equatable {
     }
 
     init(choice: ServerChoice, wireGuard: WireGuardServerLabel?, hasWireGuardConfig: Bool,
-         wireGuardError: String, proxyURL: String, proxyError: String? = nil) {
+         wireGuardState: String = "off", wireGuardError: String, proxyURL: String, proxyError: String? = nil) {
         switch choice {
         case .wireGuard:
             if let wireGuard {
@@ -250,8 +250,20 @@ struct ServerCardText: Equatable {
                     subtitle = String(localized: "구성 파일 필요")
                     isWarning = true
                 } else {
-                    subtitle = String(localized: "WireGuard 서버")
-                    isWarning = false
+                    switch wireGuardState {
+                    case "up":
+                        subtitle = String(localized: "WireGuard 서버")
+                        isWarning = false
+                    case "connecting":
+                        subtitle = String(localized: "연결 중…")
+                        isWarning = false
+                    case "error":
+                        subtitle = String(localized: "오류")
+                        isWarning = true
+                    default:
+                        subtitle = String(localized: "연결 안 됨")
+                        isWarning = true
+                    }
                 }
             } else {
                 title = "WireGuard"
@@ -320,7 +332,7 @@ enum AppRoute: Equatable {
 // MARK: - Recovery counters
 
 struct RecoveryCounts: Equatable {
-    let today: UInt64
+    let total: UInt64
     let doh: UInt64
     let local: UInt64
     let server: UInt64
@@ -329,7 +341,50 @@ struct RecoveryCounts: Equatable {
         doh = m.doh_recover_ok
         local = m.local_split_ok + m.http_https_upgrade
         server = m.stage2_ok + m.http_451_ok
-        today = doh + local + server
+        total = doh + local + server
+    }
+}
+
+// MARK: - Extension version check
+
+func parseExtensionManifestVersion(_ data: Data) -> String? {
+    struct Manifest: Decodable { let version: String? }
+    guard let decoded = try? JSONDecoder().decode(Manifest.self, from: data),
+          let version = decoded.version?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !version.isEmpty else {
+        return nil
+    }
+    return version
+}
+
+enum ExtensionStatus: Equatable {
+    case disconnected
+    case connected
+    case reloadNeeded
+
+    static func evaluate(connected: Bool, reportedVersion: String?, bundledVersion: String?) -> ExtensionStatus {
+        guard connected else { return .disconnected }
+        guard let bundled = bundledVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundled.isEmpty else {
+            return .connected
+        }
+        let reported = reportedVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let reported, !reported.isEmpty, reported == bundled else {
+            return .reloadNeeded
+        }
+        return .connected
+    }
+
+    var label: String {
+        switch self {
+        case .disconnected: return String(localized: "연결 해제됨")
+        case .connected: return String(localized: "연결됨")
+        case .reloadNeeded: return String(localized: "새로고침 필요")
+        }
+    }
+
+    var isWarning: Bool {
+        self == .reloadNeeded
     }
 }
 // MARK: - Appearance

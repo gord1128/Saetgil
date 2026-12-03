@@ -64,12 +64,20 @@ func testWireGuardServerLabel() {
 
 func testServerCardText() {
     let jp = WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP")
-    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardError: "", proxyURL: ""),
-               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "WireGuard 서버", isWarning: false), "wg")
-    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: ""),
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardState: "up", wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "WireGuard 서버", isWarning: false), "wg up")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardState: "connecting", wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "연결 중…", isWarning: false), "wg connecting")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardState: "off", wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "연결 안 됨", isWarning: true), "wg off")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardState: "down", wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "연결 안 됨", isWarning: true), "wg down")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardState: "error", wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "오류", isWarning: true), "wg error state without message")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: nil, hasWireGuardConfig: false, wireGuardState: "off", wireGuardError: "", proxyURL: ""),
                ServerCardText(title: "WireGuard", subtitle: "구성 파일 필요", isWarning: true), "wg missing")
-    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardError: "핸드셰이크 실패", proxyURL: ""),
-               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "핸드셰이크 실패", isWarning: true), "wg error")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardState: "connecting", wireGuardError: "핸드셰이크 실패", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "핸드셰이크 실패", isWarning: true), "wg error text wins")
     checkEqual(ServerCardText(choice: .proxy, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "https://p.example.net:8443"),
                ServerCardText(title: "p.example.net", subtitle: "프록시 서버", isWarning: false), "proxy")
     checkEqual(ServerCardText(choice: .proxy, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: ""),
@@ -93,7 +101,33 @@ func testRecoveryCounts() {
     var m = MetricsSnapshot()
     m.doh_recover_ok = 3; m.local_split_ok = 5; m.http_https_upgrade = 1; m.stage2_ok = 2; m.http_451_ok = 1
     let c = RecoveryCounts(m)
-    checkEqual([c.today, c.doh, c.local, c.server], [12, 3, 6, 3], "today = sum, local = split+upgrade, server = stage2+451")
+    checkEqual([c.total, c.doh, c.local, c.server], [12, 3, 6, 3], "total = sum, local = split+upgrade, server = stage2+451")
+}
+
+func testExtensionStatus() {
+    checkEqual(ExtensionStatus.evaluate(connected: false, reportedVersion: "1.0.4", bundledVersion: "1.0.4"),
+               .disconnected, "disconnected ignores matching version")
+    checkEqual(ExtensionStatus.evaluate(connected: true, reportedVersion: "1.0.4", bundledVersion: "1.0.4"),
+               .connected, "matching version is connected")
+    checkEqual(ExtensionStatus.evaluate(connected: true, reportedVersion: "1.0.3", bundledVersion: "1.0.4"),
+               .reloadNeeded, "mismatched version needs reload")
+    checkEqual(ExtensionStatus.evaluate(connected: true, reportedVersion: nil, bundledVersion: "1.0.4"),
+               .reloadNeeded, "missing reported version while connected needs reload")
+    checkEqual(ExtensionStatus.evaluate(connected: true, reportedVersion: " ", bundledVersion: "1.0.4"),
+               .reloadNeeded, "empty reported version while connected needs reload")
+    checkEqual(ExtensionStatus.evaluate(connected: true, reportedVersion: nil, bundledVersion: nil),
+               .connected, "missing bundled version falls back to connected")
+
+    checkEqual(ExtensionStatus.connected.label, "연결됨", "connected label")
+    checkEqual(ExtensionStatus.disconnected.label, "연결 해제됨", "disconnected label")
+    checkEqual(ExtensionStatus.reloadNeeded.label, "새로고침 필요", "reloadNeeded label")
+    checkEqual([ExtensionStatus.disconnected.isWarning, ExtensionStatus.connected.isWarning, ExtensionStatus.reloadNeeded.isWarning],
+               [false, false, true], "only reloadNeeded is warning")
+
+    let manifest = Data(#"{"manifest_version":3,"version":"1.0.4"}"#.utf8)
+    checkEqual(parseExtensionManifestVersion(manifest), "1.0.4", "parses manifest version")
+    check(parseExtensionManifestVersion(Data("{}".utf8)) == nil, "missing version returns nil")
+    check(parseExtensionManifestVersion(Data("not json".utf8)) == nil, "invalid json returns nil")
 }
 func testAppAppearance() {
     checkEqual(AppAppearance.allCases.map(\.rawValue), ["system", "light", "dark"], "stored values")

@@ -328,7 +328,7 @@ async fn handle_ipc_line(
             (simple_resp(st, true, None), false)
         }
         "ext_ping" => {
-            metrics.mark_ext_seen();
+            metrics.mark_ext_seen_with_version(req.ext_version.as_deref());
             let st = ctrl.lock().await.status();
             (simple_resp(st, true, None), false)
         }
@@ -339,10 +339,17 @@ async fn handle_ipc_line(
             let Some(host) = req.host.as_deref() else {
                 return (simple_resp(st, false, Some("missing host".into())), false);
             };
-            // Without a Stage-2 exit there is nothing to retry through: refuse, so no direct
-            // tunnel is killed and the extension does not reload the tab for nothing.
-            if guard.proxy_config.exit().is_none() {
-                return (simple_resp(st, false, Some("no external proxy".into())), false);
+            // Without a Stage-2 exit (or with a WireGuard tunnel that is not up) there is
+            // nothing to retry through: refuse, so no direct tunnel is killed and the extension
+            // does not reload the tab for nothing.
+            match guard.proxy_config.exit() {
+                None => {
+                    return (simple_resp(st, false, Some("no external proxy".into())), false);
+                }
+                Some(Exit::Wg(wg)) if wg.status().state != "up" => {
+                    return (simple_resp(st, false, Some("exit unavailable".into())), false);
+                }
+                Some(Exit::Wg(_) | Exit::Proxy(_)) => {}
             }
             guard.proxy_config.session451.register(host, req.ttl_secs);
             (simple_resp(st, true, None), false)
@@ -978,4 +985,136 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    fn make_test_controller(dir: &Path, cfg: AppConfig) -> (Arc<Mutex<DaemonController>>, Arc<SessionMetrics>) {
+        let cfg_path = dir.join("config.json");
+        let wg_exit = Arc::new(WgSlot::for_config(&cfg_path));
+        let metrics = Arc::new(SessionMetrics::default());
+        let (state_tx, _state_rx) = watch::channel(ProxyState {
+            enabled: true,
+            proxy_port: 54321,
+            generation: 1,
+            config_revision: 0,
+        });
+        let proxy_config = Arc::new(ProxyConfig {
+            doh: Arc::new(DohClient::new(true, HashMap::new())),
+            negative_cache: Arc::new(NegativeDnsCache::new()),
+            session451: Session451Table::new(),
+            metrics: metrics.clone(),
+            split_suffixes: Arc::new(RwLock::new(Vec::new())),
+            app_config: Arc::new(RwLock::new(cfg)),
+            cli_sinkhole_ips: Vec::new(),
+            test_resolve: HashMap::new(),
+            allow_test_loopback: true,
+            known_split_hosts: Arc::new(HostMemory::known_split()),
+            ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            recovery_log: None,
+            wg_exit,
+        });
+        let ctrl = Arc::new(Mutex::new(DaemonController {
+            state_tx,
+            listener_task: None,
+            proxy_config,
+            config_path: cfg_path,
+            cli_split_suffixes: Arc::new(Vec::new()),
+            extra_split_suffixes: Arc::new(RwLock::new(Vec::new())),
+            split_suffixes: Arc::new(RwLock::new(Vec::new())),
+        }));
+        (ctrl, metrics)
+    }
+
+    #[tokio::test]
+    async fn test_handle_ipc_ext_ping_records_ext_version() {
+        let dir = std::env::temp_dir().join(format!("saetgil-main-ipc-ver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (ctrl, metrics) = make_test_controller(&dir, AppConfig::default());
+
+        let (resp, quit) = handle_ipc_line(
+            r#"{"cmd":"ext_ping","ext_version":"1.0.4"}"#,
+            SocketRole::Nm,
+            &ctrl,
+            &metrics,
+        )
+        .await;
+        assert!(resp.ok && !quit);
+
+        let (mresp, _) = handle_ipc_line(r#"{"cmd":"metrics"}"#, SocketRole::Ui, &ctrl, &metrics).await;
+        assert!(mresp.ok);
+        assert_eq!(mresp.metrics.unwrap().ext_version.as_deref(), Some("1.0.4"));
+
+        let (resp2, _) = handle_ipc_line(r#"{"cmd":"ext_ping"}"#, SocketRole::Nm, &ctrl, &metrics).await;
+        assert!(resp2.ok);
+        let (mresp2, _) = handle_ipc_line(r#"{"cmd":"metrics"}"#, SocketRole::Ui, &ctrl, &metrics).await;
+        assert_eq!(mresp2.metrics.unwrap().ext_version, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_handle_ipc_register_451_refuses_when_wg_not_up() {
+        let dir = std::env::temp_dir().join(format!("saetgil-main-ipc-451-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("wireguard")).unwrap();
+
+        // 1. No exit configured -> "no external proxy"
+        let (ctrl, metrics) = make_test_controller(&dir, AppConfig::default());
+        let (resp, _) = handle_ipc_line(
+            r#"{"cmd":"register_451","host":"blocked451.example"}"#,
+            SocketRole::Nm,
+            &ctrl,
+            &metrics,
+        )
+        .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.as_deref(), Some("no external proxy"));
+
+        // 2. WireGuard exit starting ("connecting", not "up") -> "exit unavailable"
+        let conf = "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = 127.0.0.1:1\n";
+        fs::write(dir.join("wireguard/exit.conf"), conf).unwrap();
+        {
+            let guard = ctrl.lock().await;
+            guard.proxy_config.wg_exit.sync(true).unwrap();
+        }
+        let (resp_wg, _) = handle_ipc_line(
+            r#"{"cmd":"register_451","host":"blocked451.example"}"#,
+            SocketRole::Nm,
+            &ctrl,
+            &metrics,
+        )
+        .await;
+        assert!(!resp_wg.ok);
+        assert_eq!(resp_wg.error.as_deref(), Some("exit unavailable"));
+        {
+            let guard = ctrl.lock().await;
+            assert!(!guard.proxy_config.session451.is_active("blocked451.example"));
+            guard.proxy_config.wg_exit.sync(false).unwrap();
+        }
+
+        // 3. External HTTP proxy exit configured -> accepted
+        let cfg = AppConfig {
+            external_proxy_enabled: true,
+            external_proxy_url: "http://127.0.0.1:8080".into(),
+            ..Default::default()
+        };
+        cfg.parse_external_proxy(true).unwrap();
+        let (ctrl_proxy, metrics_proxy) = make_test_controller(&dir, cfg);
+        let (resp_ok, _) = handle_ipc_line(
+            r#"{"cmd":"register_451","host":"blocked451.example"}"#,
+            SocketRole::Nm,
+            &ctrl_proxy,
+            &metrics_proxy,
+        )
+        .await;
+        assert!(resp_ok.ok);
+        assert!(ctrl_proxy.lock().await.proxy_config.session451.is_active("blocked451.example"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

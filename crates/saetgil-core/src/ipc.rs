@@ -121,6 +121,8 @@ pub struct IpcRequest {
     #[serde(default)]
     pub ttl_secs: Option<u64>,
     #[serde(default)]
+    pub ext_version: Option<String>,
+    #[serde(default)]
     pub config: Option<AppConfig>,
 }
 
@@ -420,6 +422,7 @@ pub async fn send_ctl_command(sock_path: &Path, cmd: &str) -> io::Result<IpcResp
         cmd: cmd.to_string(),
         host: None,
         ttl_secs: None,
+        ext_version: None,
         config: None,
     })?;
     send_ctl_raw(sock_path, &req).await

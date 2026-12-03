@@ -328,7 +328,8 @@ private func testPruneOldUpdateCache() {
 
     let oldStaging = dir.appendingPathComponent("staging-old", isDirectory: true)
     let oldZip = dir.appendingPathComponent("Saetgil-1.0.0.zip")
-    let oldLog = dir.appendingPathComponent("install-1.0.0.log")
+    let olderLog = dir.appendingPathComponent("install-1.0.0.log")
+    let newestLog = dir.appendingPathComponent("install-1.0.1.log")
     let newStaging = dir.appendingPathComponent("staging-new", isDirectory: true)
     let newZip = dir.appendingPathComponent("Saetgil-1.1.0.zip")
     let unrelated = dir.appendingPathComponent("notes.txt")
@@ -336,13 +337,16 @@ private func testPruneOldUpdateCache() {
     try! fm.createDirectory(at: oldStaging, withIntermediateDirectories: true)
     try! fm.createDirectory(at: newStaging, withIntermediateDirectories: true)
     try! Data("zip".utf8).write(to: oldZip)
-    try! Data("log".utf8).write(to: oldLog)
+    try! Data("older log".utf8).write(to: olderLog)
+    try! Data("newest log".utf8).write(to: newestLog)
     try! Data("zip".utf8).write(to: newZip)
     try! Data("keep".utf8).write(to: unrelated)
 
-    for url in [oldStaging, oldZip, oldLog, unrelated] {
+    let olderDate = now.addingTimeInterval(-240)
+    for url in [oldStaging, oldZip, newestLog, unrelated] {
         try! fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: url.path)
     }
+    try! fm.setAttributes([.modificationDate: olderDate], ofItemAtPath: olderLog.path)
     for url in [newStaging, newZip] {
         try! fm.setAttributes([.modificationDate: newDate], ofItemAtPath: url.path)
     }
@@ -351,8 +355,31 @@ private func testPruneOldUpdateCache() {
 
     check(!fm.fileExists(atPath: oldStaging.path), "old staging folder removed")
     check(!fm.fileExists(atPath: oldZip.path), "old zip removed")
-    check(!fm.fileExists(atPath: oldLog.path), "old install log removed")
+    check(!fm.fileExists(atPath: olderLog.path), "older install log removed")
+    check(fm.fileExists(atPath: newestLog.path), "newest install log kept even when older than cutoff")
     check(fm.fileExists(atPath: newStaging.path), "new staging folder kept")
     check(fm.fileExists(atPath: newZip.path), "new zip kept")
     check(fm.fileExists(atPath: unrelated.path), "unrelated file kept")
+}
+
+func testStaleUpdateCacheEntries() {
+    let now = Date()
+    let t1 = now.addingTimeInterval(-300)
+    let t2 = now.addingTimeInterval(-100)
+    let t3 = now.addingTimeInterval(30)
+
+    let entries: [(name: String, modified: Date)] = [
+        ("install-1.0.0.log", t1),
+        ("install-1.0.2.log", t2),
+        ("staging-old", t1),
+        ("staging-new", t3),
+        ("Saetgil-1.0.0.zip", t2),
+        ("Saetgil-1.0.3.zip", t3),
+        ("other.log", t1),
+    ]
+    let stale = Set(staleUpdateCacheEntries(entries, olderThan: now))
+    checkEqual(stale, Set(["install-1.0.0.log", "staging-old", "Saetgil-1.0.0.zip"]), "keeps newest install log and non-managed files")
+
+    let singleOldLog = staleUpdateCacheEntries([("install-1.0.0.log", t1)], olderThan: now)
+    checkEqual(singleOldLog, [], "single install log kept even when older than cutoff")
 }

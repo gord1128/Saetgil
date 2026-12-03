@@ -50,8 +50,19 @@ enum UpdateState: Equatable, Sendable {
     case checking
     case upToDate
     case available(ReleaseCandidate)
+    case downloading(Double?)
+    case verifying
     case installing
     case failed(String)
+
+    var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        case .idle, .upToDate, .available, .failed:
+            return false
+        }
+    }
 }
 
 /// Monotonic generation token used by `Updater` to discard stale check/install replies.
@@ -131,22 +142,50 @@ func validateExtractedUpdate(in workDir: URL) throws -> (appURL: URL, installerU
     return (appURL, installerURL)
 }
 
-/// Removes stale `staging-*`, `Saetgil-*.zip`, and `install-*.log` entries older than `cutoff`.
-func pruneOldUpdateCache(in updatesDir: URL, olderThan cutoff: Date) {
-    let fm = FileManager.default
-    guard let entries = try? fm.contentsOfDirectory(atPath: updatesDir.path) else { return }
-    for name in entries {
-        let isManagedArtifact = name.hasPrefix("staging-")
+/// Returns names of managed update-cache entries that should be deleted.
+/// Keeps the newest `install-*.log` by modification date; older `install-*.log`,
+/// `staging-*`, and `Saetgil-*.zip` entries older than `cutoff` are returned.
+func staleUpdateCacheEntries(_ entries: [(name: String, modified: Date)], olderThan cutoff: Date) -> [String] {
+    let newestInstallLog = entries
+        .filter { $0.name.hasPrefix("install-") && $0.name.hasSuffix(".log") }
+        .max { lhs, rhs in
+            lhs.modified != rhs.modified ? lhs.modified < rhs.modified : lhs.name < rhs.name
+        }?
+        .name
+
+    var stale: [String] = []
+    for entry in entries {
+        let name = entry.name
+        let isInstallLog = name.hasPrefix("install-") && name.hasSuffix(".log")
+        let isManaged = name.hasPrefix("staging-")
             || (name.hasPrefix("Saetgil-") && name.hasSuffix(".zip"))
-            || (name.hasPrefix("install-") && name.hasSuffix(".log"))
-        guard isManagedArtifact else { continue }
-        let entryURL = updatesDir.appendingPathComponent(name)
-        guard let attrs = try? fm.attributesOfItem(atPath: entryURL.path),
-              let mtime = attrs[.modificationDate] as? Date,
-              mtime < cutoff else {
+            || isInstallLog
+        guard isManaged else { continue }
+        if isInstallLog && name == newestInstallLog {
             continue
         }
-        try? fm.removeItem(at: entryURL)
+        if entry.modified < cutoff {
+            stale.append(name)
+        }
+    }
+    return stale
+}
+
+/// Removes stale `staging-*`, `Saetgil-*.zip`, and `install-*.log` entries older than `cutoff`,
+/// preserving the most recent `install-*.log`.
+func pruneOldUpdateCache(in updatesDir: URL, olderThan cutoff: Date) {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: updatesDir.path) else { return }
+    let entries: [(name: String, modified: Date)] = names.compactMap { name in
+        let entryURL = updatesDir.appendingPathComponent(name)
+        guard let attrs = try? fm.attributesOfItem(atPath: entryURL.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        return (name, mtime)
+    }
+    for name in staleUpdateCacheEntries(entries, olderThan: cutoff) {
+        try? fm.removeItem(at: updatesDir.appendingPathComponent(name))
     }
 }
 

@@ -3,7 +3,7 @@ import SwiftUI
 
 func mainView(state: ConnectionState, isOn: Bool, toggleEnabled: Bool,
               server: ServerCardText, choice: ServerChoice,
-              extensionConnected: Bool) -> MainWindowView {
+              extensionStatus: ExtensionStatus) -> MainWindowView {
     MainWindowView(
         model: MainWindowState(
             state: state,
@@ -11,7 +11,7 @@ func mainView(state: ConnectionState, isOn: Bool, toggleEnabled: Bool,
             toggleEnabled: toggleEnabled,
             server: server,
             serverChoice: choice,
-            extensionConnected: extensionConnected
+            extensionStatus: extensionStatus
         ),
         onToggle: { _ in },
         onChooseServer: { _ in },
@@ -22,20 +22,20 @@ func mainView(state: ConnectionState, isOn: Bool, toggleEnabled: Bool,
 
 let onServer = ServerCardText(title: "일본 · JP-FREE#32", subtitle: "WireGuard 서버", isWarning: false)
 let offServer = ServerCardText(choice: .off, wireGuard: nil, hasWireGuardConfig: false,
-                               wireGuardError: "", proxyURL: "")
+                               wireGuardState: "off", wireGuardError: "", proxyURL: "")
 
 let variants: [(name: String, view: MainWindowView, appearance: NSAppearance.Name)] = [
     ("main-on-light.png",
      mainView(state: .connected, isOn: true, toggleEnabled: true,
-              server: onServer, choice: .wireGuard, extensionConnected: true),
+              server: onServer, choice: .wireGuard, extensionStatus: .connected),
      .aqua),
     ("main-on-dark.png",
      mainView(state: .connected, isOn: true, toggleEnabled: true,
-              server: onServer, choice: .wireGuard, extensionConnected: true),
+              server: onServer, choice: .wireGuard, extensionStatus: .connected),
      .darkAqua),
     ("main-off-light.png",
      mainView(state: .off, isOn: false, toggleEnabled: true,
-              server: offServer, choice: .off, extensionConnected: false),
+              server: offServer, choice: .off, extensionStatus: .disconnected),
      .aqua),
 ]
 

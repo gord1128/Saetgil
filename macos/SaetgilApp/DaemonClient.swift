@@ -57,6 +57,7 @@ final class DaemonClient: ObservableObject {
     @Published var wireGuardServer: WireGuardServerLabel? = nil
     @Published var wireGuardImportFeedback: String? = nil
     @Published var wireGuardImportIsError: Bool = false
+    let bundledExtensionVersion: String?
 
     private var timer: Timer?
     private let runDir: String
@@ -96,6 +97,7 @@ final class DaemonClient: ObservableObject {
         self.launchAtLogin = Self.isLaunchAgentInstalled()
         self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
         self.wireGuardServer = Self.loadWireGuardServerLabel()
+        self.bundledExtensionVersion = Self.loadBundledExtensionVersion()
         installNativeMessagingManifestIfBundled()
         syncBundledExtensionFolder()
         refreshAll()
@@ -184,6 +186,24 @@ final class DaemonClient: ObservableObject {
             enabled: enabled,
             extConnected: metrics.ext_connected
         )
+    }
+
+    var extensionStatus: ExtensionStatus {
+        ExtensionStatus.evaluate(
+            connected: reachable && metrics.ext_connected,
+            reportedVersion: metrics.ext_version,
+            bundledVersion: bundledExtensionVersion
+        )
+    }
+
+    private static func loadBundledExtensionVersion() -> String? {
+        guard let url = Bundle.main.resourceURL?
+            .appendingPathComponent("Extension", isDirectory: true)
+            .appendingPathComponent("manifest.json"),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return parseExtensionManifestVersion(data)
     }
 
     private static var unreachableProxyMessage: String {

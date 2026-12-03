@@ -61,6 +61,7 @@
 "로그인 시 열기" = "Open at Login";
 "브라우저 확장" = "Browser Extension";
 "Aside, Chrome 등 Chromium 브라우저" = "Chromium browsers such as Aside and Chrome";
+"새로고침 필요" = "Reload Needed";
 "설치 안내…" = "Setup Guide…";
 "확장 폴더" = "Extension Folder";
 "Finder에서 보기" = "Show in Finder";
@@ -71,6 +72,7 @@
 "최신 상태입니다" = "Up to date";
 "새 버전 %@" = "Version %@ available";
 "지금 업데이트" = "Update Now";
+"내려받는 중…" = "Downloading…";
 "업데이트 중…" = "Updating…";
 
 /* Settings: Connection */
@@ -99,9 +101,8 @@
 "적용됨" = "Applied";
 
 /* Settings: History */
-"오늘" = "Today";
-"복구" = "Recoveries";
 "이번 세션" = "This Session";
+"합계" = "Total";
 "DoH 복구" = "DoH Recovery";
 "로컬 우회" = "Local Bypass";
 "서버 경유 복구" = "Server Recovery";

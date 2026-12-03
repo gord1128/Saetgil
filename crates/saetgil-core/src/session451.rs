@@ -3,14 +3,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-const DEFAULT_TTL_SECS: u64 = 30;
+const DEFAULT_TTL_SECS: u64 = 600;
+const MIN_TTL_SECS: u64 = 2;
+const MAX_TTL_SECS: u64 = 600;
 const DEFAULT_MAX_CONNS_PER_HOST: usize = 16;
 
 #[derive(Debug, Clone)]
 struct Session451Entry {
+    ttl: Duration,
     expires_at: Instant,
     active_conns: usize,
     max_conns: usize,
+    recovery_logged: bool,
 }
 
 pub struct Session451Table {
@@ -35,6 +39,10 @@ impl Drop for ExitSlotGuard {
         let mut map = self.table.entries.lock().unwrap();
         if let Some(entry) = map.get_mut(&self.host) {
             entry.active_conns = entry.active_conns.saturating_sub(1);
+            let now = Instant::now();
+            if now < entry.expires_at {
+                entry.expires_at = now + entry.ttl;
+            }
         }
     }
 }
@@ -58,22 +66,43 @@ impl Session451Table {
         if key.is_empty() {
             return;
         }
-        let ttl = Duration::from_secs(ttl_secs.unwrap_or(DEFAULT_TTL_SECS).clamp(2, 120));
+        let ttl = Duration::from_secs(
+            ttl_secs
+                .unwrap_or(DEFAULT_TTL_SECS)
+                .clamp(MIN_TTL_SECS, MAX_TTL_SECS),
+        );
         {
             let mut map = self.entries.lock().unwrap();
             let active = map.get(&key).map(|e| e.active_conns).unwrap_or(0);
             map.insert(
                 key.clone(),
                 Session451Entry {
+                    ttl,
                     expires_at: Instant::now() + ttl,
                     active_conns: active,
                     max_conns: DEFAULT_MAX_CONNS_PER_HOST,
+                    recovery_logged: false,
                 },
             );
         }
         self.registered.notify_one();
         // Immediately terminate all open Stage-0 direct tunnels for this host before ACK.
         Self::bump_signal(&self.direct_kill, &key);
+    }
+
+    /// Marks the active registration for `host` as having logged its recovery, returning `true`
+    /// only on the first call after `register()`.
+    pub fn mark_recovery_logged(&self, host: &str) -> bool {
+        let key = Self::norm(host);
+        let mut map = self.entries.lock().unwrap();
+        let Some(entry) = map.get_mut(&key) else {
+            return false;
+        };
+        if entry.recovery_logged {
+            return false;
+        }
+        entry.recovery_logged = true;
+        true
     }
 
     pub fn unregister(&self, host: &str) {
@@ -114,7 +143,8 @@ impl Session451Table {
         let key = Self::norm(host);
         let mut map = self.entries.lock().unwrap();
         let entry = map.get_mut(&key)?;
-        if Instant::now() >= entry.expires_at {
+        let now = Instant::now();
+        if now >= entry.expires_at {
             map.remove(&key);
             drop(map);
             Self::bump_signal(&self.exit_kill, &key);
@@ -124,6 +154,7 @@ impl Session451Table {
             return None;
         }
         entry.active_conns += 1;
+        entry.expires_at = now + entry.ttl;
         Some(ExitSlotGuard {
             table: self.clone(),
             host: key,
@@ -242,5 +273,69 @@ mod tests {
         table.prune_unused_kill_channels();
         assert_eq!(table.direct_kill.lock().unwrap().keys().collect::<Vec<_>>(), ["live.example"]);
         assert!(table.exit_kill.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_default_and_capped_ttl() {
+        let table = Session451Table::new();
+        table.register("default.example", None);
+        table.register("capped.example", Some(9999));
+        table.register("min.example", Some(0));
+
+        let map = table.entries.lock().unwrap();
+        assert_eq!(map.get("default.example").unwrap().ttl, Duration::from_secs(600));
+        assert_eq!(map.get("capped.example").unwrap().ttl, Duration::from_secs(600));
+        assert_eq!(map.get("min.example").unwrap().ttl, Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn test_sliding_ttl_renewal_on_acquire_and_drop() {
+        let table = Session451Table::new();
+        table.register("slide.example", Some(2));
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let slot = table.try_acquire_exit_slot("slide.example").unwrap();
+        // Acquire pushed expiry to ~2s from now; wait past the original 2s registration window.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(table.is_active("slide.example"));
+
+        let acquired_deadline = table.entries.lock().unwrap().get("slide.example").unwrap().expires_at;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(slot);
+        let dropped_deadline = table.entries.lock().unwrap().get("slide.example").unwrap().expires_at;
+        assert!(dropped_deadline > acquired_deadline);
+
+        // Wait past the previous acquire deadline; drop pushed it forward again.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(table.is_active("slide.example"));
+
+        // Dropping a slot after the entry has already expired must not resurrect it.
+        table.register("expired.example", Some(2));
+        let stale_slot = table.try_acquire_exit_slot("expired.example").unwrap();
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert!(!table.is_active("expired.example"));
+        drop(stale_slot);
+        assert!(!table.is_active("expired.example"));
+    }
+
+    #[test]
+    fn test_mark_recovery_logged_once_per_registration() {
+        let table = Session451Table::new();
+        assert!(!table.mark_recovery_logged("rec.example"));
+
+        table.register("rec.example", Some(60));
+        assert!(table.mark_recovery_logged("rec.example"));
+        assert!(!table.mark_recovery_logged("rec.example"));
+        assert!(!table.mark_recovery_logged("REC.Example."));
+
+        // Sliding acquire and drop preserve the logged flag for the current registration.
+        let slot = table.try_acquire_exit_slot("rec.example").unwrap();
+        drop(slot);
+        assert!(!table.mark_recovery_logged("rec.example"));
+
+        // A fresh registration resets the flag so recovery logs once again.
+        table.register("rec.example", Some(60));
+        assert!(table.mark_recovery_logged("rec.example"));
+        assert!(!table.mark_recovery_logged("rec.example"));
     }
 }

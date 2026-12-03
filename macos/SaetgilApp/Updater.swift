@@ -52,7 +52,7 @@ final class Updater: ObservableObject {
 
     /// Manual check triggered from Settings.
     func check() {
-        guard state != .checking, state != .installing else { return }
+        guard !state.isBusy else { return }
         checkTask?.cancel()
         checkTask = nil
         let gen = operationGate.begin()
@@ -85,29 +85,58 @@ final class Updater: ObservableObject {
         checkTask?.cancel()
         checkTask = nil
         let gen = operationGate.begin()
-        state = .installing
+        state = .downloading(nil)
         let userAgent = "Saetgil/\(currentVersionString)"
         let updatesDir = AppPaths.updatesCacheDirectory
         let destAppURL = Bundle.main.bundleURL
+        let logURL = updatesDir.appendingPathComponent("install-\(candidate.version.string).log")
 
         installTask = Task { [weak self] in
+            guard let self else { return }
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try Self.probeAppManagementPermission(destAppURL: destAppURL)
                     try FileManager.default.createDirectory(at: updatesDir, withIntermediateDirectories: true)
+                    Self.appendUpdateLog("download start version=\(candidate.version.string)", to: logURL, truncate: true)
                 }.value
 
                 let shaLine = try await Self.downloadText(from: candidate.sha256URL, userAgent: userAgent)
                 let zipURL = updatesDir.appendingPathComponent("Saetgil-\(candidate.version.string).zip")
-                try await Self.downloadFile(from: candidate.zipURL, to: zipURL, userAgent: userAgent)
+                try await Self.downloadFile(from: candidate.zipURL, to: zipURL, userAgent: userAgent) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.operationGate.isCurrent(gen), case .downloading = self.state else { return }
+                        self.state = .downloading(progress)
+                    }
+                }
+                let zipBytes = (try? FileManager.default.attributesOfItem(atPath: zipURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+                Self.appendUpdateLog("download end bytes=\(zipBytes)", to: logURL)
 
-                try await Task.detached(priority: .userInitiated) {
-                    try Self.verifyExtractAndLaunchInstaller(
+                guard self.operationGate.isCurrent(gen) else { return }
+                self.state = .verifying
+
+                let extracted = try await Task.detached(priority: .userInitiated) {
+                    try Self.verifyAndExtractUpdate(
                         candidate: candidate,
                         zipURL: zipURL,
                         shaLine: shaLine,
                         updatesDir: updatesDir,
-                        destPath: destAppURL.path
+                        logURL: logURL
+                    )
+                }.value
+
+                guard self.operationGate.isCurrent(gen) else {
+                    try? FileManager.default.removeItem(at: extracted.workDir)
+                    return
+                }
+                self.state = .installing
+
+                try await Task.detached(priority: .userInitiated) { [weak self] in
+                    try Self.launchInstaller(
+                        workDir: extracted.workDir,
+                        extractedApp: extracted.appURL,
+                        installerScript: extracted.installerURL,
+                        destPath: destAppURL.path,
+                        logURL: logURL
                     ) { [weak self] status, logURL in
                         Task { @MainActor [weak self] in
                             guard let self, self.operationGate.isCurrent(gen) else { return }
@@ -133,10 +162,12 @@ final class Updater: ObservableObject {
                     }
                 }.value
             } catch UpdaterFailure.message(let message) {
-                guard let self, self.operationGate.isCurrent(gen) else { return }
+                guard self.operationGate.isCurrent(gen) else { return }
+                Self.appendUpdateLog("failed message=\(message)", to: logURL)
                 self.state = .failed(message)
             } catch {
-                guard let self, self.operationGate.isCurrent(gen) else { return }
+                guard self.operationGate.isCurrent(gen) else { return }
+                Self.appendUpdateLog("failed error=\(error.localizedDescription)", to: logURL)
                 self.state = .failed(String(localized: "업데이트 설치에 실패했습니다"))
             }
         }
@@ -144,7 +175,7 @@ final class Updater: ObservableObject {
 
     private func checkInBackground() async {
         guard let current = currentVersion else { return }
-        guard state != .checking, state != .installing else { return }
+        guard !state.isBusy else { return }
         checkTask?.cancel()
         let gen = operationGate.begin()
         let userAgent = "Saetgil/\(currentVersionString)"
@@ -153,7 +184,7 @@ final class Updater: ObservableObject {
             do {
                 let data = try await Self.fetchLatestReleaseJSON(userAgent: userAgent)
                 guard !Task.isCancelled, let self, self.operationGate.isCurrent(gen) else { return }
-                guard self.state != .checking, self.state != .installing else { return }
+                guard !self.state.isBusy else { return }
                 if let candidate = newerRelease(fromLatestJSON: data, current: current) {
                     self.state = .available(candidate)
                 }
@@ -193,37 +224,175 @@ final class Updater: ObservableObject {
         return text
     }
 
-    private nonisolated static func downloadFile(from url: URL, to destination: URL, userAgent: String) async throws {
+    private nonisolated static func appendUpdateLog(_ message: String, to logURL: URL, truncate: Bool = false) {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let line = "[\(formatter.string(from: Date()))] updater: \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if truncate || !FileManager.default.fileExists(atPath: logURL.path) {
+            try? data.write(to: logURL, options: .atomic)
+            return
+        }
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        }
+    }
+
+    private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        private let destination: URL
+        private let onProgress: @Sendable (Double?) -> Void
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var didFinishMove = false
+        private var failure: Error?
+        private var hasEmittedProgress = false
+        private var lastReportedFraction: Double?
+
+        init(destination: URL, onProgress: @escaping @Sendable (Double?) -> Void) {
+            self.destination = destination
+            self.onProgress = onProgress
+        }
+
+        func setContinuation(_ continuation: CheckedContinuation<Void, Error>) {
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        private func finish(with error: Error?) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            if let error {
+                cont?.resume(throwing: error)
+            } else {
+                cont?.resume(returning: ())
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            let next: Double?
+            if totalBytesExpectedToWrite > 0 {
+                next = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0), 1)
+            } else {
+                next = nil
+            }
+            lock.lock()
+            let shouldEmit: Bool
+            if !hasEmittedProgress {
+                shouldEmit = true
+            } else {
+                switch (lastReportedFraction, next) {
+                case (nil, nil):
+                    shouldEmit = false
+                case (nil, .some), (.some, nil):
+                    shouldEmit = true
+                case (.some(let prev), .some(let curr)):
+                    shouldEmit = abs(curr - prev) >= 0.01 || curr >= 1.0
+                }
+            }
+            if shouldEmit {
+                hasEmittedProgress = true
+                lastReportedFraction = next
+            }
+            lock.unlock()
+            if shouldEmit {
+                onProgress(next)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            guard let http = downloadTask.response as? HTTPURLResponse, http.statusCode == 200 else {
+                lock.lock()
+                failure = UpdaterFailure.message(String(localized: "업데이트 파일을 내려받지 못했습니다"))
+                lock.unlock()
+                return
+            }
+            let fm = FileManager.default
+            do {
+                if fm.fileExists(atPath: destination.path) {
+                    try? fm.removeItem(at: destination)
+                }
+                try fm.moveItem(at: location, to: destination)
+                lock.lock()
+                didFinishMove = true
+                lock.unlock()
+            } catch {
+                lock.lock()
+                failure = error
+                lock.unlock()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            let recordedFailure = failure
+            let moved = didFinishMove
+            lock.unlock()
+
+            if let error {
+                finish(with: error)
+            } else if let recordedFailure {
+                finish(with: recordedFailure)
+            } else if !moved {
+                finish(with: UpdaterFailure.message(String(localized: "업데이트 파일을 내려받지 못했습니다")))
+            } else {
+                finish(with: nil)
+            }
+            session.finishTasksAndInvalidate()
+        }
+    }
+
+    private nonisolated static func downloadFile(
+        from url: URL,
+        to destination: URL,
+        userAgent: String,
+        onProgress: @escaping @Sendable (Double?) -> Void
+    ) async throws {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 120
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
 
-        let (tempURL, response) = try await URLSession.shared.download(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            try? FileManager.default.removeItem(at: tempURL)
-            throw UpdaterFailure.message(String(localized: "업데이트 파일을 내려받지 못했습니다"))
+        let delegate = DownloadDelegate(destination: destination, onProgress: onProgress)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let task = session.downloadTask(with: request)
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                delegate.setContinuation(continuation)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
         }
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destination.path) {
-            try? fm.removeItem(at: destination)
-        }
-        try fm.moveItem(at: tempURL, to: destination)
     }
 
-    private nonisolated static func verifyExtractAndLaunchInstaller(
+    private nonisolated static func verifyAndExtractUpdate(
         candidate: ReleaseCandidate,
         zipURL: URL,
         shaLine: String,
         updatesDir: URL,
-        destPath: String,
-        onExit: @escaping @Sendable (Int32, URL) -> Void
-    ) throws {
+        logURL: URL
+    ) throws -> (workDir: URL, appURL: URL, installerURL: URL) {
         let fm = FileManager.default
         let workDir = updatesDir.appendingPathComponent("staging-\(UUID().uuidString)", isDirectory: true)
-        var launchedInstaller = false
+        var succeeded = false
         defer {
-            if !launchedInstaller {
+            if !succeeded {
                 try? fm.removeItem(at: workDir)
             }
         }
@@ -263,7 +432,27 @@ final class Updater: ObservableObject {
             throw UpdaterFailure.message(String(localized: "업데이트 서명 확인에 실패했습니다"))
         }
 
-        let logURL = updatesDir.appendingPathComponent("install-\(candidate.version.string).log")
+        appendUpdateLog("verify end", to: logURL)
+        succeeded = true
+        return (workDir, extractedApp, installerScript)
+    }
+
+    private nonisolated static func launchInstaller(
+        workDir: URL,
+        extractedApp: URL,
+        installerScript: URL,
+        destPath: String,
+        logURL: URL,
+        onExit: @escaping @Sendable (Int32, URL) -> Void
+    ) throws {
+        var launchedInstaller = false
+        defer {
+            if !launchedInstaller {
+                try? FileManager.default.removeItem(at: workDir)
+            }
+        }
+
+        appendUpdateLog("installer spawn", to: logURL)
         let pid = try spawnDetachedInstaller(
             scriptPath: installerScript.path,
             destPath: destPath,
@@ -309,7 +498,7 @@ final class Updater: ObservableObject {
         defer { posix_spawn_file_actions_destroy(&actions) }
 
         guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
-              posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_TRUNC, 0o644) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o644) == 0,
               posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) == 0 else {
             throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
         }

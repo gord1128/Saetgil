@@ -48,6 +48,7 @@ struct MetricsSnapshot: Codable, Equatable {
     var recovery_total_ms: UInt64 = 0
     var exit_node_active: Bool = false
     var ext_connected: Bool = false
+    var ext_version: String? = nil
     var wg_exit_state: String = "off"
     var wg_last_handshake_secs_ago: UInt64? = nil
     var wg_exit_error: String = ""
@@ -74,6 +75,7 @@ struct MetricsSnapshot: Codable, Equatable {
         recovery_total_ms = try c.decodeIfPresent(UInt64.self, forKey: .recovery_total_ms) ?? 0
         exit_node_active = try c.decodeIfPresent(Bool.self, forKey: .exit_node_active) ?? false
         ext_connected = try c.decodeIfPresent(Bool.self, forKey: .ext_connected) ?? false
+        ext_version = try c.decodeIfPresent(String.self, forKey: .ext_version)
         wg_exit_state = try c.decodeIfPresent(String.self, forKey: .wg_exit_state) ?? "off"
         wg_last_handshake_secs_ago = try c.decodeIfPresent(UInt64.self, forKey: .wg_last_handshake_secs_ago)
         wg_exit_error = try c.decodeIfPresent(String.self, forKey: .wg_exit_error) ?? ""
