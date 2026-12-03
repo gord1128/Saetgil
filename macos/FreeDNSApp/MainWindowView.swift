@@ -359,6 +359,8 @@ struct MainWindowView: View {
                                     }
                                 )
                             )
+                            HairlineDivider(inset: 14)
+                            wireGuardExitRow()
                         }
 
                         if client.config.external_proxy_enabled {
@@ -671,6 +673,97 @@ struct MainWindowView: View {
 
     /// Last known extension state is meaningless once the daemon stopped answering.
     private var extLive: Bool { client.reachable && client.metrics.ext_connected }
+
+    private var wireGuardExitStatus: (text: String, color: Color) {
+        guard client.config.wireguard_exit_enabled else {
+            return ("꺼짐", FreeDNSTheme.textSecondary)
+        }
+        switch client.metrics.wg_exit_state {
+        case "up":
+            if let secs = client.metrics.wg_last_handshake_secs_ago {
+                return ("연결됨 · 핸드셰이크 \(secs)초 전", FreeDNSTheme.statusGreen)
+            }
+            return ("연결됨", FreeDNSTheme.statusGreen)
+        case "connecting":
+            return ("연결 중…", FreeDNSTheme.statusAmber)
+        case "error":
+            let err = client.metrics.wg_exit_error.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (err.isEmpty ? "오류" : "오류: \(err)", FreeDNSTheme.statusRed)
+        default:
+            return ("꺼짐", FreeDNSTheme.textSecondary)
+        }
+    }
+
+    private func wireGuardExitRow() -> some View {
+        let status = wireGuardExitStatus
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("WireGuard 출구")
+                        .font(FreeDNSTheme.suitMedium(13))
+                    Text(status.text)
+                        .font(FreeDNSTheme.suitRegular(11))
+                        .foregroundColor(status.color)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(status.text)
+                }
+                Spacer(minLength: 8)
+                Toggle(
+                    "WireGuard 출구",
+                    isOn: Binding(
+                        get: { client.config.wireguard_exit_enabled },
+                        set: { val in
+                            var next = client.config
+                            next.wireguard_exit_enabled = val
+                            client.saveConfig(next)
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(FreeDNSTheme.accent)
+                .disabled(!client.hasWireGuardExitConfig && !client.config.wireguard_exit_enabled)
+                .help(
+                    client.hasWireGuardExitConfig
+                        ? "WireGuard 출구 사용"
+                        : "설정 파일을 먼저 가져오세요"
+                )
+            }
+
+            Text("IP 차단·451로 막힌 사이트만 이 출구로 보냅니다. 나머지는 직접 연결.")
+                .font(FreeDNSTheme.suitRegular(11))
+                .foregroundColor(FreeDNSTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button("설정 파일 가져오기…") {
+                    client.importWireGuardExitConfig()
+                }
+                .buttonStyle(SecondaryPillButtonStyle(compact: true))
+                Spacer(minLength: 4)
+            }
+
+            if !client.hasWireGuardExitConfig {
+                Text("설정 파일이 없습니다. Proton VPN 등에서 받은 .conf를 가져오세요.")
+                    .font(FreeDNSTheme.suitRegular(11))
+                    .foregroundColor(FreeDNSTheme.statusAmber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let msg = client.wireGuardImportFeedback {
+                Text(msg)
+                    .font(FreeDNSTheme.suitMedium(11.5))
+                    .foregroundColor(
+                        client.wireGuardImportIsError ? FreeDNSTheme.statusRed : FreeDNSTheme.statusGreen
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(msg)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
 
     private func applyAdvancedNetworkSettings() {
         let suffixes: [String]

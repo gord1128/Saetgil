@@ -15,7 +15,7 @@ mod watchdog;
 
 use crate::config::{default_config_path, load_config, save_config};
 use crate::doh::{DohClient, NegativeDnsCache};
-use crate::egress::test_external_proxy;
+use crate::egress::{test_external_proxy, Exit, WgSlot};
 use crate::ipc::{
     acquire_daemon_lock, bind_secure_socket, ensure_secure_run_dir, self_cdhash_and_app_bundle,
     send_ctl_command, send_ctl_raw, verify_peer, HostFailure, IpcRequest, IpcResponse, SocketRole,
@@ -340,7 +340,7 @@ async fn handle_ipc_line(
             };
             // Without a Stage-2 exit there is nothing to retry through: refuse, so no direct
             // tunnel is killed and the extension does not reload the tab for nothing.
-            if guard.proxy_config.parsed_external_proxy().is_none() {
+            if guard.proxy_config.exit().is_none() {
                 return (simple_resp(st, false, Some("no external proxy".into())), false);
             }
             guard.proxy_config.session451.register(host, req.ttl_secs);
@@ -359,15 +359,25 @@ async fn handle_ipc_line(
         "host_failure" => {
             let guard = ctrl.lock().await;
             let mut r = simple_resp(guard.status(), true, None);
-            r.failure = req.host.as_deref().and_then(|host| {
+            // An IP-blocked host goes through a working exit, so there is nothing to tell the
+            // user about; a WireGuard tunnel that is not up does not count.
+            let no_exit = match guard.proxy_config.exit() {
+                None => true,
+                Some(Exit::Wg(wg)) => wg.status().state != "up",
+                Some(Exit::Proxy(_)) => false,
+            };
+            r.failure = req.host.as_deref().filter(|_| no_exit).and_then(|host| {
                 guard.proxy_config.ip_blocked_hosts.contains(host).then(|| HostFailure { reason: "ip_block".into() })
             });
             (r, false)
         }
         "metrics" => {
-            let st = ctrl.lock().await.status();
-            let mut r = simple_resp(st, true, None);
-            r.metrics = Some(metrics.snapshot());
+            let guard = ctrl.lock().await;
+            let mut r = simple_resp(guard.status(), true, None);
+            let mut snap = metrics.snapshot();
+            (snap.wg_exit_state, snap.wg_last_handshake_secs_ago, snap.wg_exit_error) =
+                guard.proxy_config.wg_exit.status();
+            r.metrics = Some(snap);
             (r, false)
         }
         "get_config" => {
@@ -392,6 +402,7 @@ async fn handle_ipc_line(
                 session451,
                 known_split_hosts,
                 ip_blocked_hosts,
+                wg_exit,
                 state_tx,
                 allow_lb,
             ) = {
@@ -413,6 +424,7 @@ async fn handle_ipc_line(
                     guard.proxy_config.session451.clone(),
                     guard.proxy_config.known_split_hosts.clone(),
                     guard.proxy_config.ip_blocked_hosts.clone(),
+                    guard.proxy_config.wg_exit.clone(),
                     guard.state_tx.clone(),
                     guard.proxy_config.allow_test_loopback,
                 )
@@ -420,6 +432,12 @@ async fn handle_ipc_line(
             if let Err(err) = new_cfg.parse_external_proxy(allow_lb) {
                 return (simple_resp(st, false, Some(err)), false);
             }
+            if new_cfg.wireguard_exit_enabled {
+                if let Err(err) = wg_exit.load() {
+                    return (simple_resp(st, false, Some(err)), false);
+                }
+            }
+            let app_config_now = app_config.clone();
             let metrics_c = metrics.clone();
             let state_tx_c = state_tx.clone();
             let blocking = tokio::task::spawn_blocking(move || -> Result<crate::config::AppConfig, String> {
@@ -450,7 +468,13 @@ async fn handle_ipc_line(
             let cur_st = *state_tx.borrow();
             let resp = match blocking {
                 Ok(Ok(saved_cfg)) => {
+                    // The latest saved value, not this request's: concurrent saves may have
+                    // landed in between.
+                    let wg_enabled = app_config_now.read().unwrap().wireguard_exit_enabled;
                     let mut r = simple_resp(cur_st, true, None);
+                    if let Err(err) = wg_exit.sync(wg_enabled) {
+                        r.message = Some(format!("설정은 저장했지만 WireGuard 출구를 시작하지 못했습니다: {err}"));
+                    }
                     r.config = Some(saved_cfg);
                     r
                 }
@@ -621,6 +645,10 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
 
     let cfg = load_config(&opts.config_path);
     let start_enabled = cfg.enabled_on_startup && !opts.start_disabled;
+    let wg_exit = Arc::new(WgSlot::for_config(&opts.config_path));
+    if let Err(err) = wg_exit.sync(cfg.wireguard_exit_enabled) {
+        eprintln!("freednsd: WireGuard exit not started: {err}");
+    }
     let cli_split_suffixes = Arc::new(opts.extra_split_suffixes);
     let extra_split_suffixes = Arc::new(RwLock::new(cfg.extra_split_suffixes.clone()));
     let app_config = Arc::new(RwLock::new(cfg));
@@ -682,6 +710,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         // Only the real daemon logs; scratch run dirs (tests, bench) stay out of the user's log.
         recovery_log: (opts.run_dir == default_run_dir())
             .then(|| RecoveryLog::new(RecoveryLog::default_path())),
+        wg_exit,
     });
 
     let mut controller = DaemonController {

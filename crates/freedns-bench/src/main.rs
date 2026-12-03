@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -78,11 +79,18 @@ struct CtlReply {
     #[allow(dead_code)]
     generation: u64,
     metrics: Option<MetricsSnapshot>,
+    #[serde(default)]
+    failure: Option<HostFailure>,
     #[allow(dead_code)]
     config: Option<AppConfig>,
     message: Option<String>,
     #[allow(dead_code)]
     error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HostFailure {
+    reason: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1281,8 +1289,14 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let (warn_port, warn_splits, _warn_tasks) = start_warning_v4_dpi_v6_pair("warn.freedns.test").await?;
     // Nothing listens on refused_port on either loopback; the mock exit dials the [::1] echo.
     let refused_port = free_port_on_both_loopbacks()?;
+    // A local address whose connect only times out: what an IP-level block looks like.
+    let silent_dest = start_silent_destination().await?;
+    let mut dial_override = HashMap::from([(refused_port, format!("[::1]:{ip_block_port}"))]);
+    if let Some(d) = &silent_dest {
+        dial_override.insert(d.port, format!("[::1]:{ip_block_port}"));
+    }
     let (exit_port, exit_connects, _exit_task) =
-        start_mock_exit_proxy("t2user", "t2pass", HashMap::from([(refused_port, ip_block_port)])).await?;
+        start_mock_exit_proxy("t2user", "t2pass", dial_override).await?;
     let (http_port, http_hosts, _http_task) = start_http_warning_injection_origin().await?;
 
     let mut cmd = Command::new(bin);
@@ -1353,9 +1367,11 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         .arg("--test-resolve")
         .arg("always.freedns.test=127.0.0.1")
         .arg("--test-resolve")
-        .arg("clean.freedns.test=127.0.0.1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+        .arg("clean.freedns.test=127.0.0.1");
+    if let Some(d) = &silent_dest {
+        cmd.arg("--test-resolve").arg(format!("ipblock.freedns.test={}", d.ip));
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
     let mut daemon = cmd.spawn()?;
     let status_port = wait_for_status_port_file(&t2_dir.join("status.port")).await?;
     let st = wait_for_status(status_port).await?;
@@ -1805,6 +1821,118 @@ async fn run_t2_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         }
         println!("[PASS] T2-13 Mixed answers (`::`+public, private+public): stray record filtered, direct, 0 DoH");
 
+        // Test 16: a connect that only times out is an IP-level block. With an exit configured
+        // the CONNECT goes through Stage-2 and the host is remembered, so the next CONNECT skips
+        // the 10 s direct attempt. Without an exit the same host still ends in a 502 and an
+        // ip_block host_failure.
+        if let Some(silent) = silent_dest.as_ref() {
+            let authority = format!("{}:{}", silent.ip, silent.port);
+            let req_ip = format!(
+                "CONNECT ipblock.freedns.test:{} HTTP/1.1\r\nHost: ipblock.freedns.test:{}\r\n\r\n",
+                silent.port, silent.port
+            );
+            let before_ip = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+            let t_first = Instant::now();
+            let mut s_ip = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+            s_ip.write_all(req_ip.as_bytes()).await?;
+            let n_ip = tokio::time::timeout(Duration::from_secs(16), s_ip.read(&mut hbuf)).await??;
+            let first_elapsed = t_first.elapsed();
+            assert!(
+                String::from_utf8_lossy(&hbuf[..n_ip]).starts_with("HTTP/1.1 200"),
+                "first CONNECT must be recovered via Stage-2, got: {}",
+                String::from_utf8_lossy(&hbuf[..n_ip])
+            );
+            assert!(
+                (9.5..=14.0).contains(&first_elapsed.as_secs_f64()),
+                "first CONNECT took {first_elapsed:?}, expected ~10 s direct timeout then Stage-2"
+            );
+            s_ip.write_all(b"ping-ipblock").await?;
+            let mut ip_echo = [0u8; 12];
+            tokio::time::timeout(Duration::from_secs(5), s_ip.read_exact(&mut ip_echo)).await??;
+            assert_eq!(&ip_echo, b"ping-ipblock");
+            drop(s_ip);
+            let after_ip = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+            assert_eq!(after_ip.stage2_ok - before_ip.stage2_ok, 1);
+            assert_eq!(
+                exit_connects.lock().await.iter().filter(|c| c.as_str() == authority.as_str()).count(),
+                1,
+                "the mock exit must see the Stage-2 CONNECT"
+            );
+            let hf = send_ui_ipc(bin, &t2_dir, &serde_json::json!({ "cmd": "host_failure", "host": "ipblock.freedns.test" }).to_string()).await?;
+            assert!(hf.ok, "host_failure failed: {:?}", hf.message);
+            assert!(hf.failure.is_none(), "with an exit configured there is nothing to report");
+
+            // Second CONNECT: the host is remembered, so no direct attempt and no 10 s wait.
+            let before_fast = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+            let t_fast = Instant::now();
+            let mut s_fast = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+            s_fast.write_all(req_ip.as_bytes()).await?;
+            let n_fast = tokio::time::timeout(Duration::from_secs(5), s_fast.read(&mut hbuf)).await??;
+            let fast_elapsed = t_fast.elapsed();
+            assert!(String::from_utf8_lossy(&hbuf[..n_fast]).starts_with("HTTP/1.1 200"));
+            assert!(fast_elapsed < Duration::from_secs(2), "fast path took {fast_elapsed:?}");
+            s_fast.write_all(b"ping-fast").await?;
+            let mut fast_echo = [0u8; 9];
+            tokio::time::timeout(Duration::from_secs(5), s_fast.read_exact(&mut fast_echo)).await??;
+            assert_eq!(&fast_echo, b"ping-fast");
+            drop(s_fast);
+            let after_fast = run_ctl(bin, &t2_dir, "metrics")?.metrics.unwrap();
+            assert_eq!(after_fast.stage2_ok - before_fast.stage2_ok, 1);
+            assert_eq!(
+                exit_connects.lock().await.iter().filter(|c| c.as_str() == authority.as_str()).count(),
+                2,
+                "the mock exit must see both CONNECTs"
+            );
+            println!(
+                "[PASS] T2-16 IP-blocked (SYN timeout) -> Stage-2 in {:.1}s, known-host fast path in {:.2}s (stage2_ok +2, exit saw both)",
+                first_elapsed.as_secs_f64(),
+                fast_elapsed.as_secs_f64()
+            );
+
+            // Without an exit the old behavior stays: the 10 s timeout ends in a 502 and the host
+            // is still remembered for the extension's ip_block notice.
+            let no_exit_cfg = AppConfig {
+                auto_recover: true,
+                external_proxy_enabled: false,
+                external_proxy_url: String::new(),
+                external_proxy_username: String::new(),
+                external_proxy_password: String::new(),
+                sinkhole_ips: vec![],
+                extra_split_suffixes: vec![],
+                onboarding_done: true,
+            };
+            let set = send_ui_ipc(bin, &t2_dir, &serde_json::json!({ "cmd": "set_config", "config": no_exit_cfg }).to_string()).await?;
+            assert!(set.ok, "set_config without an exit failed: {:?}", set.message);
+            let t_502 = Instant::now();
+            let mut s_502 = TcpStream::connect(("127.0.0.1", proxy_port)).await?;
+            s_502.write_all(req_ip.as_bytes()).await?;
+            let n_502 = tokio::time::timeout(Duration::from_secs(16), s_502.read(&mut hbuf)).await??;
+            let refused_elapsed = t_502.elapsed();
+            assert!(
+                String::from_utf8_lossy(&hbuf[..n_502]).starts_with("HTTP/1.1 502"),
+                "without an exit a timed-out CONNECT must be 502, got: {}",
+                String::from_utf8_lossy(&hbuf[..n_502])
+            );
+            assert!(
+                refused_elapsed >= Duration::from_millis(9500),
+                "expected the full 10 s connect timeout, got {refused_elapsed:?}"
+            );
+            drop(s_502);
+            // Off the web ports the memory is kept per host:port, so a side port never marks the site.
+            let blocked_key = format!("ipblock.freedns.test:{}", silent.port);
+            let hf_no_exit = send_ui_ipc(bin, &t2_dir, &serde_json::json!({ "cmd": "host_failure", "host": blocked_key }).to_string()).await?;
+            assert!(hf_no_exit.ok, "host_failure failed: {:?}", hf_no_exit.message);
+            assert_eq!(hf_no_exit.failure.as_ref().map(|f| f.reason.as_str()), Some("ip_block"));
+            println!(
+                "[PASS] T2-16b No exit: timed-out CONNECT -> 502 after {:.1}s, host_failure reason ip_block",
+                refused_elapsed.as_secs_f64()
+            );
+        } else {
+            println!(
+                "[SKIP] T2-16 IP-blocked (SYN timeout) -> Stage-2: no local destination produced a TCP connect timeout (3 s probe on a saturated accept queue and on 127.0.0.2)"
+            );
+        }
+
         // Test 6: Split DNS /status sync
         println!("[PASS] T2-6 /status bypass_suffixes synced from scutil --dns: {:?}", st.bypass_suffixes);
 
@@ -1839,7 +1967,7 @@ async fn send_ui_ipc(bin: &Path, run_dir: &Path, json_line: &str) -> io::Result<
 async fn start_mock_exit_proxy(
     expected_user: &'static str,
     expected_pass: &'static str,
-    port_redirect: HashMap<u16, u16>,
+    dial_override: HashMap<u16, String>,
 ) -> io::Result<(
     u16,
     Arc<tokio::sync::Mutex<Vec<String>>>,
@@ -1862,7 +1990,7 @@ async fn start_mock_exit_proxy(
             };
             let connects_c = connects_c.clone();
             let expected_auth = expected_auth.clone();
-            let port_redirect = port_redirect.clone();
+            let dial_override = dial_override.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::with_capacity(2048);
                 let mut byte = [0u8; 1];
@@ -1903,10 +2031,10 @@ async fn start_mock_exit_proxy(
 
                 connects_c.lock().await.push(authority.to_string());
                 let mut dial_addr = authority.to_string();
-                if let Some((host, p_str)) = authority.rsplit_once(':') {
+                if let Some((_, p_str)) = authority.rsplit_once(':') {
                     if let Ok(p) = p_str.parse::<u16>() {
-                        if let Some(&mapped) = port_redirect.get(&p) {
-                            dial_addr = format!("{host}:{mapped}");
+                        if let Some(mapped) = dial_override.get(&p) {
+                            dial_addr = mapped.clone();
                         }
                     }
                 }
@@ -1922,6 +2050,62 @@ async fn start_mock_exit_proxy(
     });
 
     Ok((port, connects, handle))
+}
+
+/// A destination whose TCP connect silently times out, verified with a 3 s probe before use.
+struct SilentDestination {
+    ip: IpAddr,
+    port: u16,
+    // Held for the test's lifetime: the accept queue stays full and the listener stays bound.
+    _listener: Option<std::net::TcpListener>,
+    _fillers: Vec<TcpStream>,
+}
+
+async fn probe_connect_times_out(ip: IpAddr, port: u16) -> bool {
+    tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(std::net::SocketAddr::new(ip, port)))
+        .await
+        .is_err()
+}
+
+/// Finds a local address whose connect never completes (dropped SYNs), which is what an IP-level
+/// block looks like on the wire. Linux drops further SYNs once an accept queue is saturated;
+/// macOS answers those with RST but drops traffic to 127.0.0.2 (routed to lo0 without a local
+/// listener), so both candidates are probed and the first one that really times out is used.
+async fn start_silent_destination() -> io::Result<Option<SilentDestination>> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let mut fillers = Vec::new();
+    for _ in 0..256 {
+        match tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(("127.0.0.1", port))).await {
+            Ok(Ok(stream)) => fillers.push(stream),
+            _ => break,
+        }
+    }
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    if probe_connect_times_out(loopback, port).await {
+        return Ok(Some(SilentDestination {
+            ip: loopback,
+            port,
+            _listener: Some(listener),
+            _fillers: fillers,
+        }));
+    }
+    drop(listener);
+    drop(fillers);
+
+    let Ok(port) = free_port_on_both_loopbacks() else {
+        return Ok(None);
+    };
+    let unrouted = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    if probe_connect_times_out(unrouted, port).await {
+        return Ok(Some(SilentDestination {
+            ip: unrouted,
+            port,
+            _listener: None,
+            _fillers: Vec::new(),
+        }));
+    }
+    Ok(None)
 }
 
 async fn start_always_rst_server() -> io::Result<(u16, tokio::task::JoinHandle<()>)> {
@@ -2131,11 +2315,12 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
     let (exit_sh_port, _exit_sh_task) = start_exit_server_hello_server().await?;
     let (direct_451_port, exit_451_port, hits451, _h451) = start_451_origin_pair().await?;
 
-    let mut redirect_map = HashMap::new();
-    redirect_map.insert(hard_dpi_port, exit_sh_port);
-    redirect_map.insert(direct_451_port, exit_451_port);
+    let dial_override = HashMap::from([
+        (hard_dpi_port, format!("127.0.0.1:{exit_sh_port}")),
+        (direct_451_port, format!("127.0.0.1:{exit_451_port}")),
+    ]);
     let (exit_proxy_port, exit_connects, _exit_proxy_task) =
-        start_mock_exit_proxy("t3user", "t3pass", redirect_map).await?;
+        start_mock_exit_proxy("t3user", "t3pass", dial_override).await?;
 
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")
@@ -3362,12 +3547,13 @@ async fn run_t5_suite(
     let closed_port = closed_listener.local_addr()?.port();
     drop(closed_listener);
 
-    let mut redirect_map = HashMap::new();
-    redirect_map.insert(closed_port, echo_port);
-    redirect_map.insert(hard_dpi_port, exit_sh_port);
-    redirect_map.insert(direct_451_port, exit_451_port);
+    let dial_override = HashMap::from([
+        (closed_port, format!("127.0.0.1:{echo_port}")),
+        (hard_dpi_port, format!("127.0.0.1:{exit_sh_port}")),
+        (direct_451_port, format!("127.0.0.1:{exit_451_port}")),
+    ]);
     let (exit_proxy_port, _exit_connects, _exit_proxy_task) =
-        start_mock_exit_proxy("t5user", "t5pass", redirect_map).await?;
+        start_mock_exit_proxy("t5user", "t5pass", dial_override).await?;
 
     let mut cmd = Command::new(bin);
     cmd.arg("daemon")

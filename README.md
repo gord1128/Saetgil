@@ -20,17 +20,18 @@ macOS용 로컬 프록시 기반 DNS 오염·SNI RST·HTTP 451 우회 도구입�
 3. **ECONNREFUSED / TLS RST·무응답 복구**:
    - 연결 시작 시 `tee_buf`에 ClientHello를 적재합니다. RST가 오면 같은 IP에 SNI 기준 2-레코드 분할(`LOCAL_SPLIT`) → DoH로 찾은 새 IP에 분할 ClientHello → 외부 출구(`Stage-2`, DoH 주소 우선) 순으로 복구합니다. 완전한 ClientHello에 4초간 응답이 없으면(blackhole) 원래 연결은 그대로 두고 같은 IP에 분할 ClientHello 연결을 하나 더 열어 5초 동안 먼저 답하는 쪽을 씁니다. 원래 연결이 이기면 느린 서버일 뿐이므로 분할 호스트로 기억하지 않습니다(`recovery.log` `blackhole origin`). 0-RTT `early_data`는 복구하지 않습니다.
    - 분할이 통한 호스트는 20분간 기억(`known_split_hosts`, 최대 512개)해 다음 연결부터 처음부터 분할해 보냅니다. 네트워크 변경·세션 초기화 시 비웁니다.
-   - 모든 후보가 ECONNREFUSED이면(라우팅 불가한 주소 계열은 무시) DoH 재조회 → Stage-2 순으로 복구합니다. 연결 시간 초과(IP 차단)는 우회 수단이 없어 502로 끝나며, 10분간 기억해 확장 팝업이 해당 사이트에서 "IP 차단, 외부 출구 필요"를 표시합니다(`host_failure` IPC).
+   - 모든 후보가 ECONNREFUSED이면(라우팅 불가한 주소 계열은 무시) DoH 재조회 → Stage-2 순으로 복구합니다. 연결 시간 초과(IP 차단)는 외부 출구가 있으면 같은 IP로 출구를 거쳐 연결하고, 출구가 열리면 10분간 기억해 이후 연결은 시간 초과를 기다리지 않고 바로 출구로 보냅니다(`known_ip_block`; 80/443 외 포트는 `호스트:포트`로 따로 기억). 출구가 없으면 502로 끝나며, 같은 기억으로 확장 팝업이 해당 사이트에서 "IP 차단, 외부 출구 필요"를 표시합니다(`host_failure` IPC).
    - 복구 사건은 `~/Library/Logs/FreeDNS/recovery.log`에 `ts host trigger result ms` 한 줄씩 남습니다(0600, 512KB 넘으면 `.1` 1세대 회전).
 4. **HTTP 451 세션 테이블**: 브라우저 확장이 `main_frame` GET 451을 감지해 `register_451`을 보내면 TTL 동안 해당 호스트를 외부 출구로 우회합니다. 외부 출구가 설정돼 있지 않으면 등록을 거부하고, 확장은 그 호스트를 5분간 다시 묻지 않으며 팝업에 "사이트가 한국 접속을 막고 있음(451)"을 표시합니다. 연속 451 실패 시 5분 서킷브레이커가 동작합니다.
 5. **평문 HTTP 경고 리다이렉트**: ISP 필터는 차단 호스트의 평문 HTTP에 경고 페이지 리다이렉트를 끼워 넣습니다(`warning.or.kr`, 저작권 차단 `warninge.kcopa.or.kr`·`warning.kcopa.or.kr`, 게임물 차단 `gracwarning.or.kr`). `Host` 변형(끝 점·대소문자·분할)은 실측상 거의 통과하지 못하므로, GET/HEAD 응답이 이 리다이렉트면 같은 주소의 `https://`로 307을 돌려줘 3번의 SNI 분할 경로로 보냅니다(`http_https_upgrade` 메트릭, `recovery.log` `trigger=http_warning result=https_upgrade`).
+6. **외부 출구 (Stage-2)**: 내장 WireGuard 출구 또는 HTTP(S) 프록시. WireGuard는 별도 프로세스나 시스템 VPN 없이 데몬 안에서 돌며(boringtun + smoltcp 사용자 공간 TCP), 위 복구 경로가 고른 연결만 터널로 보내고 나머지는 계속 직통합니다. 앱의 "WireGuard 출구"에서 `.conf`(예: Proton VPN 무료 일본 서버)를 가져오면 `Application Support/FreeDNS/wireguard/exit.conf`(`0600`, 디렉터리 `0700`)에 저장되고 `wireguard_exit_enabled`가 켜집니다. 둘 다 설정돼 있으면 WireGuard가 우선합니다. 핸드셰이크가 5초 안에 성립하지 않으면 출구 연결은 바로 실패합니다.
 
 ## 보안 및 상태 계약
 
 - **IPC (`ui.sock` / `nm.sock`)**: 실행 디렉터리 `0700`, 소켓 `0600`, `daemon.lock`(`flock`)으로 단일 인스턴스를 보장하고 `LOCAL_PEERTOKEN` + `SecCodeCopySigningInformation` CDHash/번들로 피어를 검증합니다.
 - **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-FreeDNS-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다. 동시 연결 32개, 요청 수신 0.5초 제한이며 확장은 포트를 두 바퀴 시도합니다. 워치독은 이 포트가 아니라 소유자 전용 `ui.sock`으로 생존을 확인하므로, 다른 로컬 사용자가 연결 슬롯을 점유해도 정상 데몬이 강제 종료되지 않습니다.
 - **에폭(`boot_id`) + `generation` + `config_revision`**: Split DNS 변화는 `config_revision`만 올려 리스너를 유지하고, `boot_id`로 데몬 재시작과 낡은 응답 역행을 구분합니다.
-- **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며(디렉터리 `0700`), 외부 프록시 비밀번호도 이 파일에 함께 보관합니다. Keychain은 사용하지 않습니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
+- **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며(디렉터리 `0700`), 외부 프록시 비밀번호도 이 파일에 함께 보관합니다. WireGuard 개인 키는 `wireguard/exit.conf`(`0600`)에만 있고 로그·상태·오류 메시지에 나오지 않습니다. Keychain은 사용하지 않습니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
 
 ## 개발·테스트·staging 빌드
 

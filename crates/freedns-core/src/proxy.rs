@@ -1,6 +1,6 @@
-use crate::config::{AppConfig, ParsedExternalProxy};
+use crate::config::AppConfig;
 use crate::doh::{DohClient, NegativeDnsCache};
-use crate::egress::open_exit_tunnel;
+use crate::egress::{open_exit_tunnel, Exit, ExitStream, WgSlot};
 use crate::guard::{
     classify_local_dns_poisoning, is_disallowed_public_dest_ip, is_excluded_host,
     is_private_or_reserved_non_tailnet_ip, DnsVerdict,
@@ -41,6 +41,7 @@ pub struct ProxyConfig {
     /// Hosts whose TCP connect recently timed out (IP block); the extension shows it per site.
     pub ip_blocked_hosts: Arc<HostMemory>,
     pub recovery_log: Option<RecoveryLog>,
+    pub wg_exit: Arc<WgSlot>,
 }
 
 impl ProxyConfig {
@@ -64,13 +65,18 @@ impl ProxyConfig {
         out
     }
 
-    pub fn parsed_external_proxy(&self) -> Option<ParsedExternalProxy> {
+    /// The Stage-2 exit, if any: the WireGuard tunnel while it runs, else the external proxy.
+    pub fn exit(&self) -> Option<Exit> {
+        if let Some(wg) = self.wg_exit.current() {
+            return Some(Exit::Wg(wg));
+        }
         self.app_config
             .read()
             .unwrap()
             .parse_external_proxy(self.allow_test_loopback)
             .ok()
             .flatten()
+            .map(Exit::Proxy)
     }
 
     /// Destinations a proxied request may reach: anything except private/reserved space
@@ -368,9 +374,9 @@ async fn handle_inner(
 
     // If host is in active 451 session table and external proxy is configured, tunnel plain HTTP via Stage-2 exit.
     if !excluded && config.session451.is_active(&host) {
-        if let Some(ext_proxy) = config.parsed_external_proxy() {
+        if let Some(ext_proxy) = config.exit() {
             if let Some(_slot) = config.session451.try_acquire_exit_slot(&host) {
-                if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config).await {
+                if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config, &ext_proxy).await {
                     match open_exit_tunnel(
                         target_ip,
                         port,
@@ -453,13 +459,14 @@ async fn handle_inner(
         }
     }
 
-    let mut upstream = match connect_happy_eyeballs_addrs(addrs).await {
+    let mut upstream = match connect_happy_eyeballs_addrs_detailed(addrs).await {
         Ok((s, _)) => s,
-        Err(_) => {
-            // Stage-2 fallback on pre-connection failure for plain HTTP if enabled
-            if !excluded && config.auto_recover() {
-                if let Some(ext_proxy) = config.parsed_external_proxy() {
-                    if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config).await {
+        Err(failure) => {
+            // Stage-2 fallback when the connect failure looks like blocking (refused or silently
+            // dropped); offline or unroutable errors would fail through the exit too.
+            if !excluded && config.auto_recover() && failure != ConnectFailure::Other {
+                if let Some(ext_proxy) = config.exit() {
+                    if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config, &ext_proxy).await {
                         if let Ok(mut exit_stream) = open_exit_tunnel(
                             target_ip,
                             port,
@@ -600,9 +607,9 @@ async fn handle_connect(
 
     // Active HTTP 451 session -> Stage-2 external exit directly (with exit_kill watch)
     if !excluded && config.session451.is_active(&host) {
-        if let Some(ext_proxy) = config.parsed_external_proxy() {
+        if let Some(ext_proxy) = config.exit() {
             if let Some(_slot) = config.session451.try_acquire_exit_slot(&host) {
-                if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config).await {
+                if let Some(target_ip) = resolve_verified_public_ip(&host, port, &config, &ext_proxy).await {
                     match open_exit_tunnel(
                         target_ip,
                         port,
@@ -778,11 +785,29 @@ async fn handle_connect(
         .into_iter()
         .filter(|a| config.is_allowed_dest(a.ip()))
         .collect();
+    // A host whose IP timed out and then worked through the exit moments ago would only time
+    // out again: go to the exit directly instead of paying the connect timeout every request.
+    // Web ports share the bare host (what the extension asks about); other ports are kept apart
+    // so a firewalled side port never sends the site's web traffic to the exit.
+    let block_key = if port == 443 || port == 80 { host.clone() } else { format!("{host}:{port}") };
+    let mut exit_tried = false;
+    if config.ip_blocked_hosts.contains(&block_key) {
+        if let Some(exit) = config.exit() {
+            if let Some(target) = sys_addrs.iter().map(|a| a.ip()).find(|ip| exit.accepts(*ip)) {
+                exit_tried = true;
+                let t0 = Instant::now();
+                if let Some(exit_stream) = open_stage2(target, port, &exit, &config).await {
+                    config.record_recovery(&host, "known_ip_block", "stage2", t0);
+                    return relay_exit(client, exit_stream, &leftover).await;
+                }
+            }
+        }
+    }
     let connect_started = Instant::now();
-    let connect_res = connect_happy_eyeballs_addrs_detailed(sys_addrs).await;
+    let connect_res = connect_happy_eyeballs_addrs_detailed(sys_addrs.clone()).await;
     match connect_res {
         Ok((upstream, connected_addr)) => {
-            config.ip_blocked_hosts.remove(&host);
+            config.ip_blocked_hosts.remove(&block_key);
             start_tunnel_with_tee(
                 client,
                 upstream,
@@ -831,51 +856,45 @@ async fn handle_connect(
 
                 // Stage-2 fallback on ECONNREFUSED when configured: target the DoH address, since
                 // the system answer is the one that just refused.
-                if let Some(ext_proxy) = config.parsed_external_proxy() {
-                    let target_ip = match doh_ip {
+                if let Some(exit) = config.exit() {
+                    let target_ip = match doh_ip.filter(|ip| exit.accepts(*ip)) {
                         Some(ip) => Some(ip),
-                        None => resolve_verified_public_ip(&host, port, &config).await,
+                        None => resolve_verified_public_ip(&host, port, &config, &exit).await,
                     };
                     if let Some(target_ip) = target_ip {
-                        if let Ok(mut exit_stream) = open_exit_tunnel(
-                            target_ip,
-                            port,
-                            &ext_proxy,
-                            &config.metrics,
-                            &config.doh,
-                            config.allow_test_loopback,
-                        )
-                        .await
-                        {
-                            config.metrics.stage2_ok.fetch_add(1, Ordering::Relaxed);
+                        if let Some(exit_stream) = open_stage2(target_ip, port, &exit, &config).await {
                             config.record_recovery(&host, "refused", "stage2", t0);
-                            client
-                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                                .await?;
-                            if !leftover.is_empty() {
-                                exit_stream.write_all(&leftover).await?;
-                            }
-                            let _ = tokio::io::copy_bidirectional_with_sizes(
-                                &mut client,
-                                &mut exit_stream,
-                                COPY_BUF_SIZE,
-                                COPY_BUF_SIZE,
-                            )
-                            .await;
-                            return Ok(());
+                            return relay_exit(client, exit_stream, &leftover).await;
                         }
-                        config.metrics.stage2_fail.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 config.record_recovery(&host, "refused", "fail", t0);
-            } else {
-                // Timeouts (silently dropped SYNs) get no recovery: the IP itself is blocked,
-                // which only an external exit can get around. Remembered so the extension can
-                // say so instead of a bare connection error. Other errors (offline, unroutable)
-                // say nothing about blocking.
-                if failure == ConnectFailure::TimedOut {
-                    config.ip_blocked_hosts.insert(&host);
+            } else if failure == ConnectFailure::TimedOut {
+                // Silently dropped SYNs: the IP itself is blocked, which only an exit gets
+                // around; it connects to the same address from abroad. With an exit the host is
+                // remembered only once that worked, so a transient outage never pins a healthy
+                // site to the exit.
+                match config.exit() {
+                    Some(exit) if !exit_tried => {
+                        let target = sys_addrs.iter().map(|a| a.ip()).find(|ip| exit.accepts(*ip));
+                        if let Some(target) = target {
+                            if let Some(exit_stream) = open_stage2(target, port, &exit, &config).await {
+                                // Remembered as soon as the exit answers: the browser opens its
+                                // next connections while this one is still in use.
+                                config.ip_blocked_hosts.insert(&block_key);
+                                config.record_recovery(&host, "connect_fail", "stage2", connect_started);
+                                return relay_exit(client, exit_stream, &leftover).await;
+                            }
+                        }
+                    }
+                    // The exit already failed for this request: no second attempt.
+                    Some(_) => {}
+                    // Without an exit it is remembered for the extension's notice.
+                    None => config.ip_blocked_hosts.insert(&block_key),
                 }
+                config.record_recovery(&host, "connect_fail", "fail", connect_started);
+            } else {
+                // Offline or unroutable: says nothing about blocking.
                 config.record_recovery(&host, "connect_fail", "fail", connect_started);
             }
             let _ = client
@@ -884,6 +903,30 @@ async fn handle_connect(
             Ok(())
         }
     }
+}
+
+/// Opens a Stage-2 exit tunnel to `target_ip:port`, counting the outcome in stage2_ok/_fail.
+async fn open_stage2(target_ip: IpAddr, port: u16, exit: &Exit, config: &ProxyConfig) -> Option<ExitStream> {
+    match open_exit_tunnel(target_ip, port, exit, &config.metrics, &config.doh, config.allow_test_loopback).await {
+        Ok(stream) => {
+            config.metrics.stage2_ok.fetch_add(1, Ordering::Relaxed);
+            Some(stream)
+        }
+        Err(_) => {
+            config.metrics.stage2_fail.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+/// Answers the CONNECT and relays it through an open exit tunnel.
+async fn relay_exit(mut client: TcpStream, mut exit_stream: ExitStream, leftover: &[u8]) -> io::Result<()> {
+    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    if !leftover.is_empty() {
+        exit_stream.write_all(leftover).await?;
+    }
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut exit_stream, COPY_BUF_SIZE, COPY_BUF_SIZE).await;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -955,7 +998,7 @@ async fn start_tunnel_with_tee(
     // preconnected sockets are never torn down. It is skipped when a timeout could only
     // kill a slow but working connection: 0-RTT (never recovered) or no recovery step left.
     let can_escalate =
-        !sent_split || !already_recovered_via_doh || config.parsed_external_proxy().is_some();
+        !sent_split || !already_recovered_via_doh || config.exit().is_some();
     // A hello already sent split has no race left to run, so it gets the whole race window
     // before the connection is given up on.
     let no_reply_window =
@@ -1412,9 +1455,17 @@ async fn try_recover_after_rst(
 
     // 3. Stage-2 external exit, when configured. Prefer the DoH address: the original one may
     //    be the ISP's warning server.
-    if let Some(ext_proxy) = config.parsed_external_proxy() {
+    if let Some(ext_proxy) = config.exit() {
+        let preferred = doh_ip.unwrap_or(connected_addr.ip());
+        let target = if ext_proxy.accepts(preferred) {
+            preferred
+        } else {
+            resolve_verified_public_ip(&host, connected_addr.port(), &config, &ext_proxy)
+                .await
+                .unwrap_or(preferred)
+        };
         match open_exit_tunnel(
-            doh_ip.unwrap_or(connected_addr.ip()),
+            target,
             connected_addr.port(),
             &ext_proxy,
             &config.metrics,
@@ -1456,8 +1507,10 @@ async fn try_recover_after_rst(
 /// Stage-2 target for a host. The exit is used because the direct route failed or is blocked,
 /// so the DoH answer wins: system DNS may hold a public ISP warning IP that looks clean. A clean,
 /// non-sinkhole system answer is the fallback when DoH is unavailable for this host.
-async fn resolve_verified_public_ip(host: &str, port: u16, config: &ProxyConfig) -> Option<IpAddr> {
-    let acceptable = |ip: IpAddr| (config.allow_test_loopback && ip.is_loopback()) || !is_disallowed_public_dest_ip(ip);
+async fn resolve_verified_public_ip(host: &str, port: u16, config: &ProxyConfig, exit: &Exit) -> Option<IpAddr> {
+    let acceptable = |ip: IpAddr| {
+        ((config.allow_test_loopback && ip.is_loopback()) || !is_disallowed_public_dest_ip(ip)) && exit.accepts(ip)
+    };
     if !config.negative_cache.is_negative(host) {
         match config.doh.lookup_public_ips(host).await {
             Ok(ips) => {

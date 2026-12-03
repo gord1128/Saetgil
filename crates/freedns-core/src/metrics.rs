@@ -51,6 +51,13 @@ pub struct MetricsSnapshot {
     pub recovery_total_ms: u64,
     pub exit_node_active: bool,
     pub ext_connected: bool,
+    /// Embedded WireGuard exit: "off" | "connecting" | "up" | "error"; filled in by the daemon.
+    #[serde(default)]
+    pub wg_exit_state: String,
+    #[serde(default)]
+    pub wg_last_handshake_secs_ago: Option<u64>,
+    #[serde(default)]
+    pub wg_exit_error: String,
 }
 
 fn now_unix_secs() -> u64 {
@@ -126,6 +133,9 @@ impl SessionMetrics {
             recovery_total_ms: self.recovery_total_ms.load(Ordering::Relaxed),
             exit_node_active: self.exit_node_active.load(Ordering::Relaxed),
             ext_connected,
+            wg_exit_state: "off".into(),
+            wg_last_handshake_secs_ago: None,
+            wg_exit_error: String::new(),
         }
     }
 }

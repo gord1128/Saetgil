@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AppConfig: Codable, Equatable {
     var config_version: UInt32 = 1
@@ -12,6 +13,7 @@ struct AppConfig: Codable, Equatable {
     var sinkhole_ips: [String] = []
     var extra_split_suffixes: [String] = []
     var onboarding_done: Bool = false
+    var wireguard_exit_enabled: Bool = false
 
     init() {}
 
@@ -26,6 +28,7 @@ struct AppConfig: Codable, Equatable {
         sinkhole_ips = try c.decodeIfPresent([String].self, forKey: .sinkhole_ips) ?? []
         extra_split_suffixes = try c.decodeIfPresent([String].self, forKey: .extra_split_suffixes) ?? []
         onboarding_done = try c.decodeIfPresent(Bool.self, forKey: .onboarding_done) ?? false
+        wireguard_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .wireguard_exit_enabled) ?? false
     }
 }
 
@@ -48,6 +51,9 @@ struct MetricsSnapshot: Codable, Equatable {
     var recovery_total_ms: UInt64 = 0
     var exit_node_active: Bool = false
     var ext_connected: Bool = false
+    var wg_exit_state: String = "off"
+    var wg_last_handshake_secs_ago: UInt64? = nil
+    var wg_exit_error: String = ""
 
     init() {}
 
@@ -71,6 +77,9 @@ struct MetricsSnapshot: Codable, Equatable {
         recovery_total_ms = try c.decodeIfPresent(UInt64.self, forKey: .recovery_total_ms) ?? 0
         exit_node_active = try c.decodeIfPresent(Bool.self, forKey: .exit_node_active) ?? false
         ext_connected = try c.decodeIfPresent(Bool.self, forKey: .ext_connected) ?? false
+        wg_exit_state = try c.decodeIfPresent(String.self, forKey: .wg_exit_state) ?? "off"
+        wg_last_handshake_secs_ago = try c.decodeIfPresent(UInt64.self, forKey: .wg_last_handshake_secs_ago)
+        wg_exit_error = try c.decodeIfPresent(String.self, forKey: .wg_exit_error) ?? ""
     }
 }
 
@@ -118,6 +127,10 @@ enum EffectiveConnectionState {
 }
 
 struct DaemonMessageError: Error {
+    let message: String
+}
+
+private struct WireGuardImportError: Error {
     let message: String
 }
 
@@ -270,6 +283,10 @@ final class DaemonClient: ObservableObject {
     @Published var isTestingProxy: Bool = false
     @Published var showingSettings: Bool = false
     @Published var onboardingSessionID = UUID()
+    /// True when ~/Library/Application Support/FreeDNS/wireguard/exit.conf exists.
+    @Published var hasWireGuardExitConfig: Bool = false
+    @Published var wireGuardImportFeedback: String? = nil
+    @Published var wireGuardImportIsError: Bool = false
 
     private var timer: Timer?
     private let runDir: String
@@ -302,6 +319,7 @@ final class DaemonClient: ObservableObject {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         self.runDir = "\(home)/Library/Application Support/FreeDNS/run"
         self.launchAtLogin = Self.isLaunchAgentInstalled()
+        self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
         installNativeMessagingManifestIfBundled()
         syncBundledExtensionFolder()
         refreshAll()
@@ -534,6 +552,7 @@ final class DaemonClient: ObservableObject {
                 if case .success(let reply) = res, let cfg = reply.config {
                     self.configLoaded = true
                     self.config = cfg
+                    self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
                     if !self.didCheckOnboarding && !cfg.onboarding_done {
                         self.didCheckOnboarding = true
                         WindowCoordinator.shared.showOnboarding(client: self, isFirstRun: true)
@@ -677,6 +696,221 @@ final class DaemonClient: ObservableObject {
                 self?.refreshStatusAndMetrics()
                 completion?(ok)
             }
+        }
+    }
+
+    // MARK: - WireGuard 출구
+
+    /// ~/Library/Application Support/FreeDNS/wireguard (directory 0700, exit.conf 0600).
+    static let wireGuardExitDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/FreeDNS/wireguard", isDirectory: true)
+
+    static var wireGuardExitConfigURL: URL {
+        wireGuardExitDirectory.appendingPathComponent("exit.conf")
+    }
+
+    static func wireGuardExitConfigExists() -> Bool {
+        FileManager.default.fileExists(atPath: wireGuardExitConfigURL.path)
+    }
+
+    /// Returns a Korean problem description when the text is not a WireGuard config.
+    /// The file is treated as opaque text here: values are never logged or displayed.
+    static func wireGuardConfigValidationError(_ text: String) -> String? {
+        var section = ""
+        var seenInterface = false
+        var seenPeer = false
+        var hasPrivateKey = false
+        var hasPublicKey = false
+        var hasAddress = false
+        var endpointValue: String? = nil
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") {
+                continue
+            }
+            if line.hasPrefix("["), line.hasSuffix("]") {
+                section = line.dropFirst().dropLast()
+                    .trimmingCharacters(in: .whitespaces)
+                    .lowercased()
+                if section == "interface" { seenInterface = true }
+                if section == "peer" { seenPeer = true }
+                continue
+            }
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            switch (section, key) {
+            case ("interface", "privatekey"): hasPrivateKey = true
+            case ("interface", "address"): hasAddress = true
+            case ("peer", "publickey"): hasPublicKey = true
+            case ("peer", "endpoint"): endpointValue = String(value)
+            default: break
+            }
+        }
+
+        if !seenInterface || !hasPrivateKey {
+            return "WireGuard 설정 파일이 아닙니다 ([Interface]·PrivateKey 없음)"
+        }
+        if !hasAddress {
+            return "WireGuard 설정 파일이 아닙니다 (Address 없음)"
+        }
+        if !seenPeer || !hasPublicKey || endpointValue == nil {
+            return "WireGuard 설정 파일이 아닙니다 ([Peer]·PublicKey·Endpoint 없음)"
+        }
+        if let endpoint = endpointValue, !isNumericIPPort(endpoint) {
+            return "Endpoint는 IP 주소여야 합니다"
+        }
+        return nil
+    }
+
+    /// True for `a.b.c.d:port` or `[v6]:port`; hostnames and bare IPs are rejected.
+    private static func isNumericIPPort(_ value: String) -> Bool {
+        let host: Substring
+        let portText: Substring
+        if value.hasPrefix("[") {
+            guard let close = value.firstIndex(of: "]") else { return false }
+            host = value[value.index(after: value.startIndex)..<close]
+            let after = value[value.index(after: close)...]
+            guard after.hasPrefix(":"), after.count > 1 else { return false }
+            portText = after.dropFirst()
+            guard isIPv6Literal(host) else { return false }
+        } else {
+            guard let colon = value.lastIndex(of: ":") else { return false }
+            host = value[..<colon]
+            portText = value[value.index(after: colon)...]
+            guard isIPv4Literal(host) else { return false }
+        }
+        guard let port = UInt16(portText), port != 0 else { return false }
+        return true
+    }
+
+    private static func isIPv4Literal(_ text: Substring) -> Bool {
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for part in parts {
+            guard part.count <= 3, !part.isEmpty,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let octet = UInt16(part), octet <= 255 else { return false }
+        }
+        return true
+    }
+
+    private static func isIPv6Literal(_ text: Substring) -> Bool {
+        // Compressed forms (`::`) are allowed, so only the character set and group widths are checked.
+        guard !text.isEmpty, text.contains(":") else { return false }
+        for scalar in text.unicodeScalars {
+            let allowed = (scalar.value >= 0x30 && scalar.value <= 0x39)   // 0-9
+                || (scalar.value >= 0x61 && scalar.value <= 0x66)          // a-f
+                || (scalar.value >= 0x41 && scalar.value <= 0x46)          // A-F
+                || scalar == ":"
+            guard allowed else { return false }
+        }
+        let groups = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard groups.count <= 8 else { return false }
+        var nonEmpty = 0
+        for group in groups {
+            if group.isEmpty { continue }
+            guard group.count <= 4 else { return false }
+            nonEmpty += 1
+        }
+        return nonEmpty >= 1
+    }
+
+    /// Imports one .conf through NSOpenPanel, stores it at exit.conf (0600) and enables the exit.
+    func importWireGuardExitConfig() {
+        wireGuardImportFeedback = nil
+        wireGuardImportIsError = false
+
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.canCreateDirectories = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "conf") ?? .data]
+        panel.message = "WireGuard 설정 파일(.conf)을 선택하세요"
+        panel.prompt = "가져오기"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        guard let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .utf8) else {
+            showWireGuardImportFeedback("설정 파일을 UTF-8 텍스트로 읽을 수 없습니다", isError: true)
+            return
+        }
+        if let problem = Self.wireGuardConfigValidationError(text) {
+            showWireGuardImportFeedback(problem, isError: true)
+            return
+        }
+        do {
+            try Self.writeWireGuardExitConfig(text)
+        } catch let err as WireGuardImportError {
+            showWireGuardImportFeedback(err.message, isError: true)
+            return
+        } catch {
+            showWireGuardImportFeedback("설정 파일을 저장할 수 없습니다", isError: true)
+            return
+        }
+
+        hasWireGuardExitConfig = true
+        showWireGuardImportFeedback("설정 파일을 가져왔습니다", isError: false)
+        // Same path as the 외부 프록시 toggle: optimistic config + set_config IPC.
+        var next = config
+        next.wireguard_exit_enabled = true
+        saveConfig(next)
+    }
+
+    /// Writes 0600 bytes to a fresh temp file in the same directory, then renames over exit.conf.
+    private static func writeWireGuardExitConfig(_ text: String) throws {
+        let fm = FileManager.default
+        let dir = wireGuardExitDirectory
+        do {
+            try fm.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            throw WireGuardImportError(message: "출구 설정 폴더를 만들 수 없습니다")
+        }
+        // An older install may have left the folder world-readable.
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
+        let tmp = dir.appendingPathComponent(".exit.conf.\(UUID().uuidString).tmp").path
+        let fd = tmp.withCString { open($0, O_CREAT | O_EXCL | O_WRONLY, 0o600) }
+        guard fd >= 0 else {
+            throw WireGuardImportError(message: "설정 파일을 쓸 수 없습니다")
+        }
+
+        let bytes = Array(text.utf8)
+        var wrote = bytes.isEmpty
+        if !bytes.isEmpty {
+            wrote = bytes.withUnsafeBufferPointer { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                var offset = 0
+                while offset < buf.count {
+                    let n = write(fd, base + offset, buf.count - offset)
+                    if n <= 0 { return false }
+                    offset += n
+                }
+                return true
+            }
+        }
+        close(fd)
+
+        guard wrote, rename(tmp, wireGuardExitConfigURL.path) == 0 else {
+            unlink(tmp)
+            throw WireGuardImportError(message: "설정 파일을 저장할 수 없습니다")
+        }
+    }
+
+    private func showWireGuardImportFeedback(_ message: String, isError: Bool) {
+        wireGuardImportFeedback = message
+        wireGuardImportIsError = isError
+        guard !isError else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self, self.wireGuardImportFeedback == message else { return }
+            self.wireGuardImportFeedback = nil
         }
     }
 

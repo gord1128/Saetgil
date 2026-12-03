@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.21"
+boringtun = { version = "0.7.1", default-features = false }
 hickory-resolver = { version = "0.24", default-features = false, features = ["tokio-runtime", "dns-over-https-rustls", "webpki-roots"] }
 libc = "0.2"
 rustls = "0.21"

@@ -1,4 +1,5 @@
 use crate::config::ParsedExternalProxy;
+use crate::wg::{WgConfig, WgExit, WgStream};
 use crate::doh::DohClient;
 use crate::guard::{is_disallowed_public_dest_ip, is_tailnet_ip};
 use crate::metrics::SessionMetrics;
@@ -6,6 +7,7 @@ use crate::proxy::connect_happy_eyeballs_addrs;
 use base64::Engine;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -63,9 +65,125 @@ fn record_circuit_failure() {
     }
 }
 
+/// The configured Stage-2 exit: the embedded WireGuard tunnel when it is on, else the
+/// external HTTP(S) proxy.
+#[derive(Clone)]
+pub enum Exit {
+    Proxy(ParsedExternalProxy),
+    Wg(WgExit),
+}
+
+impl Exit {
+    /// Whether this exit can reach `ip`: a WireGuard tunnel only has the address families
+    /// its config gives it.
+    pub fn accepts(&self, ip: IpAddr) -> bool {
+        match self {
+            Exit::Proxy(_) => true,
+            Exit::Wg(wg) => wg.supports_ip(ip),
+        }
+    }
+}
+
+const WG_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Owns the embedded WireGuard exit: started from `wireguard/exit.conf` next to config.json
+/// while `wireguard_exit_enabled` is on, restarted only when that file's content changes.
+pub struct WgSlot {
+    path: PathBuf,
+    state: Mutex<WgSlotState>,
+}
+
+#[derive(Default)]
+struct WgSlotState {
+    running: Option<(WgExit, u64)>,
+    error: Option<String>,
+}
+
+impl WgSlot {
+    pub fn for_config(config_path: &Path) -> Self {
+        let dir = config_path.parent().unwrap_or(Path::new("."));
+        Self { path: dir.join("wireguard").join("exit.conf"), state: Mutex::new(WgSlotState::default()) }
+    }
+
+    /// Reads and parses the config file, returning it with a fingerprint of its text.
+    pub fn load(&self) -> Result<(WgConfig, u64), String> {
+        use std::hash::{Hash, Hasher};
+        let text = std::fs::read_to_string(&self.path)
+            .map_err(|e| format!("WireGuard 설정 파일을 읽을 수 없습니다 ({}): {e}", self.path.display()))?;
+        let cfg = WgConfig::parse(&text)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        Ok((cfg, h.finish()))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, WgSlotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Brings the tunnel in line with `enabled`; the error is also kept for the status line.
+    /// Must run inside the tokio runtime.
+    pub fn sync(&self, enabled: bool) -> Result<(), String> {
+        // Read and parse outside the lock: proxied requests take it to find the exit.
+        let loaded = if enabled { Some(self.load()) } else { None };
+        let mut st = self.state();
+        let (cfg, fingerprint) = match loaded {
+            None => {
+                if let Some((wg, _)) = st.running.take() {
+                    wg.shutdown();
+                }
+                st.error = None;
+                return Ok(());
+            }
+            Some(Ok(loaded)) => loaded,
+            Some(Err(err)) => {
+                if let Some((wg, _)) = st.running.take() {
+                    wg.shutdown();
+                }
+                st.error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        if st.running.as_ref().is_some_and(|(_, fp)| *fp == fingerprint) {
+            return Ok(());
+        }
+        if let Some((wg, _)) = st.running.take() {
+            wg.shutdown();
+        }
+        match WgExit::start(cfg) {
+            Ok(wg) => {
+                st.running = Some((wg, fingerprint));
+                st.error = None;
+                Ok(())
+            }
+            Err(err) => {
+                st.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn current(&self) -> Option<WgExit> {
+        self.state().running.as_ref().map(|(wg, _)| wg.clone())
+    }
+
+    /// (state, seconds since the last handshake, error) for the app's status line.
+    pub fn status(&self) -> (String, Option<u64>, String) {
+        let st = self.state();
+        match (&st.running, &st.error) {
+            (Some((wg, _)), _) => {
+                let s = wg.status();
+                (s.state.to_string(), s.last_handshake_secs_ago, s.error.unwrap_or_default())
+            }
+            (None, Some(err)) => ("error".into(), None, err.clone()),
+            (None, None) => ("off".into(), None, String::new()),
+        }
+    }
+}
+
 pub enum ExitStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+    Wg(WgStream),
 }
 
 impl AsyncRead for ExitStream {
@@ -77,6 +195,7 @@ impl AsyncRead for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             ExitStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            ExitStream::Wg(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -90,6 +209,7 @@ impl AsyncWrite for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             ExitStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            ExitStream::Wg(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -97,6 +217,7 @@ impl AsyncWrite for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_flush(cx),
             ExitStream::Tls(s) => Pin::new(s).poll_flush(cx),
+            ExitStream::Wg(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -104,6 +225,7 @@ impl AsyncWrite for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             ExitStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            ExitStream::Wg(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -229,11 +351,12 @@ async fn connect_exit_transport(
     Ok(ExitStream::Tls(Box::new(tls)))
 }
 
-/// Opens a Stage-2 external exit tunnel using an IP-literal CONNECT (preventing proxy-side SSRF).
+/// Opens a Stage-2 exit tunnel to an IP literal (no proxy-side name resolution, so no SSRF):
+/// a TCP connection through the WireGuard tunnel, or a CONNECT through the HTTP(S) proxy.
 pub async fn open_exit_tunnel(
     target_ip: IpAddr,
     target_port: u16,
-    proxy: &ParsedExternalProxy,
+    exit: &Exit,
     metrics: &SessionMetrics,
     doh: &DohClient,
     allow_test_loopback: bool,
@@ -241,6 +364,22 @@ pub async fn open_exit_tunnel(
     if !allow_test_loopback && is_disallowed_public_dest_ip(target_ip) {
         return Err("blocked private or Tailnet destination IP before external exit".into());
     }
+    let proxy = match exit {
+        // No breaker here: a refused or silent destination says nothing about the tunnel,
+        // whose own health shows in its handshake state.
+        Exit::Wg(wg) => {
+            if metrics.exit_node_active.load(Ordering::Relaxed) {
+                metrics.exit_node_active_events.fetch_add(1, Ordering::Relaxed);
+                return Err("double tunneling blocked while Tailscale Exit Node is active".into());
+            }
+            return wg
+                .connect(SocketAddr::new(target_ip, target_port), WG_CONNECT_TIMEOUT)
+                .await
+                .map(ExitStream::Wg)
+                .map_err(|e| format!("WireGuard exit: {e}"));
+        }
+        Exit::Proxy(proxy) => proxy,
+    };
     if is_circuit_open() {
         return Err("external proxy circuit open; cooling down".into());
     }
@@ -391,14 +530,14 @@ mod tests {
             }
         });
 
-        let proxy = ParsedExternalProxy {
+        let proxy = Exit::Proxy(ParsedExternalProxy {
             use_tls: false,
             host: "127.0.0.1".into(),
             port,
             is_tailnet: false,
             username: "u".into(),
             password: "p".into(),
-        };
+        });
         let metrics = SessionMetrics::default();
         let doh = DohClient::new(true, HashMap::new());
         let ok = open_exit_tunnel(
@@ -447,14 +586,14 @@ mod tests {
         let dead_port = closed.local_addr().unwrap().port();
         drop(closed);
 
-        let proxy = ParsedExternalProxy {
+        let proxy = Exit::Proxy(ParsedExternalProxy {
             use_tls: false,
             host: "127.0.0.1".into(),
             port: dead_port,
             is_tailnet: false,
             username: String::new(),
             password: String::new(),
-        };
+        });
         let metrics = SessionMetrics::default();
         let doh = DohClient::new(true, HashMap::new());
 

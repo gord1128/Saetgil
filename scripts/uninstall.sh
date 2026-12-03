@@ -22,7 +22,8 @@ manifests for the current user (app: $APP_PATH).
 
   --dry-run   Print each mutating command as "+ cmd" and change nothing.
   --purge     Also delete "$SUPPORT_DIR" (config.json holds the
-              plaintext external-proxy password) and "$LOG_DIR".
+              plaintext external-proxy password, wireguard/exit.conf the
+              WireGuard private key) and "$LOG_DIR".
   -h, --help  Show this help.
 EOF
 }
@@ -142,6 +143,9 @@ if (( PURGE )); then
 else
   if [[ -e "$SUPPORT_DIR/config.json" ]]; then
     echo "Kept $SUPPORT_DIR/config.json (contains the external-proxy password); use --purge to delete it."
+  fi
+  if [[ -e "$SUPPORT_DIR/wireguard/exit.conf" ]]; then
+    echo "Kept $SUPPORT_DIR/wireguard/exit.conf (contains the WireGuard private key); use --purge to delete it."
   fi
   if [[ -e "$LOG_DIR" ]]; then
     echo "Kept logs in $LOG_DIR; use --purge to delete them."

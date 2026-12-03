@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub external_proxy_url: String,
     pub external_proxy_username: String,
     pub external_proxy_password: String,
+    /// Stage-2 through the embedded WireGuard tunnel (`wireguard/exit.conf`); wins over the proxy.
+    pub wireguard_exit_enabled: bool,
     pub sinkhole_ips: Vec<IpAddr>,
     pub extra_split_suffixes: Vec<String>,
     pub onboarding_done: bool,
@@ -39,6 +41,7 @@ impl Default for AppConfig {
             external_proxy_url: String::new(),
             external_proxy_username: String::new(),
             external_proxy_password: String::new(),
+            wireguard_exit_enabled: false,
             sinkhole_ips: Vec::new(),
             extra_split_suffixes: Vec::new(),
             onboarding_done: false,
