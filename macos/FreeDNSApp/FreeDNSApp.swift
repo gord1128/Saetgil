@@ -76,9 +76,6 @@ struct MenuBarMenu: View {
             .pickerStyle(.inline)
         }
         Divider()
-        Button("샛길 열기") {
-            WindowCoordinator.shared.showMainWindow(client: client)
-        }
         Button("설정…") {
             WindowCoordinator.shared.showSettings(client: client)
         }
