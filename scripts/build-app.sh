@@ -44,7 +44,6 @@ trap cleanup EXIT
 
 MACOS_DIR="$STAGE_PATH/Contents/MacOS"
 RES_DIR="$STAGE_PATH/Contents/Resources"
-FONTS_DIR="$RES_DIR/Fonts"
 EXT_DIR="$RES_DIR/Extension"
 
 echo "[1/6] Building freedns-core (release)..."
@@ -52,15 +51,11 @@ cargo build --release -p freedns-core --manifest-path "$ROOT_DIR/Cargo.toml"
 
 echo "[2/6] Assembling staging bundle..."
 rm -rf "$STAGE_ROOT"
-mkdir -p "$MACOS_DIR" "$FONTS_DIR" "$EXT_DIR"
+mkdir -p "$MACOS_DIR" "$EXT_DIR"
 cp "$ROOT_DIR/target/release/freednsd" "$MACOS_DIR/freednsd"
 cp "$ROOT_DIR/macos/Info.plist" "$STAGE_PATH/Contents/Info.plist"
 
-echo "[3/6] Copying resources (SUIT fonts, Extension, MenuBar glyphs, lproj, LaunchAgent & NM manifests)..."
-cp "$ROOT_DIR"/macos/Resources/Fonts/*.ttf "$FONTS_DIR/"
-cp "$ROOT_DIR/macos/Resources/Lucide-LICENSE.txt" "$RES_DIR/"
-mkdir -p "$RES_DIR/RefractedGlass"
-cp "$ROOT_DIR"/macos/Resources/RefractedGlass/*.png "$RES_DIR/RefractedGlass/"
+echo "[3/6] Copying resources (Extension, MenuBar glyphs, lproj, LaunchAgent & NM manifests)..."
 cp "$ROOT_DIR"/extension/{manifest.json,popup.html} "$ROOT_DIR"/extension/*.js "$EXT_DIR/"
 mkdir -p "$EXT_DIR/icons"
 cp "$ROOT_DIR"/extension/icons/icon-{16,32,48,128}.png "$EXT_DIR/icons/"

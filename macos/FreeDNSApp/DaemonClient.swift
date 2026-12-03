@@ -502,7 +502,7 @@ final class DaemonClient: ObservableObject {
         }
     }
 
-    // MARK: - WireGuard 출구
+    // MARK: - WireGuard 터널
 
     /// ~/Library/Application Support/FreeDNS/wireguard (directory 0700, exit.conf 0600).
     static let wireGuardExitDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -684,7 +684,7 @@ final class DaemonClient: ObservableObject {
                 attributes: [.posixPermissions: 0o700]
             )
         } catch {
-            throw WireGuardImportError(message: "출구 설정 폴더를 만들 수 없습니다")
+            throw WireGuardImportError(message: "WireGuard 설정 폴더를 만들 수 없습니다")
         }
         // An older install may have left the folder world-readable.
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
