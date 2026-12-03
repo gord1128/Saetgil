@@ -52,12 +52,17 @@ struct MenuBarMenu: View {
 
     var body: some View {
         let state = client.effectiveState
-        Text("샛길")
-        Text(state.menuLabel)
+        Button {
+            WindowCoordinator.shared.showMainWindow(client: client)
+        } label: {
+            Text("샛길").bold()
+            Text(state.menuLabel)
+        }
         Divider()
         Button(isOn ? "연결 해제" : "연결") {
             client.toggle(!isOn)
         }
+        Divider()
         Text("브라우저 확장: \(extensionLabel)")
         Menu("서버") {
             Picker("서버", selection: Binding(
