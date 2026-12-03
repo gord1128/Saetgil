@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+INSTALL_SCRIPT="$ROOT_DIR/scripts/install-app.sh"
+MIGRATE_LIB="$ROOT_DIR/scripts/lib/migrate.sh"
+[[ -f "$INSTALL_SCRIPT" && -f "$MIGRATE_LIB" ]] || { echo "missing install scripts" >&2; exit 1; }
+
+ROOT="$(mktemp -d)"
+cleanup() { rm -rf "$ROOT"; }
+trap cleanup EXIT
+
+STUB_BIN="$ROOT/bin"
+STUB_STATE_DIR="$ROOT/stub_state"
+mkdir -p "$STUB_BIN" "$STUB_STATE_DIR"
+
+cat > "$STUB_BIN/launchctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$STUB_STATE_DIR/launchctl.log"
+cmd="${1:-}"
+loaded_file="$STUB_STATE_DIR/loaded.txt"
+touch "$loaded_file"
+case "$cmd" in
+  print)
+    target="${2:-}"
+    label="${target##*/}"
+    grep -Fxq "$label" "$loaded_file"
+    ;;
+  bootout)
+    target="${2:-}"
+    label="${target##*/}"
+    tmp="$(mktemp)"
+    grep -Fxv "$label" "$loaded_file" > "$tmp" || true
+    mv "$tmp" "$loaded_file"
+    exit 0
+    ;;
+  bootstrap)
+    plist="${3:-}"
+    label="$(/usr/bin/plutil -extract Label raw -o - "$plist")"
+    if ! grep -Fxq "$label" "$loaded_file"; then
+      printf '%s\n' "$label" >> "$loaded_file"
+    fi
+    exit 0
+    ;;
+  kickstart)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+
+cat > "$STUB_BIN/open" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_STATE_DIR/open.log"
+EOF
+
+cat > "$STUB_BIN/osascript" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+
+chmod +x "$STUB_BIN/launchctl" "$STUB_BIN/open" "$STUB_BIN/osascript"
+export PATH="$STUB_BIN:$PATH"
+export STUB_STATE_DIR
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+make_bundle() {
+  local bundle="$1" version="$2" ext_marker="$3" status_rc="${4:-0}"
+  rm -rf "$bundle"
+  mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/Extension" "$bundle/Contents/Resources/lib"
+  cat > "$bundle/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.hyeonm9.saetgil</string>
+  <key>CFBundleShortVersionString</key>
+  <string>$version</string>
+</dict>
+</plist>
+EOF
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$bundle/Contents/MacOS/Saetgil"
+  cat > "$bundle/Contents/MacOS/saetgild" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "ctl" && "\${2:-}" == "status" ]]; then
+  exit $status_rc
+fi
+exit 0
+EOF
+  chmod +x "$bundle/Contents/MacOS/Saetgil" "$bundle/Contents/MacOS/saetgild"
+
+  cp "$ROOT_DIR/macos/dev.hyeonm9.saetgil.daemon.plist" "$bundle/Contents/Resources/"
+  cp "$ROOT_DIR/macos/dev.hyeonm9.saetgil.watchdog.plist" "$bundle/Contents/Resources/"
+  cp "$ROOT_DIR/macos/dev.hyeonm9.saetgil.json" "$bundle/Contents/Resources/"
+  cp "$INSTALL_SCRIPT" "$bundle/Contents/Resources/install-app.sh"
+  chmod +x "$bundle/Contents/Resources/install-app.sh"
+  cp "$MIGRATE_LIB" "$bundle/Contents/Resources/lib/migrate.sh"
+
+  printf '{"name":"Saetgil","version":"%s"}\n' "$version" > "$bundle/Contents/Resources/Extension/manifest.json"
+  printf '%s\n' "$ext_marker" > "$bundle/Contents/Resources/Extension/popup.js"
+}
+
+# ---- Case 1: Fresh bundled install on a legacy FreeDNS home ----
+H1="$ROOT/home1"
+APPS1="$ROOT/apps1"
+mkdir -p \
+  "$H1/Library/LaunchAgents" \
+  "$H1/Library/Application Support/FreeDNS/wireguard" \
+  "$H1/Library/Logs/FreeDNS" \
+  "$H1/Library/Application Support/Google/Chrome/NativeMessagingHosts" \
+  "$APPS1/FreeDNS.app/Contents/MacOS"
+printf 'wg-secret\n' > "$H1/Library/Application Support/FreeDNS/wireguard/exit.conf"
+chmod 600 "$H1/Library/Application Support/FreeDNS/wireguard/exit.conf"
+printf 'old-log\n' > "$H1/Library/Logs/FreeDNS/daemon.log"
+printf '{"name":"dev.hyeonm9.freedns"}\n' > "$H1/Library/Application Support/Google/Chrome/NativeMessagingHosts/dev.hyeonm9.freedns.json"
+cat > "$H1/Library/LaunchAgents/dev.hyeonm9.freedns.daemon.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>dev.hyeonm9.freedns.daemon</string></dict></plist>
+EOF
+printf 'dev.hyeonm9.freedns.daemon\n' > "$STUB_STATE_DIR/loaded.txt"
+: > "$STUB_STATE_DIR/launchctl.log"
+: > "$STUB_STATE_DIR/open.log"
+
+SRC1="$ROOT/src1/Saetgil.app"
+make_bundle "$SRC1" "1.0.0" "ext-v1" 0
+
+HOME="$H1" APP_PATH="$APPS1/Saetgil.app" SAETGIL_INSTALL_FULL=1 \
+  bash "$SRC1/Contents/Resources/install-app.sh" --relaunch "$SRC1"
+
+[[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS1/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 1 version mismatch"
+[[ -L "$H1/Library/Application Support/FreeDNS" ]] || fail "case 1 FreeDNS symlink missing"
+[[ "$(cat "$H1/Library/Application Support/Saetgil/wireguard/exit.conf")" == "wg-secret" ]] || fail "case 1 exit.conf lost"
+[[ "$(cat "$H1/Library/Application Support/Saetgil/Extension/popup.js")" == "ext-v1" ]] || fail "case 1 Extension not synced"
+[[ ! -e "$APPS1/FreeDNS.app" ]] || fail "case 1 legacy FreeDNS.app not removed"
+grep -Fxq "$APPS1/Saetgil.app" "$STUB_STATE_DIR/open.log" || fail "case 1 --relaunch did not call open"
+
+# ---- Case 2: Upgrade existing bundle + Extension ----
+SRC2="$ROOT/src2/Saetgil.app"
+make_bundle "$SRC2" "1.1.0" "ext-v2" 0
+: > "$STUB_STATE_DIR/open.log"
+
+HOME="$H1" SAETGIL_INSTALL_FULL=1 \
+  bash "$SRC2/Contents/Resources/install-app.sh" --dest "$APPS1/Saetgil.app" --relaunch "$SRC2"
+
+[[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS1/Saetgil.app/Contents/Info.plist")" == "1.1.0" ]] || fail "case 2 upgrade version mismatch"
+[[ "$(cat "$H1/Library/Application Support/Saetgil/Extension/popup.js")" == "ext-v2" ]] || fail "case 2 Extension not updated"
+
+# ---- Case 3: Failure rollback (new saetgild fails ctl status while daemon was running) ----
+H3="$ROOT/home3"
+APPS3="$ROOT/apps3"
+mkdir -p "$H3/Library/LaunchAgents" "$H3/Library/Application Support/Saetgil/Extension" "$APPS3"
+printf 'old-ext\n' > "$H3/Library/Application Support/Saetgil/Extension/popup.js"
+printf '{"name":"Saetgil","version":"1.0.0"}\n' > "$H3/Library/Application Support/Saetgil/Extension/manifest.json"
+make_bundle "$APPS3/Saetgil.app" "1.0.0" "old-ext" 0
+cat > "$H3/Library/LaunchAgents/dev.hyeonm9.saetgil.daemon.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>dev.hyeonm9.saetgil.daemon</string></dict></plist>
+EOF
+printf 'dev.hyeonm9.saetgil.daemon\n' > "$STUB_STATE_DIR/loaded.txt"
+
+cat > "$STUB_BIN/pgrep" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"saetgild daemon"* && "\${SIMULATE_RUNNING_DAEMON:-0}" == "1" ]]; then
+  if [[ ! -f "$STUB_STATE_DIR/daemon_stopped" ]]; then
+    echo "99999"
+    exit 0
+  fi
+fi
+exit 1
+EOF
+chmod +x "$STUB_BIN/pgrep"
+# Make old saetgild touch daemon_stopped on ctl quit
+cat > "$APPS3/Saetgil.app/Contents/MacOS/saetgild" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "ctl" && "\${2:-}" == "quit" ]]; then
+  touch "$STUB_STATE_DIR/daemon_stopped"
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$APPS3/Saetgil.app/Contents/MacOS/saetgild"
+
+SRC3_BAD="$ROOT/src3/Saetgil.app"
+make_bundle "$SRC3_BAD" "2.0.0" "bad-ext" 1
+
+if HOME="$H3" APP_PATH="$APPS3/Saetgil.app" SAETGIL_INSTALL_FULL=1 SIMULATE_RUNNING_DAEMON=1 \
+  bash "$SRC3_BAD/Contents/Resources/install-app.sh" "$SRC3_BAD" >/dev/null 2>&1; then
+  fail "case 3 expected install to fail and roll back"
+fi
+rm -f "$STUB_BIN/pgrep"
+
+[[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS3/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 3 bundle not rolled back"
+[[ "$(cat "$H3/Library/Application Support/Saetgil/Extension/popup.js")" == "old-ext" ]] || fail "case 3 Extension not rolled back"
+
+# ---- Case 4: Non-live sandbox mode does not touch HOME or launchctl ----
+H4="$ROOT/home4"
+APPS4="$ROOT/apps4"
+mkdir -p "$H4" "$APPS4"
+: > "$STUB_STATE_DIR/launchctl.log"
+
+HOME="$H4" APP_PATH="$APPS4/Saetgil.app" bash "$INSTALL_SCRIPT" "$SRC2"
+[[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS4/Saetgil.app/Contents/Info.plist")" == "1.1.0" ]] || fail "case 4 bundle missing"
+[[ ! -e "$H4/Library" ]] || fail "case 4 touched HOME/Library"
+[[ ! -s "$STUB_STATE_DIR/launchctl.log" ]] || fail "case 4 called launchctl"
+
+echo "All install-app tests passed."

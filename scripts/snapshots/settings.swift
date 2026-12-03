@@ -22,11 +22,14 @@ func actions() -> SettingsActions {
         saveProxy: { _, _, _ in },
         applyAdvanced: { _, _ in },
         openRecoveryLog: {},
-        resetSession: {}
+        resetSession: {},
+        checkForUpdates: {},
+        installUpdate: {}
     )
 }
 
-func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil) -> SettingsModel {
+func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil,
+           updateState: UpdateState = .idle) -> SettingsModel {
     SettingsModel(
         launchAtLogin: true,
         launchAtLoginBusy: false,
@@ -50,17 +53,30 @@ func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil) -> Se
         advancedFeedback: nil,
         advancedFeedbackIsError: false,
         counts: RecoveryCounts(metrics()),
-        errorMessage: errorMessage
+        errorMessage: errorMessage,
+        currentVersion: "1.0.0",
+        updateState: updateState
     )
 }
 
 func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
-                  errorMessage: String? = nil) -> SettingsView {
-    SettingsView(tab: tab, model: model(server: server, errorMessage: errorMessage), actions: actions())
+                  errorMessage: String? = nil, updateState: UpdateState = .idle) -> SettingsView {
+    SettingsView(
+        tab: tab,
+        model: model(server: server, errorMessage: errorMessage, updateState: updateState),
+        actions: actions()
+    )
 }
 
+let sampleCandidate = ReleaseCandidate(
+    version: AppVersion("1.1.0")!,
+    zipURL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip")!,
+    sha256URL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256")!
+)
+
 let variants: [(name: String, view: SettingsView, size: CGSize, appearance: NSAppearance.Name)] = [
-    ("settings-general-light.png", settingsView(.general), CGSize(width: 480, height: 180), .aqua),
+    ("settings-general-light.png", settingsView(.general), CGSize(width: 480, height: 265), .aqua),
+    ("settings-general-update-light.png", settingsView(.general, updateState: .available(sampleCandidate)), CGSize(width: 480, height: 265), .aqua),
     ("settings-connection-light.png", settingsView(.connection), CGSize(width: 480, height: 195), .aqua),
     ("settings-connection-dark.png", settingsView(.connection), CGSize(width: 480, height: 195), .darkAqua),
     ("settings-connection-proxy-light.png", settingsView(.connection, server: .proxy), CGSize(width: 480, height: 350), .aqua),
@@ -68,7 +84,7 @@ let variants: [(name: String, view: SettingsView, size: CGSize, appearance: NSAp
     ("settings-history-light.png", settingsView(.history), CGSize(width: 480, height: 210), .aqua),
     ("settings-general-error-light.png",
      settingsView(.general, errorMessage: "로그인 항목 설정에 실패했습니다"),
-     CGSize(width: 480, height: 215), .aqua),
+     CGSize(width: 480, height: 300), .aqua),
 ]
 
 do {

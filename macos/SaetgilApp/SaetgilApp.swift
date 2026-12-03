@@ -25,8 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenu: StatusMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusMenu = StatusMenu(client: DaemonClient.shared)
+        statusMenu = StatusMenu(client: DaemonClient.shared, updater: Updater.shared)
         DaemonClient.shared.reconcileMainAppLoginItem()
+        Updater.shared.start()
         WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
     }
 
@@ -58,13 +59,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class StatusMenu: NSObject {
     private let client: DaemonClient
+    private let updater: Updater
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let extensionItem = NSMenuItem()
     private let serverItems: [(choice: ServerChoice, item: NSMenuItem)]
-    private var changes: AnyCancellable?
+    private var updateItem = NSMenuItem()
+    private var cancellables: Set<AnyCancellable> = []
 
-    init(client: DaemonClient) {
+    init(client: DaemonClient, updater: Updater) {
         self.client = client
+        self.updater = updater
         serverItems = ServerChoice.allCases.map { ($0, NSMenuItem()) }
         super.init()
 
@@ -92,6 +96,9 @@ final class StatusMenu: NSObject {
         server.submenu = serverMenu
         menu.addItem(server)
         menu.addItem(.separator())
+        updateItem = command("업데이트 설치…", key: "", #selector(openUpdateSettings))
+        updateItem.isHidden = true
+        menu.addItem(updateItem)
         let settings = command("설정…", key: ",", #selector(openSettings))
         if #available(macOS 27.0, *) {
             settings.preferredImageVisibility = .hidden  // macOS 27 adds a gear to Settings items
@@ -103,9 +110,14 @@ final class StatusMenu: NSObject {
         item.menu = menu
 
         // The main queue, not RunLoop.main: it also runs while the menu is open (event tracking).
-        changes = client.objectWillChange
+        client.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+            .store(in: &cancellables)
+        updater.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+            .store(in: &cancellables)
         refresh()
     }
 
@@ -128,11 +140,20 @@ final class StatusMenu: NSObject {
             entry.item.title = entry.choice.menuTitle(wireGuard: client.wireGuardServer)
             entry.item.state = entry.choice == current ? .on : .off
         }
+        if case .available = updater.state {
+            updateItem.isHidden = false
+        } else {
+            updateItem.isHidden = true
+        }
     }
 
     @objc private func chooseServer(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let choice = ServerChoice(rawValue: raw) else { return }
         client.chooseServer(choice)
+    }
+
+    @objc private func openUpdateSettings() {
+        WindowCoordinator.shared.showSettings(client: client, tab: .general)
     }
 
     @objc private func openSettings() {

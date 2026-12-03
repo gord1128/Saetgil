@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches VERSION
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${GITHUB_REF_NAME}" != "v${version}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match VERSION (${version})" >&2
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run extension tests
+        run: node --test "extension/tests/**/*.test.cjs"
+
+      - name: Run Swift unit tests
+        run: bash scripts/test-swift.sh
+
+      - name: Run uninstall script test
+        run: bash scripts/tests/uninstall-test.sh
+
+      - name: Run migration script test
+        run: bash scripts/tests/migrate-test.sh
+
+      - name: Run install script test
+        run: bash scripts/tests/install-app-test.sh
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --locked --workspace -- --skip test_live_
+
+      - name: Run recovery bench T2 (local mocks only)
+        run: |
+          cargo build --locked -p saetgil-core -p saetgil-bench
+          SAETGIL_BENCH_BIN="$PWD/target/debug/saetgild" ./target/debug/saetgil-bench --t2
+
+      - name: Build, sign, and package Saetgil.app
+        run: |
+          bundle_path="$(bash scripts/build-app.sh --no-install)"
+          codesign --verify --deep --strict "$bundle_path"
+          mkdir -p dist
+          ditto -c -k --keepParent "$bundle_path" "dist/Saetgil-${VERSION}.zip"
+          (cd dist && shasum -a 256 "Saetgil-${VERSION}.zip" > "Saetgil-${VERSION}.zip.sha256")
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/Saetgil-${VERSION}.zip" \
+            "dist/Saetgil-${VERSION}.zip.sha256" \
+            --title "Saetgil ${VERSION}" \
+            --generate-notes

@@ -29,6 +29,7 @@ testWireGuardServerLabel()
 testServerCardText()
 testAppRoute()
 testRecoveryCounts()
+testUpdateLogic()
 
 if failures > 0 {
     print("\(failures) of \(checks) checks failed")

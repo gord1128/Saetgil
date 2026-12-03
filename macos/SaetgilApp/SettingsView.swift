@@ -48,6 +48,9 @@ struct SettingsModel: Equatable {
 
     var counts: RecoveryCounts
     var errorMessage: String?
+
+    var currentVersion: String
+    var updateState: UpdateState
 }
 
 struct SettingsActions {
@@ -64,6 +67,8 @@ struct SettingsActions {
     var applyAdvanced: (String, String) -> Void
     var openRecoveryLog: () -> Void
     var resetSession: () -> Void
+    var checkForUpdates: () -> Void
+    var installUpdate: () -> Void
     /// Content grew (positive) or shrank (negative) by this many points inside the current tab.
     var resizeContent: (CGFloat) -> Void = { _ in }
 }
@@ -175,8 +180,53 @@ struct SettingsView: View {
                         .controlSize(.small)
                 }
             }
+
+            Section("업데이트") {
+                HStack(spacing: 8) {
+                    Text("버전 \(model.currentVersion)")
+                    Spacer(minLength: 12)
+                    updateStatusTrailing
+                }
+
+                if case .failed(let message) = model.updateState {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         }
         .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private var updateStatusTrailing: some View {
+        switch model.updateState {
+        case .idle, .failed:
+            Button("업데이트 확인") { actions.checkForUpdates() }
+                .controlSize(.small)
+        case .checking:
+            Text("확인 중…")
+                .foregroundStyle(.secondary)
+            Button("업데이트 확인") { actions.checkForUpdates() }
+                .controlSize(.small)
+                .disabled(true)
+        case .upToDate:
+            Text("최신 상태입니다")
+                .foregroundStyle(.secondary)
+            Button("업데이트 확인") { actions.checkForUpdates() }
+                .controlSize(.small)
+        case .available(let candidate):
+            Text("새 버전 \(candidate.version.string)")
+                .foregroundStyle(.secondary)
+            Button("지금 업데이트") { actions.installUpdate() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        case .installing:
+            Text("업데이트 중…")
+                .foregroundStyle(.secondary)
+        }
     }
 
     // MARK: - 연결

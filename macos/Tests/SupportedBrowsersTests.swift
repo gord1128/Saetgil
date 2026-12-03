@@ -68,4 +68,9 @@ func testAppPaths() {
         "\(home)/Library/Logs/Saetgil",
         "logs directory path"
     )
+    checkEqual(
+        AppPaths.updatesCacheDirectory.path,
+        "\(home)/Library/Caches/Saetgil/Updates",
+        "updates cache directory path"
+    )
 }

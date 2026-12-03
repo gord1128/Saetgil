@@ -29,6 +29,7 @@ files=(
     "$app_dir/SupportedBrowsers.swift"
     "$app_dir/MainWindowView.swift"
     "$app_dir/AdvancedNetworkInput.swift"
+    "$app_dir/UpdateLogic.swift"
 )
 
 # Include the settings/onboarding screens only once they are the pure views: the

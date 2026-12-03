@@ -99,7 +99,8 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     /// aborts ("needing another Update Constraints in Window pass"). The window is sized once per
     /// tab from a throwaway measuring view instead; taller content scrolls inside the Form.
     private func settingsContentSize(tab: SettingsTab, client: DaemonClient) -> NSSize {
-        let fitting = NSHostingView(rootView: SettingsScreen(client: client, tab: tab)).fittingSize
+        let updater = MainActor.assumeIsolated { Updater.shared }
+        let fitting = NSHostingView(rootView: SettingsScreen(client: client, updater: updater, tab: tab)).fittingSize
         return NSSize(width: max(fitting.width, 480), height: max(fitting.height, 1))
     }
 
@@ -298,9 +299,10 @@ final class SettingsSelection: ObservableObject {
 /// Settings window content: a single SwiftUI view whose tab changes in place.
 struct SettingsRoot: View {
     @ObservedObject var client: DaemonClient
+    @ObservedObject var updater: Updater = .shared
     @ObservedObject var selection: SettingsSelection
 
     var body: some View {
-        SettingsScreen(client: client, tab: selection.tab)
+        SettingsScreen(client: client, updater: updater, tab: selection.tab)
     }
 }

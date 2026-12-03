@@ -12,6 +12,7 @@ swiftc \
   "$ROOT_DIR/macos/SaetgilApp/SupportedBrowsers.swift" \
   "$ROOT_DIR/macos/SaetgilApp/Models.swift" \
   "$ROOT_DIR/macos/SaetgilApp/Presentation.swift" \
+  "$ROOT_DIR/macos/SaetgilApp/UpdateLogic.swift" \
   "$ROOT_DIR"/macos/Tests/*.swift \
   -o "$TMP_DIR/saetgil-swift-tests"
 

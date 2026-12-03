@@ -42,6 +42,7 @@ struct MainScreen: View {
 /// Connects the pure SettingsView tabs to DaemonClient.
 struct SettingsScreen: View {
     @ObservedObject var client: DaemonClient
+    @ObservedObject var updater: Updater = .shared
     let tab: SettingsTab
 
     @State private var advancedFeedback: String?
@@ -75,7 +76,9 @@ struct SettingsScreen: View {
             advancedFeedback: advancedFeedback,
             advancedFeedbackIsError: advancedFeedbackIsError,
             counts: RecoveryCounts(client.metrics),
-            errorMessage: client.lastErrorMessage
+            errorMessage: client.lastErrorMessage,
+            currentVersion: updater.currentVersionString,
+            updateState: updater.state
         )
     }
 
@@ -139,6 +142,8 @@ struct SettingsScreen: View {
                     }
                 }
             },
+            checkForUpdates: { updater.check() },
+            installUpdate: { updater.install() },
             resizeContent: { WindowCoordinator.shared.resizeSettingsContent(by: $0) }
         )
     }
