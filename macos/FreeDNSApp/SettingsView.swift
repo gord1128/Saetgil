@@ -64,6 +64,8 @@ struct SettingsActions {
     var applyAdvanced: (String, String) -> Void
     var openRecoveryLog: () -> Void
     var resetSession: () -> Void
+    /// Content grew (positive) or shrank (negative) by this many points inside the current tab.
+    var resizeContent: (CGFloat) -> Void = { _ in }
 }
 
 // MARK: - View
@@ -121,11 +123,21 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var content: some View {
-        switch tab {
-        case .general: generalTab
-        case .connection: connectionTab
-        case .advanced: advancedTab
-        case .history: historyTab
+        Group {
+            switch tab {
+            case .general: generalTab
+            case .connection: connectionTab
+            case .advanced: advancedTab
+            case .history: historyTab
+            }
+        }
+        // The window is sized per tab from a measurement; rows added or removed inside a tab
+        // (list items, proxy fields, error lines) report the difference so the window follows.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom
+                - geometry.containerSize.height
+        } action: { _, overflow in
+            if abs(overflow) > 1 { actions.resizeContent(overflow) }
         }
     }
 

@@ -138,7 +138,8 @@ struct SettingsScreen: View {
                         client.lastErrorMessage = message
                     }
                 }
-            }
+            },
+            resizeContent: { WindowCoordinator.shared.resizeSettingsContent(by: $0) }
         )
     }
 

@@ -104,30 +104,37 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     }
 
     /// Switches the tab inside the one hosted view (no new view, so nothing blanks out) and
-    /// resizes the window around it with the top edge held still. The hosted view takes the new
-    /// tab's final height before the resize and stays pinned to the top, so the animation only
-    /// reveals or covers its bottom; the Form never relayouts or scrolls mid-animation.
+    /// resizes the window around it with the top edge held still.
     private func setSettingsContent(_ tab: SettingsTab, client: DaemonClient, animate: Bool) {
-        guard let win = settingsWindow, let host = settingsHost, let container = host.superview else { return }
-        let oldFrame = win.frame
-        let chromeHeight = max(0, win.frame.height - win.contentLayoutRect.height)
-        let contentSize = settingsContentSize(tab: tab, client: client)
-
-        host.frame = NSRect(
-            x: 0,
-            y: container.bounds.height - contentSize.height,
-            width: container.bounds.width,
-            height: contentSize.height
-        )
+        guard let win = settingsWindow else { return }
+        let contentHeight = settingsContentSize(tab: tab, client: client).height
         settingsTab = tab
         win.title = tab.rawValue
         win.toolbar?.selectedItemIdentifier = Self.identifier(for: tab)
+        fitSettings(contentHeight: contentHeight, animate: animate)
+    }
 
-        var target = oldFrame
-        target.size = NSSize(width: oldFrame.width, height: contentSize.height + chromeHeight)
-        target.origin.y = oldFrame.maxY - target.height
-        guard target != oldFrame else { return }
-        win.setFrame(target, display: true, animate: animate)
+    /// Content inside the current tab grew or shrank (rows added or removed); follow it.
+    func resizeSettingsContent(by delta: CGFloat) {
+        guard let host = settingsHost else { return }
+        // Reported from a layout pass; resizing inside it would re-enter AppKit's constraint pass.
+        DispatchQueue.main.async { [weak self] in
+            self?.fitSettings(contentHeight: host.frame.height + delta, animate: true)
+        }
+    }
+
+    /// The hosted view takes its final height first and stays pinned to the top, so the window
+    /// animation only reveals or covers its bottom; the Form never relayouts or scrolls mid-way.
+    private func fitSettings(contentHeight: CGFloat, animate: Bool) {
+        guard let win = settingsWindow, let host = settingsHost, let container = host.superview else { return }
+        let height = max(contentHeight, 1)
+        host.frame = NSRect(x: 0, y: container.bounds.height - height, width: container.bounds.width, height: height)
+        let chromeHeight = max(0, win.frame.height - win.contentLayoutRect.height)
+        var target = win.frame
+        target.size.height = height + chromeHeight
+        target.origin.y = win.frame.maxY - target.height
+        guard target != win.frame else { return }
+        win.setFrame(target, display: true, animate: animate && win.isVisible)
     }
 
     // MARK: - Onboarding sheet
