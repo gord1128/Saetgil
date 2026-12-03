@@ -93,6 +93,7 @@ struct SettingsView: View {
     let model: SettingsModel
     let actions: SettingsActions
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var proxyURLDraft: String
     @State private var proxyUserDraft: String
     @State private var proxyPasswordDraft: String
@@ -121,7 +122,7 @@ struct SettingsView: View {
             }
         }
         .frame(width: Self.contentWidth)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(SettingsPalette(colorScheme).background)
         .onChange(of: model) { old, new in
             if !proxyDirty(against: old) {
                 proxyURLDraft = new.proxyURL
@@ -160,27 +161,34 @@ struct SettingsView: View {
     // MARK: - 일반
 
     private var generalTab: some View {
-        Form {
-            Section {
-                Toggle("로그인 시 열기", isOn: Binding(
-                    get: { model.launchAtLogin },
-                    set: { actions.setLaunchAtLogin($0) }
-                ))
-                .toggleStyle(.switch)
-                .disabled(model.launchAtLoginBusy)
-
-                Picker("화면 모드", selection: Binding(
-                    get: { model.appearance },
-                    set: { actions.setAppearance($0) }
-                )) {
-                    ForEach(AppAppearance.allCases, id: \.self) { appearance in
-                        Text(appearance.title).tag(appearance)
-                    }
+        SettingsPage {
+            SettingsSection {
+                SettingsRow("로그인 시 열기") {
+                    Toggle("로그인 시 열기", isOn: Binding(
+                        get: { model.launchAtLogin },
+                        set: { actions.setLaunchAtLogin($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(model.launchAtLoginBusy)
                 }
-                .pickerStyle(.menu)
+
+                SettingsRow("화면 모드") {
+                    Picker("화면 모드", selection: Binding(
+                        get: { model.appearance },
+                        set: { actions.setAppearance($0) }
+                    )) {
+                        ForEach(AppAppearance.allCases, id: \.self) { appearance in
+                            Text(appearance.title).tag(appearance)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
             }
 
-            Section {
+            SettingsSection {
                 HStack(alignment: .center, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("브라우저 확장")
@@ -202,7 +210,7 @@ struct SettingsView: View {
                 }
             }
 
-            Section("업데이트") {
+            SettingsSection("업데이트") {
                 HStack(spacing: 8) {
                     Text("버전 \(model.currentVersion)")
                     Spacer(minLength: 12)
@@ -214,11 +222,9 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(Color.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     @ViewBuilder
@@ -253,39 +259,32 @@ struct SettingsView: View {
     // MARK: - 연결
 
     private var connectionTab: some View {
-        Form {
-            Section {
-                Toggle(isOn: Binding(
-                    get: { model.autoRecover },
-                    set: { actions.setAutoRecover($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("자동 복구")
-                        Text("DNS 오염·SNI 차단을 감지하면 우회")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
+        SettingsPage {
+            SettingsSection {
+                SettingsRow("자동 복구", subtitle: "DNS 오염·SNI 차단을 감지하면 우회") {
+                    Toggle("자동 복구", isOn: Binding(
+                        get: { model.autoRecover },
+                        set: { actions.setAutoRecover($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
                 }
-                .toggleStyle(.switch)
             }
 
-            Section {
-                Picker(selection: Binding(
-                    get: { model.server },
-                    set: { actions.chooseServer($0) }
-                )) {
-                    ForEach(ServerChoice.allCases, id: \.self) { choice in
-                        Text(choice.title).tag(choice)
+            SettingsSection {
+                SettingsRow("서버", subtitle: "IP 차단·451로 막힌 사이트에만 사용") {
+                    Picker("서버", selection: Binding(
+                        get: { model.server },
+                        set: { actions.chooseServer($0) }
+                    )) {
+                        ForEach(ServerChoice.allCases, id: \.self) { choice in
+                            Text(choice.title).tag(choice)
+                        }
                     }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("서버")
-                        Text("IP 차단·451로 막힌 사이트에만 사용")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .pickerStyle(.menu)
 
                 if model.server == .wireGuard || !model.hasWireGuardConfig {
                     HStack(spacing: 8) {
@@ -301,7 +300,6 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(Color.orange)
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
 
@@ -352,16 +350,13 @@ struct SettingsView: View {
                    let feedback = model.wireGuardFeedback {
                     Text(feedback)
                         .foregroundStyle(model.wireGuardFeedbackIsError ? Color.orange : Color.green)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if model.server == .proxy, let result = model.proxyResult {
                     Text(result)
                         .foregroundStyle(proxyResultColor)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     private var wireGuardRowText: String {
@@ -389,18 +384,17 @@ struct SettingsView: View {
     // MARK: - 고급
 
     private var advancedTab: some View {
-        Form {
-            Section("제외된 도메인") {
+        SettingsPage {
+            SettingsSection("제외된 도메인", insetRows: false) {
                 StringListEditor(title: String(localized: "제외된 도메인"), items: model.splitSuffixes) { next in
                     actions.applyAdvanced(next.joined(separator: ", "), model.sinkholeIPs.joined(separator: ", "))
                 }
-                .padding(-10)
             }
-            Section("차단 IP") {
+            SettingsSection("차단 IP", insetRows: false) {
                 StringListEditor(title: String(localized: "차단 IP"), items: model.sinkholeIPs) { next in
                     actions.applyAdvanced(model.splitSuffixes.joined(separator: ", "), next.joined(separator: ", "))
                 }
-                .padding(-10)
+            } footer: {
                 if let feedback = model.advancedFeedback {
                     Text(feedback)
                         .font(.caption)
@@ -408,32 +402,27 @@ struct SettingsView: View {
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     // MARK: - 기록
 
     private var historyTab: some View {
-        Form {
-            Section("오늘") {
+        SettingsPage {
+            SettingsSection("오늘") {
                 countRow("복구", model.counts.today)
             }
 
-            Section {
+            SettingsSection("이번 세션") {
                 countRow("DoH 복구", model.counts.doh)
                 countRow("로컬 우회", model.counts.local)
                 countRow("서버 경유 복구", model.counts.server)
-            } header: {
-                Text("이번 세션")
             } footer: {
                 HStack(spacing: 8) {
                     Button("복구 기록 열기…") { actions.openRecoveryLog() }
                     Button("세션 초기화") { actions.resetSession() }
-                    Spacer()
                 }
             }
         }
-        .formStyle(.grouped)
     }
 
     private func countRow(_ title: LocalizedStringKey, _ value: UInt64) -> some View {
@@ -445,6 +434,142 @@ struct SettingsView: View {
         }
     }
 }
+
+// MARK: - Grouped layout
+
+/// macOS 27's grouped Form draws translucent cards that barely stand apart from the window in
+/// light mode (#F7F7F7 on #FFFFFF) and has no API to change them, so the settings pages draw
+/// their own: opaque cards with a border on a tinted page. Controls inside stay system controls.
+private struct SettingsPalette {
+    let background: Color
+    let card: Color
+    let border: Color
+    let divider: Color
+
+    init(_ scheme: ColorScheme) {
+        let dark = scheme == .dark
+        let ink = dark ? Color.white : Color.black
+        background = Color(white: dark ? 0.11 : 0.91)
+        card = dark ? Color(white: 0.17) : .white
+        border = ink.opacity(0.16)
+        divider = ink.opacity(0.14)
+    }
+}
+
+private struct SettingsPage<Content: View>: View {
+    @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                content
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(SettingsPalette(colorScheme).background)
+    }
+}
+
+/// One card. Each top-level view inside is a row; rows get a separator line between them.
+private struct SettingsSection<Content: View, Footer: View>: View {
+    private let title: LocalizedStringKey?
+    private let insetRows: Bool
+    private let content: Content
+    private let footer: Footer
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static var radius: CGFloat { 12 }
+
+    init(
+        _ title: LocalizedStringKey? = nil,
+        insetRows: Bool = true,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder footer: () -> Footer = { EmptyView() }
+    ) {
+        self.title = title
+        self.insetRows = insetRows
+        self.content = content()
+        self.footer = footer()
+    }
+
+    var body: some View {
+        let palette = SettingsPalette(colorScheme)
+        let shape = RoundedRectangle(cornerRadius: Self.radius)
+        VStack(alignment: .leading, spacing: 6) {
+            if let title {
+                Text(title)
+                    .font(.headline)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            VStack(spacing: 0) {
+                Group(subviews: content) { rows in
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(palette.divider)
+                                .frame(height: 1)
+                                .padding(.horizontal, insetRows ? 12 : 0)
+                        }
+                        if insetRows {
+                            row
+                                .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                                .padding(.vertical, 8)
+                                .padding(.horizontal, 12)
+                        } else {
+                            row.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+            .background(shape.fill(palette.card))
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
+            footer
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+        }
+    }
+}
+
+/// A title (and optional subtitle) with a control at the trailing edge. VoiceOver reads the
+/// control's own label, so the visible title is hidden from it and the subtitle becomes a hint.
+private struct SettingsRow<Control: View>: View {
+    private let title: LocalizedStringKey
+    private let subtitle: LocalizedStringKey?
+    private let control: Control
+
+    init(_ title: LocalizedStringKey, subtitle: LocalizedStringKey? = nil, @ViewBuilder control: () -> Control) {
+        self.title = title
+        self.subtitle = subtitle
+        self.control = control()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityHidden(true)
+            Spacer(minLength: 12)
+            if let subtitle {
+                control.accessibilityHint(Text(subtitle))
+            } else {
+                control
+            }
+        }
+    }
+}
+
 /// One editable list in the style of System Settings: a bordered table with + / − below it.
 /// Each change is saved right away through `save`; the rows always show what is saved.
 private struct StringListEditor: View {

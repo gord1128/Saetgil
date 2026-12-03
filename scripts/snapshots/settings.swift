@@ -74,25 +74,33 @@ let sampleCandidate = ReleaseCandidate(
     sha256URL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256")!
 )
 
-let variants: [(name: String, view: SettingsView, size: CGSize, appearance: NSAppearance.Name)] = [
-    ("settings-general-light.png", settingsView(.general), CGSize(width: 480, height: 265), .aqua),
-    ("settings-general-update-light.png", settingsView(.general, updateState: .available(sampleCandidate)), CGSize(width: 480, height: 265), .aqua),
-    ("settings-connection-light.png", settingsView(.connection), CGSize(width: 480, height: 195), .aqua),
-    ("settings-connection-dark.png", settingsView(.connection), CGSize(width: 480, height: 195), .darkAqua),
-    ("settings-connection-proxy-light.png", settingsView(.connection, server: .proxy), CGSize(width: 480, height: 350), .aqua),
-    ("settings-advanced-light.png", settingsView(.advanced), CGSize(width: 480, height: 300), .aqua),
-    ("settings-history-light.png", settingsView(.history), CGSize(width: 480, height: 210), .aqua),
-    ("settings-general-error-light.png",
-     settingsView(.general, errorMessage: "로그인 항목 설정에 실패했습니다"),
-     CGSize(width: 480, height: 300), .aqua),
+let variants: [(name: String, view: SettingsView, appearance: NSAppearance.Name)] = [
+    ("settings-general-light.png", settingsView(.general), .aqua),
+    ("settings-general-dark.png", settingsView(.general), .darkAqua),
+    ("settings-general-update-light.png", settingsView(.general, updateState: .available(sampleCandidate)), .aqua),
+    ("settings-connection-light.png", settingsView(.connection), .aqua),
+    ("settings-connection-dark.png", settingsView(.connection), .darkAqua),
+    ("settings-connection-proxy-light.png", settingsView(.connection, server: .proxy), .aqua),
+    ("settings-advanced-light.png", settingsView(.advanced), .aqua),
+    ("settings-history-light.png", settingsView(.history), .aqua),
+    ("settings-general-error-light.png", settingsView(.general, errorMessage: "로그인 항목 설정에 실패했습니다"), .aqua),
 ]
+
+/// The settings window is sized the same way (`WindowCoordinator.settingsContentSize`).
+@MainActor
+func fittingHeight(_ view: SettingsView) -> CGFloat {
+    NSHostingView(rootView: view).fittingSize.height
+}
 
 do {
     let directory = try snapshotOutputDirectory()
     for variant in variants {
+        let size = CGSize(width: SettingsView.contentWidth,
+                          height: MainActor.assumeIsolated { fittingHeight(variant.view) })
+        print("\(variant.name): \(size)")
         try renderSnapshot(
             variant.view,
-            size: variant.size,
+            size: size,
             appearance: variant.appearance,
             to: directory.appendingPathComponent(variant.name)
         )

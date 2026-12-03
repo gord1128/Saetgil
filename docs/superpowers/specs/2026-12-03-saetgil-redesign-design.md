@@ -84,7 +84,7 @@
 ![일반](2026-12-03-saetgil-redesign/s4-0-light.png) ![연결](2026-12-03-saetgil-redesign/s4-1-light.png) ![연결 다크](2026-12-03-saetgil-redesign/s4-1-dark.png) ![고급](2026-12-03-saetgil-redesign/s4-2-light.png) ![기록](2026-12-03-saetgil-redesign/s4-3-light.png)
 
 - `NSToolbar` `.preference` 스타일 창(시스템 설정·Apple 앱의 `Settings` 장면과 같은 모양). 메뉴 막대 전용 앱의 창 활성화 규칙을 지금 `WindowCoordinator`가 관리하므로 같은 곳에서 연다. 너비 480pt, 높이는 탭 내용에 맞춤.
-- 각 탭은 `Form` + `.formStyle(.grouped)`(회색 바탕 위 둥근 카드).
+- 각 탭은 직접 그린 카드(`SettingsPage` / `SettingsSection` / `SettingsRow`): 회색 바탕(라이트 91%, 다크 11%) 위 불투명 카드(흰색 / 17%), 테두리 16%·행 구분선 14% 진하기. macOS 27의 `.formStyle(.grouped)` 카드는 반투명이라 라이트에서 바탕(#FFFFFF)과 카드(#F7F7F7)가 거의 구분되지 않고, 카드 색을 바꾸는 API가 없다(`listRowBackground`는 macOS에서 무시). 안의 토글·팝업·버튼은 시스템 컨트롤 그대로.
 - 메인 창 톱니, 메뉴의 "설정…" (⌘,), 확장 팝업의 톱니가 이 창을 연다.
 
 탭과 항목:

@@ -94,10 +94,10 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         return win
     }
 
-    /// The grouped Form fills whatever height it is offered, so the window must never follow the
-    /// SwiftUI size: with `.preferredContentSize` the two keep resizing each other until AppKit
-    /// aborts ("needing another Update Constraints in Window pass"). The window is sized once per
-    /// tab from a throwaway measuring view instead; taller content scrolls inside the Form.
+    /// The settings page scrolls and fills whatever height it is offered, so the window must never
+    /// follow the SwiftUI size: with `.preferredContentSize` the two keep resizing each other until
+    /// AppKit aborts ("needing another Update Constraints in Window pass"). The window is sized once
+    /// per tab from a throwaway measuring view instead; taller content scrolls inside the page.
     private func settingsContentSize(tab: SettingsTab, client: DaemonClient) -> NSSize {
         let updater = MainActor.assumeIsolated { Updater.shared }
         let fitting = NSHostingView(rootView: SettingsScreen(client: client, updater: updater, tab: tab)).fittingSize
@@ -125,7 +125,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     }
 
     /// The hosted view takes its final height first and stays pinned to the top, so the window
-    /// animation only reveals or covers its bottom; the Form never relayouts or scrolls mid-way.
+    /// animation only reveals or covers its bottom; the page never relayouts or scrolls mid-way.
     private func fitSettings(contentHeight: CGFloat, animate: Bool) {
         guard let win = settingsWindow, let host = settingsHost, let container = host.superview else { return }
         let height = max(contentHeight, 1)
