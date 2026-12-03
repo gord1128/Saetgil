@@ -49,6 +49,7 @@ struct OnboardingView: View {
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 64, height: 64)
+                .accessibilityHidden(true)
 
             Text(model.connected ? "브라우저 확장 연결됨" : "브라우저 확장 설치 필요")
                 .font(.system(size: 15, weight: .bold))
@@ -155,6 +156,7 @@ struct OnboardingView: View {
         let row = HStack(spacing: 12) {
             browserIcon(browser)
                 .frame(width: 24, height: 24)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 Text(browser.name)
                     .font(.system(size: 13, weight: .semibold))
@@ -169,6 +171,7 @@ struct OnboardingView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 15))
+                        .accessibilityHidden(true)
                     Text("연결됨")
                         .font(.system(size: 13))
                 }
@@ -187,6 +190,7 @@ struct OnboardingView: View {
         .padding(.horizontal, 16)
         .frame(height: 50)
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
 
         return Group {
             if model.connected {
