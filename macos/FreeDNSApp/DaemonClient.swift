@@ -387,11 +387,12 @@ final class DaemonClient: ObservableObject {
     }
 
     /// The new UI exposes one server at a time; this writes both flags together. WireGuard without
-    /// a config would be rejected by the daemon, so the choice opens the import panel instead and
-    /// is saved only once the file lands (the import itself switches the server).
+    /// a config would be rejected by the daemon, so the choice activates the settings connection
+    /// tab and opens the import sheet instead; the server is saved only once the file lands.
     func chooseServer(_ choice: ServerChoice) {
         if choice == .wireGuard && !hasWireGuardExitConfig {
-            importWireGuardExitConfig()
+            let settingsWindow = WindowCoordinator.shared.showSettings(client: self, tab: .connection)
+            importWireGuardExitConfig(presentedFrom: settingsWindow)
             return
         }
         saveConfig(choice.applied(to: config))
@@ -619,8 +620,11 @@ final class DaemonClient: ObservableObject {
         return nonEmpty >= 1
     }
 
-    /// Imports one .conf through NSOpenPanel, stores it at exit.conf (0600) and enables the exit.
-    func importWireGuardExitConfig() {
+    /// Imports one .conf through NSOpenPanel (as a sheet when `window` is given), stores it at
+    /// exit.conf (0600) and enables the exit.
+    func importWireGuardExitConfig(presentedFrom window: NSWindow? = nil) {
+        if let window, window.attachedSheet != nil { return }
+
         wireGuardImportFeedback = nil
         wireGuardImportIsError = false
 
@@ -632,8 +636,18 @@ final class DaemonClient: ObservableObject {
         panel.allowedContentTypes = [UTType(filenameExtension: "conf") ?? .data]
         panel.message = "WireGuard 설정 파일(.conf)을 선택하세요"
         panel.prompt = "가져오기"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if let window {
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard let self, response == .OK, let url = panel.url else { return }
+                self.applyWireGuardExitConfig(from: url)
+            }
+        } else {
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            applyWireGuardExitConfig(from: url)
+        }
+    }
 
+    private func applyWireGuardExitConfig(from url: URL) {
         guard let data = try? Data(contentsOf: url),
               let text = String(data: data, encoding: .utf8) else {
             showWireGuardImportFeedback("설정 파일을 UTF-8 텍스트로 읽을 수 없습니다", isError: true)

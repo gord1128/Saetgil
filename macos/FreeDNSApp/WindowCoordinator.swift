@@ -41,7 +41,8 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
 
     // MARK: - Settings window
 
-    func showSettings(client: DaemonClient, tab: SettingsTab? = nil) {
+    @discardableResult
+    func showSettings(client: DaemonClient, tab: SettingsTab? = nil) -> NSWindow {
         self.client = client
         let target = tab ?? settingsTab
 
@@ -50,7 +51,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
                 setSettingsContent(target, client: client, animate: win.isVisible)
             }
             activate(win)
-            return
+            return win
         }
 
         let host = makeSettingsHost(tab: target, client: client)
@@ -71,6 +72,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         win.center()
         settingsWindow = win
         activate(win)
+        return win
     }
 
     private func makeSettingsHost(
