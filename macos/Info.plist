@@ -5,26 +5,41 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>ko</string>
     <key>CFBundleDisplayName</key>
-    <string>FreeDNS</string>
+    <string>Saetgil</string>
     <key>CFBundleExecutable</key>
     <string>FreeDNS</string>
+    <key>CFBundleIconFile</key>
+    <string>Saetgil</string>
+    <key>CFBundleIconName</key>
+    <string>Saetgil</string>
     <key>CFBundleIdentifier</key>
     <string>dev.hyeonm9.freedns</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>FreeDNS</string>
+    <string>Saetgil</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>0.2.0</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>dev.hyeonm9.freedns</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>saetgil</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleVersion</key>
     <string>2</string>
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
-    <key>ATSApplicationFontsPath</key>
-    <string>Fonts</string>
 </dict>
 </plist>

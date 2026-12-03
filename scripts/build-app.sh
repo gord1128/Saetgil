@@ -52,19 +52,33 @@ mkdir -p "$MACOS_DIR" "$FONTS_DIR" "$EXT_DIR"
 cp "$ROOT_DIR/target/release/freednsd" "$MACOS_DIR/freednsd"
 cp "$ROOT_DIR/macos/Info.plist" "$STAGE_PATH/Contents/Info.plist"
 
-echo "[3/6] Copying resources (SUIT fonts, Extension, LaunchAgent & NM manifests)..."
+echo "[3/6] Copying resources (SUIT fonts, Extension, MenuBar glyphs, lproj, LaunchAgent & NM manifests)..."
 cp "$ROOT_DIR"/macos/Resources/Fonts/*.ttf "$FONTS_DIR/"
 cp "$ROOT_DIR/macos/Resources/Lucide-LICENSE.txt" "$RES_DIR/"
 mkdir -p "$RES_DIR/RefractedGlass"
 cp "$ROOT_DIR"/macos/Resources/RefractedGlass/*.png "$RES_DIR/RefractedGlass/"
-cp "$ROOT_DIR"/extension/{manifest.json,background.js,popup.html,popup.js} "$EXT_DIR/"
+cp "$ROOT_DIR"/extension/{manifest.json,popup.html} "$ROOT_DIR"/extension/*.js "$EXT_DIR/"
 mkdir -p "$EXT_DIR/icons"
 cp "$ROOT_DIR"/extension/icons/icon-{16,32,48,128}.png "$EXT_DIR/icons/"
+mkdir -p "$RES_DIR/MenuBar"
+cp "$ROOT_DIR"/macos/Resources/MenuBar/*.pdf "$RES_DIR/MenuBar/"
+mkdir -p "$RES_DIR/ko.lproj" "$RES_DIR/en.lproj"
+cp "$ROOT_DIR"/macos/Resources/ko.lproj/InfoPlist.strings "$RES_DIR/ko.lproj/"
+cp "$ROOT_DIR"/macos/Resources/en.lproj/InfoPlist.strings "$RES_DIR/en.lproj/"
 cp "$ROOT_DIR/macos/dev.hyeonm9.freedns.daemon.plist" "$RES_DIR/"
 cp "$ROOT_DIR/macos/dev.hyeonm9.freedns.watchdog.plist" "$RES_DIR/"
 cp "$ROOT_DIR/macos/dev.hyeonm9.freedns.json" "$RES_DIR/"
 
-echo "[4/6] Compiling SwiftUI menu bar app..."
+echo "[4/6] Compiling the app icon and SwiftUI menu bar app..."
+xcrun actool "$ROOT_DIR/macos/Resources/Saetgil.icon" \
+  --compile "$RES_DIR" \
+  --app-icon Saetgil \
+  --platform macosx \
+  --minimum-deployment-target 26.0 \
+  --target-device mac \
+  --output-partial-info-plist "$STAGE_ROOT/icon-partial.plist" \
+  --enable-on-demand-resources NO
+
 swiftc -O \
   -parse-as-library \
   -target arm64-apple-macosx26.0 \
