@@ -69,6 +69,8 @@
   - 켜짐: "연결됨" / "직접 우회"
   - 연결 중: "연결 중…" / 비움
   - 꺼짐: "끔" / "우회하지 않음"
+  - 켜졌지만 확장 연결 안 됨: "연결됨" / "브라우저 확장 연결 해제됨"
+  - 데몬 응답 없음: "응답 없음" / "샛길을 다시 열어 주세요"
 - 아래: 테두리 있는 50pt 카드 두 개(12pt 간격, 12pt 여백).
   - **서버 카드**: 아이콘 `globe.asia.australia`, 제목·부제, 오른쪽 `chevron.down`. 누르면 서버 메뉴(끔 / WireGuard / 프록시, 현재 항목에 체크)가 뜬다.
     - WireGuard: 제목 "일본 · JP-FREE#32"(국가 · 서버 이름), 부제 "WireGuard 서버"
@@ -81,7 +83,7 @@
 
 ![일반](2026-12-03-saetgil-redesign/s4-0-light.png) ![연결](2026-12-03-saetgil-redesign/s4-1-light.png) ![연결 다크](2026-12-03-saetgil-redesign/s4-1-dark.png) ![고급](2026-12-03-saetgil-redesign/s4-2-light.png) ![기록](2026-12-03-saetgil-redesign/s4-3-light.png)
 
-- SwiftUI `Settings` 장면 + `TabView`(시스템이 환경설정식 도구 막대 탭으로 그린다). 너비 480pt, 높이는 탭 내용에 맞춤. 탭 전환 애니메이션은 시스템 기본.
+- `NSToolbar` `.preference` 스타일 창(시스템 설정·Apple 앱의 `Settings` 장면과 같은 모양). 메뉴 막대 전용 앱의 창 활성화 규칙을 지금 `WindowCoordinator`가 관리하므로 같은 곳에서 연다. 너비 480pt, 높이는 탭 내용에 맞춤.
 - 각 탭은 `Form` + `.formStyle(.grouped)`(회색 바탕 위 둥근 카드).
 - 메인 창 톱니, 메뉴의 "설정…" (⌘,), 확장 팝업의 톱니가 이 창을 연다.
 
@@ -137,12 +139,12 @@
 (시안 이미지의 "FreeDNS"는 "샛길"로 바뀐다.)
 
 - 300px 폭. HTML이라 시스템 컨트롤을 쓸 수 없으므로 Mullvad 확장의 구조를 따르고, 색은 `prefers-color-scheme` 라이트/다크 두 벌.
-- 머리글: 샛길 로고(앱 아이콘 A의 평면판 SVG, 20px) + "샛길" + 오른쪽 톱니(설정 열기).
+- 머리글: 샛길 앱 아이콘(`icons/icon-32.png`, 20px) + "샛길" + 오른쪽 톱니(설정 열기).
 - 블록 1 — 체크 아이콘 + "샛길 연결됨"(또는 "연결 해제됨", "응답 없음", "다른 프록시 확장과 충돌"). 아래 값 세 줄: 연결(네이티브 호스트 / HTTP 폴백), 포트, 제외(도메인 N개).
 - 블록 2 — 지금 탭의 사이트:
   - 차단 감지 없음: 체크 + "이 사이트: 정상"
-  - IP 차단: 주의 아이콘 + "이 사이트: IP 차단", 부제 "호스트 · 서버 경유 필요"(서버가 끔일 때) 또는 "호스트 · 서버 경유 중"
-  - 451: 주의 아이콘 + "이 사이트: 접속 제한(451)", 부제 같은 규칙
+  - IP 차단: 주의 아이콘 + "이 사이트: IP 차단", 부제 "호스트 · 서버 경유 필요". (데몬은 서버가 꺼져 있을 때만 IP 차단을 알려 주므로, 서버가 켜져 있으면 이 상태가 나오지 않는다.)
+  - 451: 주의 아이콘 + "이 사이트: 접속 제한(451)", 부제 "호스트 · 서버 경유 필요"
   - http/https가 아닌 탭: 블록 2를 숨긴다
 - 아래 붙은 두 칸 버튼: "다시 동기화" / "샛길 열기".
 - 지금 팝업의 파란 그라데이션 방패, 색 카드, "연결 상세" 접기, 큰 파란 버튼은 없앤다.
@@ -192,22 +194,21 @@
 | 설정 | 확장 폴더 / 설치 안내 | 설정 › 일반, 온보딩 |
 | 설정 | 종료(확인 대화상자) | 메뉴 "샛길 종료" ⌘Q |
 | 메뉴 팝오버 | 연결 토글, 확장 상태, 세션 복구 수 | 메뉴(복구 수는 설정 › 기록) |
-| (없음) | 로그인 시 열기 | 설정 › 일반 (`SMAppService.mainApp`) |
+| 설정 | 로그인 시 자동 실행(LaunchAgent) | 설정 › 일반 "로그인 시 열기" (LaunchAgent + `SMAppService.mainApp`) |
 
 ## 5. 동작 변경
 
 1. **서버는 하나만 고른다.** 지금은 `external_proxy_enabled`와 `wireguard_exit_enabled`를 따로 켜고 둘 다 켜지면 WireGuard가 이긴다. 새 UI는 끔 / WireGuard / 프록시 중 하나만 고르게 한다. 고르면 두 값을 함께 저장한다(WireGuard → wg=true, proxy=false 등). 데몬 설정 형식은 그대로다. 앱을 처음 켤 때 둘 다 true면 WireGuard로 맞춰 저장한다.
-2. **WireGuard 서버 이름 표시.** 데몬이 `metrics`에 `wg_exit_name`(구성 파일의 `# JP-FREE#32` 같은 주석에서 읽음, 없으면 `Endpoint` 호스트)과 `wg_exit_country`(서버 이름 앞 국가 코드 → 한국어 국가 이름, 모르면 생략)를 추가한다. 메인 서버 카드와 설정 › 연결이 이를 쓴다.
-3. **확장에서 앱 열기.** Native Messaging에 `{"cmd":"open_app","target":"main"|"settings"}`를 추가한다. 데몬이 `/usr/bin/open "saetgil://<target>"`를 실행한다. 앱은 URL 스킴 `saetgil`을 등록하고 `main`이면 메인 창, `settings`면 설정 창을 앞으로 가져온다.
-4. **로그인 시 열기.** `SMAppService.mainApp`으로 등록/해제한다(데몬 launchd 작업과는 별개).
-5. **확장 팝업 사이트 상태.** `freedns_site_status` 응답에 서버 사용 여부를 더해 "서버 경유 필요/중"을 구분한다.
+2. **WireGuard 서버 이름 표시.** 앱이 `wireguard/exit.conf`를 읽어 `[Peer]`의 첫 주석(예: `# JP-FREE#32`)을 서버 이름으로 쓴다. 없으면 `Endpoint` 호스트. 이름 앞 두 글자 국가 코드를 한국어 국가 이름으로 바꾼다(모르면 생략). 데몬은 바꾸지 않는다.
+3. **확장에서 앱 열기.** Native Messaging에 `{"cmd":"open_app","target":"main"|"settings"}`를 추가한다. NM 호스트(`freednsd nm`, 브라우저가 띄운 사용자 프로세스)가 데몬으로 넘기지 않고 직접 `/usr/bin/open "saetgil://<target>"`를 실행한다. 앱은 URL 스킴 `saetgil`을 등록하고 `main`이면 메인 창, `settings`면 설정 창을 앞으로 가져온다.
+4. **로그인 시 열기.** 지금의 "로그인 시 자동 실행"(데몬·워치독 LaunchAgent)에 더해 `SMAppService.mainApp`으로 앱도 등록/해제한다. 켜면 로그인 때 메뉴 막대 아이콘도 뜬다.
 
 ## 6. 구조
 
 ```mermaid
 flowchart LR
   subgraph App[Saetgil.app SwiftUI]
-    A[SaetgilApp: Window + Settings + MenuBarExtra]
+    A[SaetgilApp: MenuBarExtra + AppDelegate + WindowCoordinator]
     A --> M[MainWindowView]
     A --> S[SettingsView: 일반/연결/고급/기록]
     A --> B[MenuBarMenu]
@@ -220,10 +221,11 @@ flowchart LR
   F -->|open saetgil://| A
 ```
 
-- `FreeDNSApp.swift` → 앱 진입점. `Window`(메인, 330×296 고정, `.windowResizability(.contentSize)`), `Settings`, `MenuBarExtra` 세 장면. 앱 이름 타입도 `SaetgilApp`으로 바꾼다.
+- `FreeDNSApp.swift` → 앱 진입점 `SaetgilApp`(`MenuBarExtra(.menu)`), `AppDelegate`(시작 시 메인 창, `saetgil://` 열기). 창은 `WindowCoordinator`가 연다: 메인 창(330×296 고정), 설정 창(`NSToolbar` `.preference`), 온보딩 시트(메인 창의 `beginSheet`).
+- 화면 뷰는 `DaemonClient`를 모르는 순수 뷰(상태 구조체 + 클로저)이고, `Screens.swift`가 `DaemonClient`를 연결한다. 판단 로직(상태 문구, 서버 선택, 서버 이름, URL 라우팅)은 Foundation만 쓰는 `Presentation.swift`에 둔다.
 - `MainWindowView.swift` 다시 작성(지금 1,024줄 → 메인 창만). 설정 내용은 새 `SettingsView.swift`(탭별 하위 뷰)로 나눈다.
 - `OnboardingView.swift` 다시 작성(시트 하나, 단계 없음).
-- `DaemonClient.swift`는 유지하고, 서버 선택 API(`setServer(_:)`)와 `wg_exit_name/country` 필드를 추가한다.
+- `DaemonClient.swift`는 유지하고, 서버 선택(`chooseServer(_:)`), WireGuard 서버 이름(`wireGuardServer`), 로그인 항목(`SMAppService`), 메뉴 열림 추적을 추가한다.
 - `SupportedBrowsers.swift`, `AdvancedNetworkInput.swift`는 그대로 쓴다.
 - 지울 것: `LucideIcons.swift`, `Theme.swift`, `macos/Resources/RefractedGlass/`, `macos/Resources/Assets/dial_*`, `macos/Resources/Fonts/`(SUIT), `Lucide-LICENSE.txt`, `scripts/render-dial-assets.py`, Info.plist의 `ATSApplicationFontsPath`. `build-app.sh`에서 해당 복사 줄을 지우고 `actool` 단계와 `ko.lproj/InfoPlist.strings` 복사를 추가한다.
 - 새 리소스: `macos/Resources/Saetgil.icon`, `macos/Resources/MenuBar/{on,connecting,off}.pdf`, `macos/Resources/ko.lproj/InfoPlist.strings`, `macos/Resources/en.lproj/InfoPlist.strings`.
@@ -233,13 +235,13 @@ flowchart LR
 - 데몬 응답 없음: 메인 상태 "응답 없음" / "샛길을 다시 열어 주세요", 스위치 비활성. 메뉴 머리글도 "응답 없음". 지금 `DaemonClient`의 재연결 동작은 그대로.
 - WireGuard 구성 없음에서 서버 "WireGuard"를 고르면: 설정 › 연결의 구성 행이 "구성 없음 · 가져오기…"를 보이고, 메인 서버 카드 부제는 "구성 파일 필요".
 - 서버 오류(`wg_exit_error`, 프록시 테스트 실패): 서버 카드 부제와 설정 › 연결 행에 한 줄로, 시스템 경고 색(`.orange`)만 쓴다.
-- 확장 충돌(다른 프록시 확장): 확장 카드 부제 "다른 프록시 확장과 충돌", 팝업 블록 1 주의 아이콘.
+- 확장 충돌(다른 프록시 확장): 확장 팝업 블록 1 주의 아이콘 + "다른 프록시 확장과 충돌". (앱은 이 상태를 알 수 없다.)
 
 ## 8. 검증
 
-- `scripts/test-swift.sh`(지금 Swift 테스트) + 서버 선택 매핑, `wg_exit_name` 파싱 테스트 추가.
+- `scripts/test-swift.sh`(지금 Swift 테스트) + 상태 문구, 서버 선택, 서버 이름 파싱, URL 라우팅 테스트 추가.
 - `extension/tests` + 팝업 사이트 상태 문구, `open_app` 메시지 테스트 추가.
-- Rust: `wg_exit_name` 파싱, NM `open_app` 처리 단위 테스트.
+- Rust: NM `open_app` 대상 검사 단위 테스트.
 - `ictool`로 6가지 아이콘 스타일 렌더 확인, `actool` 컴파일 확인.
 - 화면은 화면 밖 창 렌더(지금 시안 방식)로 라이트/다크 캡처해 시안과 나란히 비교한다. 사용자 화면·마우스는 쓰지 않는다.
 - 설치 흐름: 기존 `/Applications/FreeDNS.app` 설치본 위에 새로 설치해 launchd 작업, NM 연결, 설정이 이어지는지 `freednsd ctl --json '{"cmd":"metrics"}'`와 확장 팝업으로 확인한다.
