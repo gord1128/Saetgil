@@ -56,6 +56,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
 
         let host = makeSettingsHost(tab: target, client: client)
         let win = NSWindow(contentViewController: host)
+        win.setContentSize(settingsContentSize(tab: target, client: client))
         win.title = target.rawValue
         win.styleMask = [.titled, .closable, .miniaturizable]
         win.isReleasedWhenClosed = false
@@ -75,14 +76,23 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         return win
     }
 
+    /// The grouped Form fills whatever height it is offered, so the window must never follow the
+    /// SwiftUI size: with `.preferredContentSize` the two keep resizing each other until AppKit
+    /// aborts ("needing another Update Constraints in Window pass"). The window is sized once per
+    /// tab from a throwaway measuring view instead; taller content scrolls inside the Form.
     private func makeSettingsHost(
         tab: SettingsTab,
         client: DaemonClient
     ) -> NSHostingController<SettingsScreen> {
         let host = NSHostingController(rootView: SettingsScreen(client: client, tab: tab))
         host.safeAreaRegions = []
-        host.sizingOptions = [.preferredContentSize]
+        host.sizingOptions = []
         return host
+    }
+
+    private func settingsContentSize(tab: SettingsTab, client: DaemonClient) -> NSSize {
+        let fitting = NSHostingView(rootView: SettingsScreen(client: client, tab: tab)).fittingSize
+        return NSSize(width: max(fitting.width, 480), height: max(fitting.height, 1))
     }
 
     /// Replaces the settings content and keeps the window's top edge steady while the new
@@ -92,24 +102,17 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         let oldFrame = win.frame
         let chromeHeight = max(0, win.frame.height - win.contentLayoutRect.height)
 
-        let host = makeSettingsHost(tab: tab, client: client)
-        let contentSize = host.preferredContentSize.height > 0
-            ? host.preferredContentSize
-            : host.view.fittingSize
-        win.contentViewController = host
+        let contentSize = settingsContentSize(tab: tab, client: client)
+        win.contentViewController = makeSettingsHost(tab: tab, client: client)
         win.title = tab.rawValue
         win.toolbar?.selectedItemIdentifier = Self.identifier(for: tab)
         settingsTab = tab
 
         var target = oldFrame
-        target.size = NSSize(
-            width: max(oldFrame.width, contentSize.width),
-            height: contentSize.height + chromeHeight
-        )
+        target.size = NSSize(width: oldFrame.width, height: contentSize.height + chromeHeight)
         target.origin.y = oldFrame.maxY - target.height
 
         if animate && oldFrame.size != target.size {
-            win.setFrame(oldFrame, display: false)
             win.setFrame(target, display: true, animate: true)
         } else {
             win.setFrame(target, display: true)
