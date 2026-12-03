@@ -1,179 +1,134 @@
 import AppKit
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared, showSettings: false)
-    }
-
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared, showSettings: false)
-        }
-        return true
-    }
-}
-
-struct MenuPopoverView: View {
-    @ObservedObject var client: DaemonClient
-
-    var body: some View {
-        let state = client.effectiveState
-
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                HStack(spacing: 8) {
-                    StatusDot(
-                        color: state.dotColor,
-                        size: 7,
-                        activeHalo: state == .connected || state == .connecting
-                    )
-                    Text(state.label)
-                        .font(FreeDNSTheme.suitSemiBold(14.5))
-                        .foregroundColor(FreeDNSTheme.textPrimary)
-                }
-                Spacer()
-                Toggle("FreeDNS 연결", isOn: Binding(
-                    get: { client.desiredEnabled },
-                    set: { client.toggle($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .tint(FreeDNSTheme.accent)
-                .disabled(!client.reachable)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
-
-            HairlineDivider()
-
-            VStack(spacing: 8) {
-                HStack {
-                    Text("브라우저 확장")
-                        .font(FreeDNSTheme.suitRegular(12.5))
-                        .foregroundColor(FreeDNSTheme.textSecondary)
-                    Spacer()
-                    Text(!client.reachable ? "확인 불가" : client.metrics.ext_connected ? "연결됨" : "대기")
-                        .font(FreeDNSTheme.suitMedium(12.5))
-                        .foregroundColor(FreeDNSTheme.textPrimary)
-                }
-
-                HStack {
-                    Text("세션 복구")
-                        .font(FreeDNSTheme.suitRegular(12.5))
-                        .foregroundColor(FreeDNSTheme.textSecondary)
-                    Spacer()
-                    Text("\(client.todayRecoveryCount)건")
-                        .font(FreeDNSTheme.suitMedium(12.5).monospacedDigit())
-                        .foregroundColor(FreeDNSTheme.textSecondary)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-
-            HairlineDivider()
-
-            VStack(spacing: 2) {
-                if !client.reachable {
-                    HoverMenuRow(
-                        title: client.isReconnecting ? "데몬 연결 중..." : "데몬에 다시 연결",
-                        icon: "arrow.clockwise"
-                    ) {
-                        client.reconnectDaemon()
-                    }
-                    .disabled(client.isReconnecting)
-                }
-
-                HoverMenuRow(title: "FreeDNS 창 열기", icon: "macwindow", shortcut: "⌘O") {
-                    WindowCoordinator.shared.showMainWindow(client: client, showSettings: false)
-                }
-                .keyboardShortcut("o", modifiers: .command)
-
-                HoverMenuRow(title: "설정...", icon: "gearshape", shortcut: "⌘,") {
-                    WindowCoordinator.shared.showSettings(client: client)
-                }
-                .keyboardShortcut(",", modifiers: .command)
-
-                HoverMenuRow(title: "종료", icon: "power", shortcut: "⌘Q") {
-                    client.quitAll()
-                }
-                .keyboardShortcut("q", modifiers: .command)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 6)
-        }
-        .frame(width: 268)
-        .background(.ultraThinMaterial)
-        .background(WindowVisibilityReporter { client.setMenuVisible($0) })
-    }
-}
-
-/// Reports whether the hosting NSWindow (the MenuBarExtra panel) is on screen.
-private struct WindowVisibilityReporter: NSViewRepresentable {
-    let onChange: (Bool) -> Void
-
-    func makeNSView(context: Context) -> ReporterView {
-        let view = ReporterView()
-        view.onChange = onChange
-        return view
-    }
-
-    func updateNSView(_ nsView: ReporterView, context: Context) {
-        nsView.onChange = onChange
-    }
-
-    final class ReporterView: NSView {
-        var onChange: (Bool) -> Void = { _ in }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            let center = NotificationCenter.default
-            center.removeObserver(self)
-            if let window {
-                for name in [
-                    NSWindow.didChangeOcclusionStateNotification,
-                    NSWindow.didBecomeKeyNotification,
-                    NSWindow.didResignKeyNotification,
-                    NSWindow.willCloseNotification,
-                ] {
-                    center.addObserver(self, selector: #selector(windowStateChanged), name: name, object: window)
-                }
-            }
-            report()
-        }
-
-        @objc private func windowStateChanged(_ notification: Notification) {
-            // Re-read after AppKit finishes ordering the panel in or out.
-            DispatchQueue.main.async { [weak self] in
-                self?.report()
-            }
-        }
-
-        private func report() {
-            guard let window else {
-                onChange(false)
-                return
-            }
-            onChange(window.isVisible && window.occlusionState.contains(.visible))
-        }
-    }
-}
-
 @main
-struct FreeDNSApp: App {
+struct SaetgilApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject private var client = DaemonClient.shared
 
     var body: some Scene {
         MenuBarExtra {
-            MenuPopoverView(client: client)
+            MenuBarMenu(client: client)
         } label: {
             let state = client.effectiveState
-            let filled = (state == .connected || state == .connecting || state == .extensionDisconnected)
-            let badgeDot = (state == .error || state == .extensionDisconnected || state == .connecting)
-            Image(nsImage: FreeDNSTheme.menuBarTemplateIcon(filled: filled, badgeDot: badgeDot))
-                .accessibilityLabel(Text("FreeDNS: \(state.label)"))
+            MenuBarGlyphLabel(glyph: MenuBarGlyph(state))
+                .accessibilityLabel(Text("샛길: \(state.menuLabel)"))
         }
-        .menuBarExtraStyle(.window)
+        .menuBarExtraStyle(.menu)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
+        }
+        return true
+    }
+
+    /// `saetgil://main` / `saetgil://settings` from the native messaging host or a browser.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard let route = AppRoute(url: url) else { continue }
+            switch route {
+            case .main:
+                WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
+            case .settings:
+                WindowCoordinator.shared.showSettings(client: DaemonClient.shared)
+            }
+        }
+    }
+}
+
+// MARK: - Menu bar menu
+
+struct MenuBarMenu: View {
+    @ObservedObject var client: DaemonClient
+
+    var body: some View {
+        let state = client.effectiveState
+        Text("샛길")
+        Text(state.menuLabel)
+        Divider()
+        Button(isOn ? "연결 해제" : "연결") {
+            client.toggle(!isOn)
+        }
+        Text("브라우저 확장: \(extensionLabel)")
+        Menu("서버") {
+            Picker("서버", selection: Binding(
+                get: { ServerChoice(config: client.config) },
+                set: { client.chooseServer($0) }
+            )) {
+                ForEach(ServerChoice.allCases, id: \.self) { choice in
+                    Text(serverTitle(choice)).tag(choice)
+                }
+            }
+            .pickerStyle(.inline)
+        }
+        Divider()
+        Button("샛길 열기") {
+            WindowCoordinator.shared.showMainWindow(client: client)
+        }
+        Button("설정…") {
+            WindowCoordinator.shared.showSettings(client: client)
+        }
+        .keyboardShortcut(",", modifiers: .command)
+        Divider()
+        Button("샛길 종료") {
+            WindowCoordinator.shared.confirmQuit(client: client)
+        }
+        .keyboardShortcut("q", modifiers: .command)
+    }
+
+    private var isOn: Bool { client.desiredEnabled }
+
+    private var extensionLabel: String {
+        client.reachable && client.metrics.ext_connected ? "연결됨" : "연결 해제됨"
+    }
+
+    private func serverTitle(_ choice: ServerChoice) -> String {
+        guard choice == .wireGuard else { return choice.title }
+        guard let server = client.wireGuardServer else { return "WireGuard" }
+        return "WireGuard · \(server.countryName ?? server.name)"
+    }
+}
+
+// MARK: - Menu bar glyph
+
+private struct MenuBarGlyphLabel: View {
+    let glyph: MenuBarGlyph
+
+    var body: some View {
+        if let image = MenuBarGlyphImage.image(for: glyph) {
+            Image(nsImage: image)
+        } else {
+            Image(systemName: "arrow.triangle.branch")
+        }
+    }
+}
+
+/// Loads the 18pt template PDF for each connection state once.
+private enum MenuBarGlyphImage {
+    private static var cache: [MenuBarGlyph: NSImage] = [:]
+
+    static func image(for glyph: MenuBarGlyph) -> NSImage? {
+        if let cached = cache[glyph] {
+            return cached
+        }
+        guard let url = Bundle.main.url(
+            forResource: glyph.rawValue,
+            withExtension: "pdf",
+            subdirectory: "MenuBar"
+        ), let image = NSImage(contentsOf: url) else {
+            return nil
+        }
+        image.isTemplate = true
+        image.size = NSSize(width: 18, height: 18)
+        cache[glyph] = image
+        return image
     }
 }

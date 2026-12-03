@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -27,133 +28,6 @@ private struct WireGuardImportError: Error {
     let message: String
 }
 
-final class WindowCoordinator: NSObject, NSWindowDelegate {
-    static let shared = WindowCoordinator()
-    private var mainWindow: NSWindow?
-    private var onboardingWindow: NSWindow?
-    private var pendingMainAfterOnboarding = false
-
-    func showMainWindow(client: DaemonClient, showSettings: Bool? = nil) {
-        pendingMainAfterOnboarding = false
-        if let showSettings {
-            client.showingSettings = showSettings
-        }
-        if let win = mainWindow {
-            NSApp.setActivationPolicy(.regular)
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let view = LegacyMainWindowView(client: client)
-        let host = NSHostingController(rootView: view)
-        host.safeAreaRegions = []
-        let win = NSWindow(contentViewController: host)
-        win.title = "FreeDNS"
-        win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
-        win.titlebarAppearsTransparent = true
-        win.titleVisibility = .hidden
-        win.isMovableByWindowBackground = true
-        win.backgroundColor = .clear
-        win.isOpaque = false
-        win.setContentSize(LegacyMainWindowView.windowSize)
-        win.center()
-        win.isReleasedWhenClosed = false
-        win.delegate = self
-        mainWindow = win
-
-        NSApp.setActivationPolicy(.regular)
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func showSettings(client: DaemonClient) {
-        showMainWindow(client: client, showSettings: true)
-    }
-
-    func showOnboarding(client: DaemonClient, isFirstRun: Bool = false) {
-        client.onboardingSessionID = UUID()
-        if isFirstRun, let mainWin = mainWindow, mainWin.isVisible {
-            mainWin.orderOut(nil)
-            pendingMainAfterOnboarding = true
-        }
-
-        let view = LegacyOnboardingView(client: client) { [weak self] in
-            self?.onboardingWindow?.close()
-        }
-
-        if let win = onboardingWindow {
-            let host = NSHostingController(rootView: view)
-            host.safeAreaRegions = []
-            win.contentViewController = host
-            win.setContentSize(NSSize(width: LegacyOnboardingView.windowSize.width, height: LegacyOnboardingView.windowSize.height))
-            NSApp.setActivationPolicy(.regular)
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
-        let host = NSHostingController(rootView: view)
-        host.safeAreaRegions = []
-        let win = NSWindow(contentViewController: host)
-        win.title = "FreeDNS 시작하기"
-        win.styleMask = [.titled, .closable, .fullSizeContentView]
-        win.titlebarAppearsTransparent = true
-        win.titleVisibility = .hidden
-        win.isMovableByWindowBackground = true
-        win.backgroundColor = .clear
-        win.isOpaque = false
-        win.setContentSize(NSSize(width: LegacyOnboardingView.windowSize.width, height: LegacyOnboardingView.windowSize.height))
-        win.center()
-        win.isReleasedWhenClosed = false
-        win.delegate = self
-        onboardingWindow = win
-
-        NSApp.setActivationPolicy(.regular)
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        let closedWin = notification.object as? NSWindow
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self else { return }
-            if closedWin === self.onboardingWindow, self.pendingMainAfterOnboarding {
-                self.pendingMainAfterOnboarding = false
-                self.showMainWindow(client: DaemonClient.shared, showSettings: false)
-                return
-            }
-            let mOpen = self.mainWindow?.isVisible ?? false
-            let oOpen = self.onboardingWindow?.isVisible ?? false
-            if !mOpen && !oOpen {
-                NSApp.setActivationPolicy(.accessory)
-            }
-            self.reportVisibility()
-        }
-    }
-
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        reportVisibility()
-    }
-
-    func windowDidMiniaturize(_ notification: Notification) {
-        reportVisibility()
-    }
-
-    func windowDidDeminiaturize(_ notification: Notification) {
-        reportVisibility()
-    }
-
-    /// Drives DaemonClient's adaptive poll interval (fast while a FreeDNS window is on screen).
-    private func reportVisibility() {
-        let visible = [mainWindow, onboardingWindow].contains { win in
-            guard let win else { return false }
-            return win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
-        }
-        DaemonClient.shared.setWindowsVisible(visible)
-    }
-}
-
 final class DaemonClient: ObservableObject {
     static let shared = DaemonClient()
 
@@ -178,6 +52,8 @@ final class DaemonClient: ObservableObject {
     @Published var onboardingSessionID = UUID()
     /// True when ~/Library/Application Support/FreeDNS/wireguard/exit.conf exists.
     @Published var hasWireGuardExitConfig: Bool = false
+    /// Server named in exit.conf's [Peer] comment (or Endpoint host); nil until a config exists.
+    @Published var wireGuardServer: WireGuardServerLabel? = nil
     @Published var wireGuardImportFeedback: String? = nil
     @Published var wireGuardImportIsError: Bool = false
 
@@ -202,6 +78,11 @@ final class DaemonClient: ObservableObject {
     private var stateEpoch: UInt64 = 0
     private var windowsVisible = false
     private var menuVisible = false
+    /// The menu bar menu and any open submenu raise begin/end tracking; nested ones nest too.
+    private var menuTrackingDepth = 0
+    private var menuTrackingObservers: [NSObjectProtocol] = []
+    /// Both server flags can be set in configs saved by the old UI; fix that once per launch.
+    private var didNormalizeServerChoice = false
 
     private static let daemonLabel = "dev.hyeonm9.freedns.daemon"
     private static let watchdogLabel = "dev.hyeonm9.freedns.watchdog"
@@ -213,10 +94,12 @@ final class DaemonClient: ObservableObject {
         self.runDir = "\(home)/Library/Application Support/FreeDNS/run"
         self.launchAtLogin = Self.isLaunchAgentInstalled()
         self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
+        self.wireGuardServer = Self.loadWireGuardServerLabel()
         installNativeMessagingManifestIfBundled()
         syncBundledExtensionFolder()
         refreshAll()
         schedulePollTimer()
+        observeMenuTracking()
         // With every window closed the next poll can be 15 s away; after sleep, ask right away.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -227,6 +110,31 @@ final class DaemonClient: ObservableObject {
 
     deinit {
         timer?.invalidate()
+        for observer in menuTrackingObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// The menu bar menu is a real NSMenu; tracking notifications are the only reliable signal
+    /// that it (or a submenu) is on screen, which drives the fast poll interval.
+    private func observeMenuTracking() {
+        let center = NotificationCenter.default
+        menuTrackingObservers.append(center.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.menuTrackingDepth += 1
+            self.setMenuVisible(true)
+        })
+        menuTrackingObservers.append(center.addObserver(
+            forName: NSMenu.didEndTrackingNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.menuTrackingDepth = max(0, self.menuTrackingDepth - 1)
+            if self.menuTrackingDepth == 0 {
+                self.setMenuVisible(false)
+            }
+        })
     }
 
     private var isUIVisible: Bool { windowsVisible || menuVisible }
@@ -238,7 +146,7 @@ final class DaemonClient: ObservableObject {
         uiVisibilityChanged(from: wasVisible)
     }
 
-    /// Main thread. Reports whether the menu bar popover is on screen.
+    /// Main thread. Reports whether the menu bar menu (or one of its submenus) is on screen.
     func setMenuVisible(_ visible: Bool) {
         let wasVisible = isUIVisible
         menuVisible = visible
@@ -437,6 +345,12 @@ final class DaemonClient: ObservableObject {
                     self.configLoaded = true
                     self.config = cfg
                     self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
+                    // The old UI allowed both servers; the new one picks exactly one. Save the
+                    // corrected config once, the way the wireguard-wins rule reads it.
+                    if let normalized = ServerChoice.normalized(cfg), !self.didNormalizeServerChoice {
+                        self.didNormalizeServerChoice = true
+                        self.saveConfig(normalized)
+                    }
                     if !self.didCheckOnboarding && !cfg.onboarding_done {
                         self.didCheckOnboarding = true
                         WindowCoordinator.shared.showOnboarding(client: self, isFirstRun: true)
@@ -486,6 +400,11 @@ final class DaemonClient: ObservableObject {
                 }
             }
         }
+    }
+
+    /// The new UI exposes one server at a time; this writes both flags together.
+    func chooseServer(_ choice: ServerChoice) {
+        saveConfig(choice.applied(to: config))
     }
 
     func toggle(_ on: Bool) {
@@ -595,6 +514,15 @@ final class DaemonClient: ObservableObject {
 
     static func wireGuardExitConfigExists() -> Bool {
         FileManager.default.fileExists(atPath: wireGuardExitConfigURL.path)
+    }
+
+    /// Reads exit.conf only to name the server; the contents are never displayed or logged.
+    private static func loadWireGuardServerLabel() -> WireGuardServerLabel? {
+        guard let data = try? Data(contentsOf: wireGuardExitConfigURL),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return WireGuardServerLabel.parse(text)
     }
 
     /// Returns a Korean problem description when the text is not a WireGuard config.
@@ -737,6 +665,7 @@ final class DaemonClient: ObservableObject {
         }
 
         hasWireGuardExitConfig = true
+        wireGuardServer = Self.loadWireGuardServerLabel()
         showWireGuardImportFeedback("설정 파일을 가져왔습니다", isError: false)
         // Same path as the 외부 프록시 toggle: optimistic config + set_config IPC.
         var next = config
@@ -811,6 +740,8 @@ final class DaemonClient: ObservableObject {
 
         lifecycleQueue.async { [weak self] in
             guard let self else { return }
+            // The app's own login item is independent of the daemon/watchdog LaunchAgents.
+            let loginItemError = Self.updateMainAppLoginItem(enabled: enabled)
             var allSucceeded = true
             var rolledBack = false
             if enabled {
@@ -892,15 +823,42 @@ final class DaemonClient: ObservableObject {
                 self.refreshStatusAndMetrics()
                 let actual = Self.isLaunchAgentInstalled()
                 self.launchAtLogin = actual
+                var messages: [String] = []
                 if rolledBack {
-                    self.lastErrorMessage = "로그인 시 자동 실행 설정에 실패해 이전 상태로 되돌렸습니다"
+                    messages.append("로그인 시 자동 실행 설정에 실패해 이전 상태로 되돌렸습니다")
                 } else if !allSucceeded || actual != enabled {
-                    self.lastErrorMessage =
+                    messages.append(
                         "로그인 시 자동 실행 설정에 실패했습니다 (앱을 /Applications에 설치했는지 확인)"
-                } else if self.lastErrorMessage?.hasPrefix("로그인 시 자동 실행 설정에 실패") == true {
-                    self.lastErrorMessage = nil
+                    )
+                }
+                if let loginItemError {
+                    messages.append(loginItemError)
+                }
+                if messages.isEmpty {
+                    if self.lastErrorMessage?.hasPrefix("로그인 시 자동 실행 설정에 실패") == true
+                        || self.lastErrorMessage?.hasPrefix("로그인 항목 설정에 실패") == true {
+                        self.lastErrorMessage = nil
+                    }
+                } else {
+                    self.lastErrorMessage = messages.joined(separator: " ")
                 }
             }
+        }
+    }
+
+    /// Registers/unregisters the app itself (menu bar icon at login) alongside the daemons.
+    /// Returns a Korean description on failure; the caller reports it with the LaunchAgent result.
+    private static func updateMainAppLoginItem(enabled: Bool) -> String? {
+        let service = SMAppService.mainApp
+        do {
+            if enabled {
+                try service.register()
+            } else if service.status != .notRegistered {
+                try service.unregister()
+            }
+            return nil
+        } catch {
+            return "로그인 항목 설정에 실패했습니다 (\(error.localizedDescription))"
         }
     }
 

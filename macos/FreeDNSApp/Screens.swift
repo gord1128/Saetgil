@@ -1,0 +1,196 @@
+import SwiftUI
+
+// MARK: - Main window
+
+/// Connects the pure MainWindowView to DaemonClient.
+struct MainScreen: View {
+    @ObservedObject var client: DaemonClient
+
+    var body: some View {
+        MainWindowView(
+            model: model,
+            onToggle: { client.toggle($0) },
+            onChooseServer: { client.chooseServer($0) },
+            onOpenSettings: { WindowCoordinator.shared.showSettings(client: client) },
+            onConnectExtension: { WindowCoordinator.shared.showOnboarding(client: client) }
+        )
+    }
+
+    private var model: MainWindowState {
+        let choice = ServerChoice(config: client.config)
+        return MainWindowState(
+            state: client.effectiveState,
+            isOn: client.desiredEnabled,
+            toggleEnabled: client.reachable,
+            server: ServerCardText(
+                choice: choice,
+                wireGuard: client.wireGuardServer,
+                hasWireGuardConfig: client.hasWireGuardExitConfig,
+                wireGuardError: client.metrics.wg_exit_error,
+                proxyURL: client.config.external_proxy_url
+            ),
+            serverChoice: choice,
+            extensionConnected: client.reachable && client.metrics.ext_connected
+        )
+    }
+}
+
+// MARK: - Settings window
+
+/// Connects the pure SettingsView tabs to DaemonClient.
+struct SettingsScreen: View {
+    @ObservedObject var client: DaemonClient
+    let tab: SettingsTab
+
+    @State private var advancedFeedback: String?
+    @State private var advancedFeedbackIsError = false
+
+    var body: some View {
+        SettingsView(tab: tab, model: model, actions: actions)
+    }
+
+    private var model: SettingsModel {
+        SettingsModel(
+            launchAtLogin: client.launchAtLogin,
+            launchAtLoginBusy: client.isUpdatingLaunchAtLogin,
+            extensionConnected: client.reachable && client.metrics.ext_connected,
+            autoRecover: client.config.auto_recover,
+            server: ServerChoice(config: client.config),
+            wireGuard: client.wireGuardServer,
+            hasWireGuardConfig: client.hasWireGuardExitConfig,
+            wireGuardState: client.metrics.wg_exit_state,
+            wireGuardFeedback: client.wireGuardImportFeedback,
+            wireGuardFeedbackIsError: client.wireGuardImportIsError,
+            proxyURL: client.config.external_proxy_url,
+            proxyUser: client.config.external_proxy_username,
+            proxyPassword: client.config.external_proxy_password,
+            proxyTesting: client.isTestingProxy,
+            proxyResult: client.proxyTestResult,
+            proxyResultOK: client.proxyTestSucceeded,
+            splitSuffixes: client.config.extra_split_suffixes,
+            sinkholeIPs: client.config.sinkhole_ips,
+            advancedFeedback: advancedFeedback,
+            advancedFeedbackIsError: advancedFeedbackIsError,
+            counts: RecoveryCounts(client.metrics)
+        )
+    }
+
+    private var actions: SettingsActions {
+        SettingsActions(
+            setLaunchAtLogin: { client.setLaunchAtLogin($0) },
+            showInstallGuide: { WindowCoordinator.shared.showOnboarding(client: client) },
+            revealExtensionFolder: { client.openExtensionFolder() },
+            setAutoRecover: { value in
+                var next = client.config
+                next.auto_recover = value
+                client.saveConfig(next)
+            },
+            chooseServer: { client.chooseServer($0) },
+            importWireGuard: { client.importWireGuardExitConfig() },
+            testProxy: { url, username, password in
+                client.testExternalProxy(url: url, username: username, password: password)
+            },
+            saveProxy: { url, username, password in
+                var next = client.config
+                next.external_proxy_url = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                next.external_proxy_username = username
+                next.external_proxy_password = password
+                client.proxyTestResult = nil
+                client.proxyTestSucceeded = nil
+                client.saveConfig(next, notifyUser: true)
+            },
+            applyAdvanced: { suffixes, sinkholeIPs in
+                applyAdvanced(suffixes, sinkholeIPs)
+            },
+            openRecoveryLog: { client.openRecoveryLog() },
+            resetSession: { client.resetSession() }
+        )
+    }
+
+    /// Same validation the legacy settings used: normalize domain suffixes, accept literal IPs only.
+    private func applyAdvanced(_ suffixesDraft: String, _ sinkholeDraft: String) {
+        let suffixes: [String]
+        switch DomainSuffixes.normalize(suffixesDraft) {
+        case .success(let normalized):
+            suffixes = normalized
+        case .failure(let error):
+            advancedFeedbackIsError = true
+            advancedFeedback = "도메인 형식이 아닙니다: \(error.raw)"
+            return
+        }
+        let ips = sinkholeDraft
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for ip in ips where !isValidIPAddress(ip) {
+            advancedFeedbackIsError = true
+            advancedFeedback = "잘못된 IP 주소: \(ip)"
+            return
+        }
+
+        var next = client.config
+        next.extra_split_suffixes = suffixes
+        next.sinkhole_ips = ips
+        advancedFeedback = nil
+        client.saveConfig(next) { result in
+            switch result {
+            case .success:
+                advancedFeedbackIsError = false
+                advancedFeedback = "적용됨"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    if advancedFeedback == "적용됨" {
+                        advancedFeedback = nil
+                    }
+                }
+            case .failure(let error):
+                advancedFeedbackIsError = true
+                advancedFeedback = error.message
+            }
+        }
+    }
+}
+
+// MARK: - Onboarding sheet
+
+/// Connects the pure OnboardingView to DaemonClient; the coordinator presents it as a sheet.
+struct OnboardingScreen: View {
+    @ObservedObject var client: DaemonClient
+    let onClose: () -> Void
+
+    @State private var selectedID: String?
+
+    var body: some View {
+        OnboardingView(model: model, actions: actions)
+    }
+
+    private var model: OnboardingModel {
+        OnboardingModel(
+            browsers: client.installedBrowsers,
+            defaultBrowserID: client.defaultBrowserBundleID,
+            selectedID: selectedID,
+            connected: client.reachable && client.metrics.ext_connected,
+            extensionFolder: client.resolvedExtensionFolderURL()
+        )
+    }
+
+    private var actions: OnboardingActions {
+        OnboardingActions(
+            select: { selectedID = $0.bundleID },
+            openExtensionsPage: { client.openExtensionsPage(in: $0) },
+            revealFolder: { client.openExtensionFolder() },
+            copyFolderPath: { client.copyExtensionFolderPath() },
+            copyExtensionsURL: { client.copyExtensionsURL() },
+            close: { close() }
+        )
+    }
+
+    /// Closing the sheet for any reason is the one-time onboarding acknowledgement.
+    private func close() {
+        if !client.config.onboarding_done {
+            var next = client.config
+            next.onboarding_done = true
+            client.saveConfig(next)
+        }
+        onClose()
+    }
+}

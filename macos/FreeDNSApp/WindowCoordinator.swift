@@ -1,0 +1,269 @@
+import AppKit
+import SwiftUI
+
+/// Owns the app's real NSWindows: the fixed main window, the settings window with its
+/// preference toolbar, and the onboarding sheet. Also keeps the app's activation policy and
+/// DaemonClient's poll interval in sync with what is on screen.
+final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
+    static let shared = WindowCoordinator()
+
+    private var mainWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+    private var onboardingSheet: NSWindow?
+    private weak var client: DaemonClient?
+    private var settingsTab: SettingsTab = .general
+
+    // MARK: - Main window
+
+    func showMainWindow(client: DaemonClient) {
+        self.client = client
+        if let win = mainWindow {
+            activate(win)
+            reportVisibility()
+            return
+        }
+
+        let host = NSHostingController(rootView: MainScreen(client: client))
+        host.safeAreaRegions = []
+        let win = NSWindow(contentViewController: host)
+        win.title = "샛길"
+        win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.isMovableByWindowBackground = true
+        win.setContentSize(MainWindowView.windowSize)
+        win.center()
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        mainWindow = win
+        activate(win)
+    }
+
+    // MARK: - Settings window
+
+    func showSettings(client: DaemonClient, tab: SettingsTab? = nil) {
+        self.client = client
+        let target = tab ?? settingsTab
+
+        if let win = settingsWindow {
+            if target != settingsTab {
+                setSettingsContent(target, client: client, animate: win.isVisible)
+            }
+            activate(win)
+            return
+        }
+
+        let host = makeSettingsHost(tab: target, client: client)
+        let win = NSWindow(contentViewController: host)
+        win.title = target.rawValue
+        win.styleMask = [.titled, .closable, .miniaturizable]
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.toolbarStyle = .preference
+
+        let toolbar = NSToolbar(identifier: "settings")
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.displayMode = .iconAndLabel
+        win.toolbar = toolbar
+        win.toolbar?.selectedItemIdentifier = Self.identifier(for: target)
+        settingsTab = target
+        win.center()
+        settingsWindow = win
+        activate(win)
+    }
+
+    private func makeSettingsHost(
+        tab: SettingsTab,
+        client: DaemonClient
+    ) -> NSHostingController<SettingsScreen> {
+        let host = NSHostingController(rootView: SettingsScreen(client: client, tab: tab))
+        host.safeAreaRegions = []
+        host.sizingOptions = [.preferredContentSize]
+        return host
+    }
+
+    /// Replaces the settings content and keeps the window's top edge steady while the new
+    /// content height is applied.
+    private func setSettingsContent(_ tab: SettingsTab, client: DaemonClient, animate: Bool) {
+        guard let win = settingsWindow else { return }
+        let oldFrame = win.frame
+        let chromeHeight = max(0, win.frame.height - win.contentLayoutRect.height)
+
+        let host = makeSettingsHost(tab: tab, client: client)
+        let contentSize = host.preferredContentSize.height > 0
+            ? host.preferredContentSize
+            : host.view.fittingSize
+        win.contentViewController = host
+        win.title = tab.rawValue
+        win.toolbar?.selectedItemIdentifier = Self.identifier(for: tab)
+        settingsTab = tab
+
+        var target = oldFrame
+        target.size = NSSize(
+            width: max(oldFrame.width, contentSize.width),
+            height: contentSize.height + chromeHeight
+        )
+        target.origin.y = oldFrame.maxY - target.height
+
+        if animate && oldFrame.size != target.size {
+            win.setFrame(oldFrame, display: false)
+            win.setFrame(target, display: true, animate: true)
+        } else {
+            win.setFrame(target, display: true)
+        }
+    }
+
+    // MARK: - Onboarding sheet
+
+    func showOnboarding(client: DaemonClient, isFirstRun: Bool = false) {
+        self.client = client
+        showMainWindow(client: client)
+        guard let main = mainWindow else { return }
+        if onboardingSheet?.isVisible == true { return }
+
+        let host = NSHostingController(
+            rootView: OnboardingScreen(client: client) { [weak self] in
+                self?.dismissOnboarding()
+            }
+        )
+        host.safeAreaRegions = []
+        host.sizingOptions = [.preferredContentSize]
+        let height = max(host.view.fittingSize.height, 1)
+
+        let sheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: OnboardingView.width, height: height),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        sheet.contentViewController = host
+        sheet.title = "브라우저 확장"
+        sheet.titlebarAppearsTransparent = true
+        sheet.titleVisibility = .hidden
+        sheet.isReleasedWhenClosed = false
+        onboardingSheet = sheet
+
+        NSApp.setActivationPolicy(.regular)
+        main.beginSheet(sheet) { [weak self] _ in
+            guard let self else { return }
+            if self.onboardingSheet === sheet {
+                self.onboardingSheet = nil
+            }
+            self.reportVisibility()
+        }
+        reportVisibility()
+    }
+
+    private func dismissOnboarding() {
+        guard let sheet = onboardingSheet, let main = mainWindow else { return }
+        onboardingSheet = nil
+        main.endSheet(sheet)
+        reportVisibility()
+    }
+
+    // MARK: - Quit
+
+    func confirmQuit(client: DaemonClient) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "샛길을 종료하면 우회가 중단됩니다."
+        alert.addButton(withTitle: "종료")
+        alert.addButton(withTitle: "취소")
+        alert.buttons.first?.hasDestructiveAction = true
+        if alert.runModal() == .alertFirstButtonReturn {
+            client.quitAll()
+        }
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    private static func identifier(for tab: SettingsTab) -> NSToolbarItem.Identifier {
+        NSToolbarItem.Identifier("settings.\(tab.rawValue)")
+    }
+
+    private static func tab(for identifier: NSToolbarItem.Identifier) -> SettingsTab? {
+        SettingsTab.allCases.first { Self.identifier(for: $0) == identifier }
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsTab.allCases.map(Self.identifier(for:))
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard let tab = Self.tab(for: itemIdentifier) else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = tab.rawValue
+        item.paletteLabel = tab.rawValue
+        item.toolTip = tab.rawValue
+        item.image = NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.rawValue)
+        item.target = self
+        item.action = #selector(selectSettingsTab(_:))
+        return item
+    }
+
+    @objc private func selectSettingsTab(_ sender: NSToolbarItem) {
+        guard let tab = Self.tab(for: sender.itemIdentifier), let client else { return }
+        setSettingsContent(tab, client: client, animate: settingsWindow?.isVisible ?? false)
+    }
+
+    // MARK: - Window lifecycle
+
+    func windowWillClose(_ notification: Notification) {
+        let closedWindow = notification.object as? NSWindow
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self else { return }
+            if closedWindow === self.mainWindow {
+                self.onboardingSheet = nil
+            }
+            let windows = [self.mainWindow, self.settingsWindow, self.onboardingSheet]
+            if !windows.contains(where: { $0?.isVisible == true }) {
+                NSApp.setActivationPolicy(.accessory)
+            }
+            self.reportVisibility()
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        reportVisibility()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        reportVisibility()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        reportVisibility()
+    }
+
+    // MARK: - Helpers
+
+    private func activate(_ window: NSWindow) {
+        NSApp.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        reportVisibility()
+    }
+
+    /// Drives DaemonClient's adaptive poll interval (fast while any app window is on screen).
+    private func reportVisibility() {
+        let windows = [mainWindow, settingsWindow, onboardingSheet]
+        let visible = windows.contains { window in
+            guard let window else { return false }
+            return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        }
+        DaemonClient.shared.setWindowsVisible(visible)
+    }
+}
