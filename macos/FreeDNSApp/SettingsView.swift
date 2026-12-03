@@ -20,7 +20,7 @@ enum SettingsTab: String, CaseIterable {
 
 // MARK: - Model and actions
 
-struct SettingsModel {
+struct SettingsModel: Equatable {
     var launchAtLogin: Bool
     var launchAtLoginBusy: Bool
     var extensionConnected: Bool
@@ -78,8 +78,6 @@ struct SettingsView: View {
     @State private var proxyPasswordDraft: String
     @State private var splitSuffixesDraft: String
     @State private var sinkholeIPsDraft: String
-    @State private var proxyDirty = false
-    @State private var advancedDirty = false
 
     init(tab: SettingsTab, model: SettingsModel, actions: SettingsActions) {
         self.tab = tab
@@ -96,56 +94,36 @@ struct SettingsView: View {
         content
             .frame(width: Self.contentWidth)
             .background(Color(nsColor: .windowBackgroundColor))
-            .onChange(of: model.proxyURL) { _, value in
-                if !proxyDirty { proxyURLDraft = value }
-            }
-            .onChange(of: model.proxyUser) { _, value in
-                if !proxyDirty { proxyUserDraft = value }
-            }
-            .onChange(of: model.proxyPassword) { _, value in
-                if !proxyDirty { proxyPasswordDraft = value }
-            }
-            .onChange(of: model.splitSuffixes) { _, value in
-                if !advancedDirty { splitSuffixesDraft = value.joined(separator: ", ") }
-            }
-            .onChange(of: model.sinkholeIPs) { _, value in
-                if !advancedDirty { sinkholeIPsDraft = value.joined(separator: ", ") }
+            .onChange(of: model) { old, new in
+                if !proxyDirty(against: old) {
+                    proxyURLDraft = new.proxyURL
+                    proxyUserDraft = new.proxyUser
+                    proxyPasswordDraft = new.proxyPassword
+                }
+                if !advancedDirty(against: old) {
+                    splitSuffixesDraft = new.splitSuffixes.joined(separator: ", ")
+                    sinkholeIPsDraft = new.sinkholeIPs.joined(separator: ", ")
+                }
             }
     }
 
-    private var proxyURLBinding: Binding<String> {
-        Binding(
-            get: { proxyURLDraft },
-            set: { proxyURLDraft = $0; proxyDirty = true }
-        )
+    private var proxyDirty: Bool {
+        proxyDirty(against: model)
     }
 
-    private var proxyUserBinding: Binding<String> {
-        Binding(
-            get: { proxyUserDraft },
-            set: { proxyUserDraft = $0; proxyDirty = true }
-        )
+    private var advancedDirty: Bool {
+        advancedDirty(against: model)
     }
 
-    private var proxyPasswordBinding: Binding<String> {
-        Binding(
-            get: { proxyPasswordDraft },
-            set: { proxyPasswordDraft = $0; proxyDirty = true }
-        )
+    private func proxyDirty(against baseline: SettingsModel) -> Bool {
+        proxyURLDraft != baseline.proxyURL
+            || proxyUserDraft != baseline.proxyUser
+            || proxyPasswordDraft != baseline.proxyPassword
     }
 
-    private var splitSuffixesBinding: Binding<String> {
-        Binding(
-            get: { splitSuffixesDraft },
-            set: { splitSuffixesDraft = $0; advancedDirty = true }
-        )
-    }
-
-    private var sinkholeIPsBinding: Binding<String> {
-        Binding(
-            get: { sinkholeIPsDraft },
-            set: { sinkholeIPsDraft = $0; advancedDirty = true }
-        )
+    private func advancedDirty(against baseline: SettingsModel) -> Bool {
+        splitSuffixesDraft != baseline.splitSuffixes.joined(separator: ", ")
+            || sinkholeIPsDraft != baseline.sinkholeIPs.joined(separator: ", ")
     }
 
     @ViewBuilder
@@ -247,7 +225,7 @@ struct SettingsView: View {
                     HStack(spacing: 12) {
                         Text("서버 주소")
                         Spacer(minLength: 12)
-                        TextField("", text: proxyURLBinding, prompt: Text("https://example.com:8080"))
+                        TextField("", text: $proxyURLDraft, prompt: Text("https://example.com:8080"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .multilineTextAlignment(.leading)
@@ -257,7 +235,7 @@ struct SettingsView: View {
                     HStack(spacing: 12) {
                         Text("사용자 이름")
                         Spacer(minLength: 12)
-                        TextField("", text: proxyUserBinding)
+                        TextField("", text: $proxyUserDraft)
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .multilineTextAlignment(.leading)
@@ -267,7 +245,7 @@ struct SettingsView: View {
                     HStack(spacing: 12) {
                         Text("암호")
                         Spacer(minLength: 12)
-                        SecureField("", text: proxyPasswordBinding)
+                        SecureField("", text: $proxyPasswordDraft)
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 240)
@@ -280,7 +258,6 @@ struct SettingsView: View {
                         }
                         .disabled(model.proxyTesting)
                         Button("저장") {
-                            proxyDirty = false
                             actions.saveProxy(proxyURLDraft, proxyUserDraft, proxyPasswordDraft)
                         }
                         .buttonStyle(.borderedProminent)
@@ -338,7 +315,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 12)
-                    TextField("", text: splitSuffixesBinding, prompt: Text("쉼표로 구분"))
+                    TextField("", text: $splitSuffixesDraft, prompt: Text("쉼표로 구분"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.leading)
@@ -349,7 +326,7 @@ struct SettingsView: View {
                 HStack(spacing: 12) {
                     Text("싱크홀 IP")
                     Spacer(minLength: 12)
-                    TextField("", text: sinkholeIPsBinding, prompt: Text("쉼표로 구분"))
+                    TextField("", text: $sinkholeIPsDraft, prompt: Text("쉼표로 구분"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.leading)
@@ -360,7 +337,6 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     Spacer()
                     Button("적용") {
-                        advancedDirty = false
                         actions.applyAdvanced(splitSuffixesDraft, sinkholeIPsDraft)
                     }
                 }
