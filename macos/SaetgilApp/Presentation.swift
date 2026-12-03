@@ -332,3 +332,21 @@ struct RecoveryCounts: Equatable {
         today = doh + local + server
     }
 }
+// MARK: - Appearance
+
+/// The app's 화면 모드 setting, stored in UserDefaults; `.system` follows macOS.
+enum AppAppearance: String, CaseIterable, Equatable {
+    case system
+    case light
+    case dark
+
+    static let defaultsKey = "appearance"
+
+    var title: String {
+        switch self {
+        case .system: return String(localized: "시스템")
+        case .light: return String(localized: "라이트")
+        case .dark: return String(localized: "다크")
+        }
+    }
+}

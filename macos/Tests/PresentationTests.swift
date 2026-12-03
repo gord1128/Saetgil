@@ -95,3 +95,9 @@ func testRecoveryCounts() {
     let c = RecoveryCounts(m)
     checkEqual([c.today, c.doh, c.local, c.server], [12, 3, 6, 3], "today = sum, local = split+upgrade, server = stage2+451")
 }
+func testAppAppearance() {
+    checkEqual(AppAppearance.allCases.map(\.rawValue), ["system", "light", "dark"], "stored values")
+    checkEqual(AppAppearance(rawValue: "dark"), .dark, "reads a stored choice")
+    checkEqual(AppAppearance(rawValue: "sepia") == nil, true, "unknown stored value is rejected")
+    checkEqual(AppAppearance.allCases.map(\.title), ["시스템", "라이트", "다크"], "titles")
+}

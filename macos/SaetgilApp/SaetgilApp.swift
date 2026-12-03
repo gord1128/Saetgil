@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenu: StatusMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppAppearance.stored.apply()
         statusMenu = StatusMenu(client: DaemonClient.shared, updater: Updater.shared)
         DaemonClient.shared.reconcileMainAppLoginItem()
         Updater.shared.start()
@@ -48,6 +49,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .settings:
                 WindowCoordinator.shared.showSettings(client: DaemonClient.shared)
             }
+        }
+    }
+}
+
+// MARK: - Appearance
+
+extension AppAppearance {
+    static var stored: AppAppearance {
+        AppAppearance(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .system
+    }
+
+    /// nil lets every window, the menu, and SwiftUI follow the system setting.
+    func apply() {
+        switch self {
+        case .system: NSApp.appearance = nil
+        case .light: NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
     }
 }

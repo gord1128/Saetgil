@@ -44,6 +44,7 @@ struct SettingsScreen: View {
     @ObservedObject var client: DaemonClient
     @ObservedObject var updater: Updater = .shared
     let tab: SettingsTab
+    @AppStorage(AppAppearance.defaultsKey) private var appearanceRaw = AppAppearance.system.rawValue
 
     @State private var advancedFeedback: String?
     @State private var advancedFeedbackIsError = false
@@ -78,7 +79,8 @@ struct SettingsScreen: View {
             counts: RecoveryCounts(client.metrics),
             errorMessage: client.lastErrorMessage,
             currentVersion: updater.currentVersionString,
-            updateState: updater.state
+            updateState: updater.state,
+            appearance: AppAppearance(rawValue: appearanceRaw) ?? .system
         )
     }
 
@@ -144,7 +146,11 @@ struct SettingsScreen: View {
             },
             checkForUpdates: { updater.check() },
             installUpdate: { updater.install() },
-            resizeContent: { WindowCoordinator.shared.resizeSettingsContent(by: $0) }
+            resizeContent: { WindowCoordinator.shared.resizeSettingsContent(by: $0) },
+            setAppearance: { appearance in
+                appearanceRaw = appearance.rawValue
+                appearance.apply()
+            }
         )
     }
 

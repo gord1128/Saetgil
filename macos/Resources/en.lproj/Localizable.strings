@@ -191,3 +191,7 @@
 "설정은 저장했지만 WireGuard 서버를 시작하지 못했습니다" = "Settings saved, but failed to start WireGuard server";
 "프록시는 켜졌지만 설정 저장에 실패했습니다 (재시작 후 꺼질 수 있음)" = "Proxy enabled, but failed to save settings (may turn off after restart)";
 "프록시는 꺼졌지만 설정 저장에 실패했습니다 (재시작 후 다시 켜질 수 있음)" = "Proxy disabled, but failed to save settings (may turn back on after restart)";
+"화면 모드" = "Appearance";
+"시스템" = "System";
+"라이트" = "Light";
+"다크" = "Dark";

@@ -60,6 +60,7 @@ struct SettingsModel: Equatable {
 
     var currentVersion: String
     var updateState: UpdateState
+    var appearance: AppAppearance = .system
 }
 
 struct SettingsActions {
@@ -80,6 +81,7 @@ struct SettingsActions {
     var installUpdate: () -> Void
     /// Content grew (positive) or shrank (negative) by this many points inside the current tab.
     var resizeContent: (CGFloat) -> Void = { _ in }
+    var setAppearance: (AppAppearance) -> Void = { _ in }
 }
 
 // MARK: - View
@@ -166,6 +168,16 @@ struct SettingsView: View {
                 ))
                 .toggleStyle(.switch)
                 .disabled(model.launchAtLoginBusy)
+
+                Picker("화면 모드", selection: Binding(
+                    get: { model.appearance },
+                    set: { actions.setAppearance($0) }
+                )) {
+                    ForEach(AppAppearance.allCases, id: \.self) { appearance in
+                        Text(appearance.title).tag(appearance)
+                    }
+                }
+                .pickerStyle(.menu)
             }
 
             Section {
