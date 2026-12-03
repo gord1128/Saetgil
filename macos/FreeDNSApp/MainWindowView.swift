@@ -7,6 +7,7 @@ struct MainWindowState {
     var toggleEnabled: Bool
     var server: ServerCardText
     var serverChoice: ServerChoice
+    var wireGuardServer: WireGuardServerLabel? = nil
     var extensionConnected: Bool
 }
 
@@ -94,7 +95,7 @@ struct MainWindowView: View {
                     get: { choice == model.serverChoice },
                     set: { isOn in if isOn { onChooseServer(choice) } }
                 )) {
-                    Text(choice.title)
+                    Text(choice.menuTitle(wireGuard: model.wireGuardServer))
                 }
             }
         } label: {

@@ -112,6 +112,13 @@ enum ServerChoice: String, CaseIterable, Equatable {
         }
     }
 
+    /// Server menu item title (menu bar and main window): WireGuard names the imported server's
+    /// country, or the server itself when the country is unknown.
+    func menuTitle(wireGuard: WireGuardServerLabel?) -> String {
+        guard self == .wireGuard, let wireGuard else { return title }
+        return "WireGuard · \(wireGuard.countryName ?? wireGuard.name)"
+    }
+
     /// WireGuard wins when both flags are set; returns nil when there is nothing to fix.
     static func normalized(_ config: AppConfig) -> AppConfig? {
         guard config.external_proxy_enabled && config.wireguard_exit_enabled else { return nil }

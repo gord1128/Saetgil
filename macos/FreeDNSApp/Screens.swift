@@ -31,6 +31,7 @@ struct MainScreen: View {
                 proxyError: client.proxyTestSucceeded == false ? client.proxyTestResult : nil
             ),
             serverChoice: choice,
+            wireGuardServer: client.wireGuardServer,
             extensionConnected: client.reachable && client.metrics.ext_connected
         )
     }

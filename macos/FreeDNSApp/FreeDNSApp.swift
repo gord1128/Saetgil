@@ -70,7 +70,7 @@ struct MenuBarMenu: View {
                 set: { client.chooseServer($0) }
             )) {
                 ForEach(ServerChoice.allCases, id: \.self) { choice in
-                    Text(serverTitle(choice)).tag(choice)
+                    Text(choice.menuTitle(wireGuard: client.wireGuardServer)).tag(choice)
                 }
             }
             .pickerStyle(.inline)
@@ -91,12 +91,6 @@ struct MenuBarMenu: View {
 
     private var extensionLabel: String {
         client.reachable && client.metrics.ext_connected ? "연결됨" : "연결 해제됨"
-    }
-
-    private func serverTitle(_ choice: ServerChoice) -> String {
-        guard choice == .wireGuard else { return choice.title }
-        guard let server = client.wireGuardServer else { return "WireGuard" }
-        return "WireGuard · \(server.countryName ?? server.name)"
     }
 }
 

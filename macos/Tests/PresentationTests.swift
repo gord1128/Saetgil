@@ -32,6 +32,12 @@ func testServerChoice() {
     let off = ServerChoice.off.applied(to: both)
     checkEqual([off.external_proxy_enabled, off.wireguard_exit_enabled], [false, false], "off")
     checkEqual(ServerChoice.allCases.map(\.title), ["끔", "WireGuard", "프록시"], "titles")
+    let jp = WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP")
+    let bare = WireGuardServerLabel(name: "vpn.example.com", countryCode: nil)
+    checkEqual(ServerChoice.wireGuard.menuTitle(wireGuard: jp), "WireGuard · 일본", "menu title country")
+    checkEqual(ServerChoice.wireGuard.menuTitle(wireGuard: bare), "WireGuard · vpn.example.com", "menu title name")
+    checkEqual(ServerChoice.wireGuard.menuTitle(wireGuard: nil), "WireGuard", "menu title no config")
+    checkEqual(ServerChoice.proxy.menuTitle(wireGuard: jp), "프록시", "menu title proxy")
 }
 
 func testWireGuardServerLabel() {
