@@ -1,25 +1,31 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
 struct SaetgilApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @ObservedObject private var client = DaemonClient.shared
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuBarMenu(client: client)
-        } label: {
-            let state = client.effectiveState
-            MenuBarGlyphLabel(glyph: MenuBarGlyph(state))
-                .accessibilityLabel(Text("샛길: \(state.menuLabel)"))
-        }
-        .menuBarExtraStyle(.menu)
+        // The menu bar item is AppKit (StatusMenu) so its header can hold a real switch. An App
+        // still needs a scene; this one is never shown because 설정… opens the app's own window.
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("설정…") {
+                        WindowCoordinator.shared.showSettings(client: DaemonClient.shared)
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
+                }
+            }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusMenu: StatusMenu?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        statusMenu = StatusMenu(client: DaemonClient.shared)
         DaemonClient.shared.reconcileMainAppLoginItem()
         WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
     }
@@ -47,64 +53,123 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - Menu bar menu
 
-struct MenuBarMenu: View {
-    @ObservedObject var client: DaemonClient
+/// The menu bar item and its menu, after Tailscale's: a header row with the state and a switch,
+/// then the extension state, the server submenu, settings, open, and quit.
+@MainActor
+final class StatusMenu: NSObject {
+    private let client: DaemonClient
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let extensionItem = NSMenuItem()
+    private let serverItems: [(choice: ServerChoice, item: NSMenuItem)]
+    private var changes: AnyCancellable?
 
-    var body: some View {
-        let state = client.effectiveState
-        Button {
-            WindowCoordinator.shared.showMainWindow(client: client)
-        } label: {
-            Text("샛길").bold()
-            Text(state.menuLabel)
+    init(client: DaemonClient) {
+        self.client = client
+        serverItems = ServerChoice.allCases.map { ($0, NSMenuItem()) }
+        super.init()
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let header = NSMenuItem()
+        let headerView = NSHostingView(rootView: StatusMenuHeader(client: client))
+        headerView.frame = NSRect(x: 0, y: 0, width: StatusMenuHeader.width, height: StatusMenuHeader.height)
+        headerView.autoresizingMask = [.width]
+        header.view = headerView
+        menu.addItem(header)
+        menu.addItem(.separator())
+
+        extensionItem.isEnabled = false
+        menu.addItem(extensionItem)
+        let serverMenu = NSMenu()
+        for entry in serverItems {
+            entry.item.action = #selector(chooseServer(_:))
+            entry.item.target = self
+            entry.item.representedObject = entry.choice.rawValue
+            serverMenu.addItem(entry.item)
         }
-        Divider()
-        Button(isOn ? "연결 해제" : "연결") {
-            client.toggle(!isOn)
-        }
-        Divider()
-        Text("브라우저 확장: \(extensionLabel)")
-        Menu("서버") {
-            Picker("서버", selection: Binding(
-                get: { ServerChoice(config: client.config) },
-                set: { client.chooseServer($0) }
-            )) {
-                ForEach(ServerChoice.allCases, id: \.self) { choice in
-                    Text(choice.menuTitle(wireGuard: client.wireGuardServer)).tag(choice)
-                }
-            }
-            .pickerStyle(.inline)
-        }
-        Divider()
-        Button("설정…") {
-            WindowCoordinator.shared.showSettings(client: client)
-        }
-        .keyboardShortcut(",", modifiers: .command)
-        Divider()
-        Button("샛길 종료") {
-            WindowCoordinator.shared.confirmQuit(client: client)
-        }
-        .keyboardShortcut("q", modifiers: .command)
+        let server = NSMenuItem(title: "서버", action: nil, keyEquivalent: "")
+        server.submenu = serverMenu
+        menu.addItem(server)
+        menu.addItem(.separator())
+        menu.addItem(command("설정…", key: ",", #selector(openSettings)))
+        menu.addItem(command("샛길 열기", key: "", #selector(openMain)))
+        menu.addItem(.separator())
+        menu.addItem(command("샛길 종료", key: "q", #selector(quit)))
+        item.menu = menu
+
+        // The main queue, not RunLoop.main: it also runs while the menu is open (event tracking).
+        changes = client.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.refresh() } }
+        refresh()
     }
 
-    private var isOn: Bool { client.desiredEnabled }
+    private func command(_ title: String, key: String, _ action: Selector) -> NSMenuItem {
+        let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        entry.target = self
+        return entry
+    }
 
-    private var extensionLabel: String {
-        client.reachable && client.metrics.ext_connected ? "연결됨" : "연결 해제됨"
+    private func refresh() {
+        let state = client.effectiveState
+        if let button = item.button {
+            button.image = MenuBarGlyphImage.image(for: MenuBarGlyph(state))
+            button.setAccessibilityLabel("샛길: \(state.menuLabel)")
+        }
+        let extensionConnected = client.reachable && client.metrics.ext_connected
+        extensionItem.title = "브라우저 확장: \(extensionConnected ? "연결됨" : "연결 해제됨")"
+        let current = ServerChoice(config: client.config)
+        for entry in serverItems {
+            entry.item.title = entry.choice.menuTitle(wireGuard: client.wireGuardServer)
+            entry.item.state = entry.choice == current ? .on : .off
+        }
+    }
+
+    @objc private func chooseServer(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let choice = ServerChoice(rawValue: raw) else { return }
+        client.chooseServer(choice)
+    }
+
+    @objc private func openSettings() {
+        WindowCoordinator.shared.showSettings(client: client)
+    }
+
+    @objc private func openMain() {
+        WindowCoordinator.shared.showMainWindow(client: client)
+    }
+
+    @objc private func quit() {
+        WindowCoordinator.shared.confirmQuit(client: client)
     }
 }
 
-// MARK: - Menu bar glyph
+/// First menu row: name and state on the left, the on/off switch on the right.
+private struct StatusMenuHeader: View {
+    static let width: CGFloat = 250
+    static let height: CGFloat = 40
 
-private struct MenuBarGlyphLabel: View {
-    let glyph: MenuBarGlyph
+    @ObservedObject var client: DaemonClient
 
     var body: some View {
-        if let image = MenuBarGlyphImage.image(for: glyph) {
-            Image(nsImage: image)
-        } else {
-            Image(systemName: "arrow.triangle.branch")
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("샛길")
+                    .font(.system(size: 13, weight: .bold))
+                Text(client.effectiveState.menuLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Toggle("연결", isOn: Binding(get: { client.desiredEnabled }, set: { client.toggle($0) }))
+                .labelsHidden()
+                .accessibilityLabel(Text("연결"))
+                .toggleStyle(.switch)
+                .disabled(!client.reachable)
         }
+        .padding(.leading, 16)
+        .padding(.trailing, 20)
+        .frame(width: Self.width, height: Self.height)
     }
 }
 

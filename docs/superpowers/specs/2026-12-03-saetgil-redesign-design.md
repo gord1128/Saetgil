@@ -100,18 +100,17 @@
 
 ![켜짐](2026-12-03-saetgil-redesign/m-on-light.png) ![꺼짐 다크](2026-12-03-saetgil-redesign/m-off-dark.png) ![서버 하위 메뉴](2026-12-03-saetgil-redesign/m-exit-light.png)
 
-`MenuBarExtra(...).menuBarExtraStyle(.menu)`(시스템 메뉴). 지금의 팝오버(`MenuPopoverView`)를 대체한다.
+`NSStatusItem` + `NSMenu`(시스템 메뉴). 첫 항목만 SwiftUI 뷰(`NSMenuItem.view`)로, Tailscale처럼 제목·상태와 시스템 스위치를 한 줄에 둔다. `MenuBarExtra(.menu)`로는 메뉴 안에 스위치를 둘 수 없어서 쓰지 않는다.
 
 ```
-샛길                     (굵은 제목, 누르면 메인 창)
-연결됨                   (제목 아래 회색 부제)
-─────────
-연결 해제                (꺼져 있으면 "연결")
+샛길                [스위치]   (굵은 제목, 아래 회색 상태; 스위치 = 연결/해제)
+연결됨
 ─────────
 브라우저 확장: 연결됨     (비활성)
 서버 ▸   끔 / ✓ WireGuard · 일본 / 프록시
 ─────────
 설정…               ⌘,
+샛길 열기
 ─────────
 샛길 종료           ⌘Q
 ```
