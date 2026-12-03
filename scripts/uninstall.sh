@@ -101,7 +101,10 @@ echo "Removing native-messaging manifests..."
 for base in "$HOME/Library/Application Support/Aside" \
             "$HOME/Library/Application Support/Google/Chrome" \
             "$HOME/Library/Application Support/BraveSoftware/Brave-Browser" \
-            "$HOME/Library/Application Support/Arc/User Data"; do
+            "$HOME/Library/Application Support/Arc/User Data" \
+            "$HOME/Library/Application Support/Microsoft Edge" \
+            "$HOME/Library/Application Support/Vivaldi" \
+            "$HOME/Library/Application Support/Chromium"; do
   manifest="$base/NativeMessagingHosts/dev.hyeonm9.freedns.json"
   [[ -e "$manifest" ]] || continue
   run rm -f "$manifest"
@@ -161,4 +164,4 @@ else
 fi
 
 # 9. The extension itself lives in the browser profile; only the user can remove it.
-echo "Done. Remove the FreeDNS extension manually in Aside at chrome://extensions; this script cannot."
+echo "Done. Remove the FreeDNS extension manually at each browser's extensions page (for example chrome://extensions); this script cannot."

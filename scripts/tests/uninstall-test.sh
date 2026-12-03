@@ -24,6 +24,9 @@ NM_BASES=(
   "$TEST_HOME/Library/Application Support/Google/Chrome"
   "$TEST_HOME/Library/Application Support/BraveSoftware/Brave-Browser"
   "$TEST_HOME/Library/Application Support/Arc/User Data"
+  "$TEST_HOME/Library/Application Support/Microsoft Edge"
+  "$TEST_HOME/Library/Application Support/Vivaldi"
+  "$TEST_HOME/Library/Application Support/Chromium"
 )
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -112,7 +115,7 @@ assert_file "$APP_PATH/Contents/MacOS/freednsd"
 for label in "$DAEMON_LABEL" "$WATCHDOG_LABEL"; do
   assert_file "$TEST_HOME/Library/LaunchAgents/$label.plist"
 done
-[[ "$(count_nm_manifests)" == "4" ]] || fail "--dry-run removed native-messaging manifests"
+[[ "$(count_nm_manifests)" == "7" ]] || fail "--dry-run removed native-messaging manifests"
 assert_file "$SUPPORT_DIR/config.json"
 assert_file "$SUPPORT_DIR/Extension"
 assert_file "$SUPPORT_DIR/run"
@@ -145,6 +148,7 @@ DAEMON_LINE="$(grep -n "bootout gui/[0-9]*/$DAEMON_LABEL" "$LOG_DIR/launchctl.lo
 (( WATCHDOG_LINE < DAEMON_LINE )) || fail "watchdog was not booted out before the daemon"
 assert_contains "$LOG_DIR/freednsd.log" "ctl quit"
 assert_contains "$LOG_DIR/osascript.log" 'tell application id "dev.hyeonm9.freedns" to quit'
+assert_contains "$DEFAULT_OUT" "extensions page"
 grep -q '^+ ' "$DEFAULT_OUT" && fail "default run printed '+ ' commands"
 
 # (c) --purge removes config and logs.

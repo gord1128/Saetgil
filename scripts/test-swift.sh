@@ -8,6 +8,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 # Only the pure Foundation/Darwin logic file is compiled: no SwiftUI, AppKit, daemon, or app @main.
 swiftc \
   "$ROOT_DIR/macos/FreeDNSApp/AdvancedNetworkInput.swift" \
+  "$ROOT_DIR/macos/FreeDNSApp/SupportedBrowsers.swift" \
   "$ROOT_DIR"/macos/Tests/*.swift \
   -o "$TMP_DIR/freedns-swift-tests"
 

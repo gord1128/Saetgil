@@ -1,0 +1,57 @@
+import Foundation
+
+private func browser(named name: String) -> ChromiumBrowser {
+    guard let browser = ChromiumBrowser.all.first(where: { $0.name == name }) else {
+        fatalError("missing browser in contract table: \(name)")
+    }
+    return browser
+}
+
+func testSupportedBrowserChooser() {
+    let aside = ChromiumBrowser.all[0]
+    let chrome = browser(named: "Google Chrome")
+    let brave = browser(named: "Brave")
+    let chromium = browser(named: "Chromium")
+
+    check(
+        ChromiumBrowser.preferred(
+            installed: [aside, chrome],
+            defaultBrowserBundleID: "com.google.Chrome"
+        )?.bundleID == "com.google.Chrome",
+        "default browser wins when supported and installed"
+    )
+
+    check(
+        ChromiumBrowser.preferred(
+            installed: [aside, brave],
+            defaultBrowserBundleID: "com.example.browser"
+        )?.bundleID == aside.bundleID,
+        "unsupported default browser falls back to the first table entry"
+    )
+
+    check(
+        ChromiumBrowser.preferred(
+            installed: [chromium, chrome],
+            defaultBrowserBundleID: nil
+        )?.bundleID == chrome.bundleID,
+        "without the first table entry, first installed browser in table order wins"
+    )
+
+    check(
+        ChromiumBrowser.preferred(installed: [], defaultBrowserBundleID: chrome.bundleID) == nil,
+        "no installed browser yields nil"
+    )
+}
+
+func testNativeMessagingManifestPath() {
+    checkEqual(
+        browser(named: "Arc").nativeMessagingManifestPath(home: "/Users/tester"),
+        "/Users/tester/Library/Application Support/Arc/User Data/NativeMessagingHosts/dev.hyeonm9.freedns.json",
+        "Arc manifest path"
+    )
+    checkEqual(
+        browser(named: "Microsoft Edge").nativeMessagingManifestPath(home: "/Users/tester"),
+        "/Users/tester/Library/Application Support/Microsoft Edge/NativeMessagingHosts/dev.hyeonm9.freedns.json",
+        "Edge manifest path"
+    )
+}

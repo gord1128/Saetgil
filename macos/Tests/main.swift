@@ -19,6 +19,8 @@ func checkEqual<T: Equatable>(_ actual: @autoclosure () -> T, _ expected: T, _ l
 
 testDomainSuffixes()
 testIPAddressValidation()
+testSupportedBrowserChooser()
+testNativeMessagingManifestPath()
 
 if failures > 0 {
     print("\(failures) of \(checks) checks failed")

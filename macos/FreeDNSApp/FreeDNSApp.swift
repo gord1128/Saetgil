@@ -49,7 +49,7 @@ struct MenuPopoverView: View {
 
             VStack(spacing: 8) {
                 HStack {
-                    Text("Aside")
+                    Text("브라우저 확장")
                         .font(FreeDNSTheme.suitRegular(12.5))
                         .foregroundColor(FreeDNSTheme.textSecondary)
                     Spacer()

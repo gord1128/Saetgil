@@ -1050,23 +1050,45 @@ final class DaemonClient: ObservableObject {
         return removed
     }
 
-    static let asideBundleID = "at.studio.AsideBrowser"
-    private static let extensionsPageURL = "chrome://extensions/"
-
-    func copyExtensionsURL() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(Self.extensionsPageURL, forType: .string)
+    /// Supported browsers whose app is currently installed, in contract table order.
+    var installedBrowsers: [ChromiumBrowser] {
+        ChromiumBrowser.all.filter {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.bundleID) != nil
+        }
     }
 
-    /// Opens Aside's extension management page directly. Falls back to copying the URL
-    /// when Aside is not installed. Returns true when Aside was asked to open the page.
+    /// Bundle ID of the system default browser, when it can be resolved.
+    var defaultBrowserBundleID: String? {
+        guard let probe = URL(string: "https://example.com"),
+              let appURL = NSWorkspace.shared.urlForApplication(toOpen: probe) else {
+            return nil
+        }
+        return Bundle(url: appURL)?.bundleIdentifier
+    }
+
+    /// Default browser when supported and installed, else the first installed table entry.
+    var preferredBrowser: ChromiumBrowser? {
+        ChromiumBrowser.preferred(
+            installed: installedBrowsers,
+            defaultBrowserBundleID: defaultBrowserBundleID
+        )
+    }
+
+    func copyExtensionsURL(_ url: String = "chrome://extensions/") {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(url, forType: .string)
+    }
+
+    /// Opens this browser's extension management page in that browser. Falls back to copying
+    /// the page URL and reporting which browser failed. Returns true when the browser was asked
+    /// to open the page.
     @discardableResult
-    func openExtensionsPageInAside() -> Bool {
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.asideBundleID),
-              let pageURL = URL(string: Self.extensionsPageURL) else {
-            copyExtensionsURL()
-            lastErrorMessage = "Aside를 찾을 수 없어 주소를 복사했습니다"
+    func openExtensionsPage(in browser: ChromiumBrowser) -> Bool {
+        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID),
+              let pageURL = URL(string: browser.extensionsURL) else {
+            copyExtensionsURL(browser.extensionsURL)
+            lastErrorMessage = "\(browser.name) 앱을 찾을 수 없어 주소를 복사했습니다"
             return false
         }
         let config = NSWorkspace.OpenConfiguration()
@@ -1074,15 +1096,15 @@ final class DaemonClient: ObservableObject {
         NSWorkspace.shared.open([pageURL], withApplicationAt: appURL, configuration: config) { [weak self] _, error in
             if error != nil {
                 DispatchQueue.main.async {
-                    self?.copyExtensionsURL()
-                    self?.lastErrorMessage = "Aside를 열지 못해 주소를 복사했습니다"
+                    self?.copyExtensionsURL(browser.extensionsURL)
+                    self?.lastErrorMessage = "\(browser.name) 앱을 열지 못해 주소를 복사했습니다"
                 }
             }
         }
         return true
     }
 
-    /// Stable location for the unpacked extension. Aside keeps loading from this path even
+    /// Stable location for the unpacked extension. Browsers keep loading from this path even
     /// when FreeDNS.app is rebuilt or replaced (build-app.sh wipes the bundle).
     private static var installedExtensionFolderURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -1214,23 +1236,21 @@ final class DaemonClient: ObservableObject {
         }
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
-        let appSupportBases: [(base: String, alwaysCreate: Bool)] = [
-            ("\(home)/Library/Application Support/Aside", true),
-            ("\(home)/Library/Application Support/Google/Chrome", false),
-            ("\(home)/Library/Application Support/BraveSoftware/Brave-Browser", false),
-            ("\(home)/Library/Application Support/Arc/User Data", false),
-        ]
-        for entry in appSupportBases {
-            if !entry.alwaysCreate && !fm.fileExists(atPath: entry.base) {
+        for browser in ChromiumBrowser.all {
+            let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID) != nil
+            let base = "\(home)/Library/Application Support/\(browser.appSupportPath)"
+            // Plant a manifest only for a browser that is installed or already has a data
+            // directory. Never create a data directory for an absent, unused browser.
+            guard installed || fm.fileExists(atPath: base) else { continue }
+            let dstURL = URL(fileURLWithPath: browser.nativeMessagingManifestPath(home: home))
+            if let existing = try? Data(contentsOf: dstURL), existing == srcData {
                 continue
             }
-            let nmDir = "\(entry.base)/NativeMessagingHosts"
-            let dst = "\(nmDir)/dev.hyeonm9.freedns.json"
-            if let existing = try? Data(contentsOf: URL(fileURLWithPath: dst)), existing == srcData {
-                continue
-            }
-            try? fm.createDirectory(atPath: nmDir, withIntermediateDirectories: true)
-            try? srcData.write(to: URL(fileURLWithPath: dst), options: .atomic)
+            try? fm.createDirectory(
+                at: dstURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? srcData.write(to: dstURL, options: .atomic)
         }
     }
 

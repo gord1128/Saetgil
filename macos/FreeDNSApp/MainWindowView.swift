@@ -185,7 +185,7 @@ struct MainWindowView: View {
                 } label: {
                     HStack(spacing: 6) {
                         StatusDot(color: FreeDNSTheme.statusAmber, size: 6, activeHalo: true)
-                        Text("Aside 확장 연결")
+                        Text("브라우저 확장 연결")
                             .font(FreeDNSTheme.suitMedium(12))
                     }
                 }
@@ -197,7 +197,7 @@ struct MainWindowView: View {
                         size: 6,
                         activeHalo: extLive
                     )
-                    Text(!client.reachable ? "Aside 확인 불가" : client.metrics.ext_connected ? "Aside 연결됨" : "Aside 대기")
+                    Text(!client.reachable ? "확장 확인 불가" : client.metrics.ext_connected ? "확장 연결됨" : "확장 대기")
                         .font(FreeDNSTheme.suitMedium(12))
                 }
             }
@@ -300,7 +300,7 @@ struct MainWindowView: View {
                             HairlineDivider(inset: 14)
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Aside 확장")
+                                    Text("브라우저 확장")
                                         .font(FreeDNSTheme.suitMedium(13))
                                     Text(!client.reachable ? "확인 불가" : client.metrics.ext_connected ? "연결됨" : "연결 대기")
                                         .font(FreeDNSTheme.suitRegular(11))

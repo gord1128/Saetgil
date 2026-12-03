@@ -10,9 +10,31 @@ struct OnboardingView: View {
     @State private var step = 1
     @State private var openedPage = false
     @State private var pathCopied = false
+    @State private var urlCopied = false
+    @State private var selectedBrowserBundleID: String? = nil
     @State private var showManualHelp = false
 
     private var connected: Bool { client.metrics.ext_connected }
+
+    private var installedBrowsers: [ChromiumBrowser] { client.installedBrowsers }
+
+    /// The picked browser, or the chooser's preference while the user has not picked one.
+    private var chosenBrowser: ChromiumBrowser? {
+        if let selectedBrowserBundleID,
+           let selected = installedBrowsers.first(where: { $0.bundleID == selectedBrowserBundleID }) {
+            return selected
+        }
+        return client.preferredBrowser
+    }
+
+    private var chosenBrowserName: String { chosenBrowser?.name ?? "브라우저" }
+
+    private var browserSelection: Binding<String> {
+        Binding(
+            get: { chosenBrowser?.bundleID ?? installedBrowsers.first?.bundleID ?? "" },
+            set: { selectedBrowserBundleID = $0 }
+        )
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -61,45 +83,94 @@ struct OnboardingView: View {
 
     private var connectStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Aside에 확장 추가")
-                    .font(FreeDNSTheme.suitSemiBold(18))
-                Text("처음 한 번만 하면 됩니다.")
-                    .font(FreeDNSTheme.suitRegular(12))
-                    .foregroundColor(FreeDNSTheme.textSecondary)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("브라우저에 확장 추가")
+                        .font(FreeDNSTheme.suitSemiBold(18))
+                    Text("처음 한 번만 하면 됩니다.")
+                        .font(FreeDNSTheme.suitRegular(12))
+                        .foregroundColor(FreeDNSTheme.textSecondary)
+                }
+                Spacer(minLength: 10)
+                if installedBrowsers.count > 1 {
+                    Picker("브라우저", selection: browserSelection) {
+                        ForEach(installedBrowsers) { browser in
+                            Text(browser.name).tag(browser.bundleID)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 134)
+                }
             }
 
-            GlassPanel(tier: .primary, cornerRadius: 16) {
-                stepRow(1, done: openedPage || connected,
-                        title: "확장 관리 페이지 열기",
-                        detail: "Aside에서 바로 열립니다") {
-                    Button("열기") {
-                        client.openExtensionsPageInAside()
-                        openedPage = true
+            if installedBrowsers.isEmpty {
+                noSupportedBrowser
+            } else {
+                GlassPanel(tier: .primary, cornerRadius: 16) {
+                    stepRow(1, done: openedPage || connected,
+                            title: "확장 관리 페이지 열기",
+                            detail: "\(chosenBrowserName)에서 바로 열립니다") {
+                        Button("열기") {
+                            if let browser = chosenBrowser {
+                                client.openExtensionsPage(in: browser)
+                            } else {
+                                client.copyExtensionsURL()
+                            }
+                            openedPage = true
+                        }
+                        .buttonStyle(SecondaryPillButtonStyle(compact: true))
+                    }
+
+                    HairlineDivider(inset: 50)
+
+                    stepRow(2, done: connected,
+                            title: "개발자 모드 켜기",
+                            detail: "페이지 오른쪽 위 스위치") {
+                        EmptyView()
+                    }
+
+                    HairlineDivider(inset: 50)
+
+                    stepRow(3, done: connected,
+                            title: "폴더를 페이지로 끌어다 놓기",
+                            detail: "오른쪽 폴더를 \(chosenBrowserName) 창에 드롭") {
+                        ExtensionDragTile(folderURL: client.resolvedExtensionFolderURL())
+                    }
+                }
+
+                connectionStatus
+
+                manualFallback
+            }
+        }
+    }
+
+    /// Shown when no supported Chromium browser is installed: point at the extension page
+    /// address instead of an "open" action that cannot work.
+    private var noSupportedBrowser: some View {
+        GlassPanel(tier: .primary, cornerRadius: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("지원하는 Chromium 브라우저를 찾지 못했습니다.")
+                    .font(FreeDNSTheme.suitMedium(12.5))
+                Text("확장 관리 페이지 주소를 복사해 브라우저 주소창에 붙여넣으세요.")
+                    .font(FreeDNSTheme.suitRegular(11))
+                    .foregroundColor(FreeDNSTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer()
+                    Button(urlCopied ? "복사됨" : "주소 복사") {
+                        client.copyExtensionsURL()
+                        urlCopied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                            urlCopied = false
+                        }
                     }
                     .buttonStyle(SecondaryPillButtonStyle(compact: true))
                 }
-
-                HairlineDivider(inset: 50)
-
-                stepRow(2, done: connected,
-                        title: "개발자 모드 켜기",
-                        detail: "페이지 오른쪽 위 스위치") {
-                    EmptyView()
-                }
-
-                HairlineDivider(inset: 50)
-
-                stepRow(3, done: connected,
-                        title: "폴더를 페이지로 끌어다 놓기",
-                        detail: "오른쪽 폴더를 Aside 창에 드롭") {
-                    ExtensionDragTile(folderURL: client.resolvedExtensionFolderURL())
-                }
             }
-
-            connectionStatus
-
-            manualFallback
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
     }
 
@@ -110,7 +181,7 @@ struct OnboardingView: View {
                 size: 6,
                 activeHalo: true
             )
-            Text(connected ? "Aside 확장 연결됨" : "확장이 추가되면 자동으로 넘어갑니다")
+            Text(connected ? "브라우저 확장 연결됨" : "확장이 추가되면 자동으로 넘어갑니다")
                 .font(FreeDNSTheme.suitMedium(12))
                 .foregroundColor(connected ? FreeDNSTheme.statusGreen : FreeDNSTheme.textSecondary)
             Spacer()
@@ -216,6 +287,8 @@ struct OnboardingView: View {
         step = 1
         openedPage = false
         pathCopied = false
+        urlCopied = false
+        selectedBrowserBundleID = client.preferredBrowser?.bundleID
         showManualHelp = false
     }
 
@@ -288,8 +361,8 @@ private struct StepBadge: View {
     }
 }
 
-/// A Finder-style folder chip that can be dragged straight onto Aside's
-/// chrome://extensions page (developer mode loads dropped folders as unpacked).
+/// A Finder-style folder chip that can be dragged straight onto a supported browser's
+/// extensions page (developer mode loads dropped folders as unpacked).
 private struct ExtensionDragTile: View {
     let folderURL: URL?
     @State private var isHovered = false
@@ -329,7 +402,7 @@ private struct ExtensionDragTile: View {
 }
 
 /// Drags the folder itself as a `public.file-url`. SwiftUI's `.onDrag` hands file URLs to the
-/// drop target as a copy under ~/Library/Caches/com.apple.SwiftUI.Drag-*, so Aside would load
+/// drop target as a copy under ~/Library/Caches/com.apple.SwiftUI.Drag-*, so the browser would load
 /// that throwaway copy instead of the folder the app keeps in sync.
 private struct FileURLDragSource: NSViewRepresentable {
     let url: URL?

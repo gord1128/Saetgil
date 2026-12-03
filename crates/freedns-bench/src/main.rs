@@ -748,11 +748,22 @@ async fn run_perf_baseline(proxy_port: u16, origin_port: u16) -> io::Result<()> 
     Ok(())
 }
 
+/// Chromium executable the real-browser E2E suites drive: the path in `FREEDNS_BENCH_BROWSER`,
+/// defaulting to Aside.
+fn bench_browser_bin() -> PathBuf {
+    std::env::var_os("FREEDNS_BENCH_BROWSER")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || PathBuf::from("/Applications/Aside.app/Contents/MacOS/Aside"),
+            PathBuf::from,
+        )
+}
+
 async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port: u16, stats: Arc<OriginStats>) -> io::Result<()> {
-    let aside_bin = Path::new("/Applications/Aside.app/Contents/MacOS/Aside");
+    let browser_bin = bench_browser_bin();
     let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
-    if !aside_bin.exists() || !ext_dir.exists() {
-        println!("[SKIP] Aside E2E: missing Aside.app or extension/");
+    if !browser_bin.exists() || !ext_dir.exists() {
+        println!("[SKIP] Headless browser E2E: missing browser executable or extension/");
         return Ok(());
     }
 
@@ -761,7 +772,7 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
     fs::create_dir_all(&profile_dir)?;
 
     let cdp_port: u16 = 43133;
-    let mut aside = Command::new(aside_bin)
+    let mut aside = Command::new(&browser_bin)
         .arg("--headless=new")
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--load-extension={}", ext_dir.display()))
@@ -774,7 +785,7 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
         .stderr(Stdio::null())
         .spawn()?;
 
-    // Let Aside cold profile and MV3 extension SW settle before opening /e2e tab
+    // Let the browser cold profile and MV3 extension SW settle before opening /e2e tab
     tokio::time::sleep(Duration::from_millis(2500)).await;
 
     // Open /e2e tab via CDP /json/new once DevTools port is ready
@@ -850,14 +861,14 @@ async fn run_aside_e2e(bin: &Path, run_dir: &Path, status_port: u16, origin_port
     assert!(tab_opened, "CDP PUT /json/new failed to open /e2e tab");
     assert!(
         saw_on1_proxied,
-        "Aside initial request did not route through freednsd proxy (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
+        "browser initial request did not route through freednsd proxy (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
     );
     assert!(
         saw_off_direct,
-        "Aside did not fail open to DIRECT when freednsd turned OFF (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
+        "browser did not fail open to DIRECT when freednsd turned OFF (ping_reqs={obs_reqs}, last_conn_hdr={obs_hdr:?})"
     );
     println!(
-        "[PASS] Aside Headless E2E: /ping routed via freednsd (close), Fail-Open DIRECT on OFF (keep-alive), rotated port {} -> {}",
+        "[PASS] Headless browser E2E: /ping routed via freednsd (close), Fail-Open DIRECT on OFF (keep-alive), rotated port {} -> {}",
         st_before.proxy_port, en.proxy_port
     );
     Ok(())
@@ -2456,8 +2467,8 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
             ttl_drop.as_secs_f64()
         );
 
-        // T3-3: Aside real browser HTTP 451 1x retry + double-451 unregister + POST 0-retry
-        let aside_bin = Path::new("/Applications/Aside.app/Contents/MacOS/Aside");
+        // T3-3: real browser HTTP 451 1x retry + double-451 unregister + POST 0-retry
+        let browser_bin = bench_browser_bin();
         let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
         let profile_dir = std::env::temp_dir().join(format!("freedns-t3-aside-{}", std::process::id()));
         let _ = fs::remove_dir_all(&profile_dir);
@@ -2484,7 +2495,7 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         fs::write(nm_dir.join("dev.hyeonm9.freedns.json"), serde_json::to_string_pretty(&nm_manifest)?)?;
 
         let cdp_port: u16 = 43135;
-        let mut aside = Command::new(aside_bin)
+        let mut aside = Command::new(&browser_bin)
             .arg("--headless=new")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg(format!("--load-extension={}", ext_dir.display()))
@@ -2538,12 +2549,12 @@ async fn run_t3_suite(bin: &Path, base_dir: &Path, echo_port: u16) -> Result<(),
         assert_eq!(hits451.exit_post.load(Ordering::Relaxed), 0);
 
         let m_ext = run_ctl(bin, &t3_dir, "metrics")?.metrics.unwrap();
-        assert!(m_ext.ext_connected, "Aside NM ext_ping should mark ext_connected=true");
+        assert!(m_ext.ext_connected, "browser NM ext_ping should mark ext_connected=true");
 
         let _ = aside.kill();
         let _ = aside.wait();
         let _ = fs::remove_dir_all(&profile_dir);
-        println!("[PASS] T3-3 Aside Browser HTTP 451: GET 451->exit 200 (1x), double-451 unregister (0 loops), POST 451 (0 retries), ext_connected=true");
+        println!("[PASS] T3-3 Browser HTTP 451: GET 451->exit 200 (1x), double-451 unregister (0 loops), POST 451 (0 retries), ext_connected=true");
 
         // T3-4b: reset_session & SUIT fonts bundle check
         let rst = send_ui_ipc(bin, &t3_dir, "{\"cmd\":\"reset_session\"}").await?;
@@ -2723,8 +2734,8 @@ async fn run_t4_suite(
         );
         println!("[PASS] T4 SC-02: non-browser 0% impact, live https://example.com HTTP 200 (0 DoH/split/stage2), PAC DIRECT scope, scutil --proxy untouched");
 
-        // SC-04a Real-time NM push ON -> OFF -> ON (<3s recovery to new ephemeral port) in Aside
-        let aside_bin = Path::new("/Applications/Aside.app/Contents/MacOS/Aside");
+        // SC-04a Real-time NM push ON -> OFF -> ON (<3s recovery to new ephemeral port) in the browser
+        let browser_bin = bench_browser_bin();
         let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
         let profile_dir = std::env::temp_dir().join(format!("freedns-t4-aside-{}", std::process::id()));
         let _ = fs::remove_dir_all(&profile_dir);
@@ -2753,7 +2764,7 @@ async fn run_t4_suite(
         )?;
 
         let cdp_port: u16 = 43136;
-        let mut aside = Command::new(aside_bin)
+        let mut aside = Command::new(&browser_bin)
             .arg("--headless=new")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg(format!("--load-extension={}", ext_dir.display()))
@@ -2778,7 +2789,7 @@ async fn run_t4_suite(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(on1_ok, "Aside initial ON via NM did not route through freednsd");
+        assert!(on1_ok, "browser initial ON via NM did not route through freednsd");
 
         // Disable -> must fail open to DIRECT (<1.5s)
         let dis = run_ctl(bin, &t4_dir, "disable")?;
@@ -2795,9 +2806,9 @@ async fn run_t4_suite(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(off_ok, "Aside did not drop to DIRECT on disable");
+        assert!(off_ok, "browser did not drop to DIRECT on disable");
 
-        // Enable (new ephemeral port) -> NM subscribe push must switch Aside BACK to proxy in <3s (no 30s alarm wait!)
+        // Enable (new ephemeral port) -> NM subscribe push must switch the browser BACK to proxy in <3s (no 30s alarm wait!)
         let en = run_ctl(bin, &t4_dir, "enable")?;
         assert!(en.enabled && en.proxy_port != st.proxy_port);
         let t_en = Instant::now();
@@ -2817,7 +2828,7 @@ async fn run_t4_suite(
         let _ = aside.wait();
         let _ = fs::remove_dir_all(&profile_dir);
 
-        let push_dt = push_elapsed.expect("Aside did not switch to new proxy port via real-time NM push within 4s");
+        let push_dt = push_elapsed.expect("browser did not switch to new proxy port via real-time NM push within 4s");
         assert!(push_dt < Duration::from_secs(3), "NM push took too long: {push_dt:?}");
         println!(
             "[PASS] T4 SC-04a Real-time NM Push ON->OFF->ON (port {} -> {}): switched back to proxy in {:.0}ms (<3s)",
@@ -3123,7 +3134,7 @@ async fn cdp_eval_navigation_timing(cdp_port: u16, ws_path: &str) -> io::Result<
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "Aside navigation timing did not complete within 10s",
+        "browser navigation timing did not complete within 10s",
     ))
 }
 
@@ -3286,8 +3297,8 @@ async fn run_t5_suite(
         assert_eq!(m_a1.local_split_ok, 0, "normal WAN site must have 0 splits");
         assert_eq!(m_a1.stage2_ok, 0, "normal WAN site must have 0 Stage-2 hops");
 
-        // A2: Real Aside Browser Navigation Timing on Real WAN (https://example.com/, n=20 interleaved)
-        let aside_bin = Path::new("/Applications/Aside.app/Contents/MacOS/Aside");
+        // A2: Real browser Navigation Timing on Real WAN (https://example.com/, n=20 interleaved)
+        let browser_bin = bench_browser_bin();
         let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
         let prof_off = std::env::temp_dir().join(format!("freedns-t5-aside-off-{}", std::process::id()));
         let prof_on = std::env::temp_dir().join(format!("freedns-t5-aside-on-{}", std::process::id()));
@@ -3321,7 +3332,7 @@ async fn run_t5_suite(
 
         let cdp_off: u16 = 43137;
         let cdp_on: u16 = 43138;
-        let mut aside_off = Command::new(aside_bin)
+        let mut aside_off = Command::new(&browser_bin)
             .arg("--headless=new")
             .arg(format!("--user-data-dir={}", prof_off.display()))
             .arg(format!("--remote-debugging-port={cdp_off}"))
@@ -3332,7 +3343,7 @@ async fn run_t5_suite(
             .stderr(Stdio::null())
             .spawn()?;
 
-        let mut aside_on = Command::new(aside_bin)
+        let mut aside_on = Command::new(&browser_bin)
             .arg("--headless=new")
             .arg(format!("--user-data-dir={}", prof_on.display()))
             .arg(format!("--load-extension={}", ext_dir.display()))
@@ -3356,7 +3367,7 @@ async fn run_t5_suite(
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
-        assert!(ext_ok, "Aside ON profile did not connect to FreeDNS NM within 6s");
+        assert!(ext_ok, "browser ON profile did not connect to FreeDNS NM within 6s");
 
         let conns_before_a2 = run_ctl(bin, &t5_perf_dir, "metrics")?.metrics.unwrap().proxy_total_conns;
         let a2_res: Result<(), Box<dyn std::error::Error>> = async {
@@ -3429,16 +3440,16 @@ async fn run_t5_suite(
 
         let m_a2 = run_ctl(bin, &t5_perf_dir, "metrics")?.metrics.unwrap();
         let a2_new_conns = m_a2.proxy_total_conns.saturating_sub(conns_before_a2);
-        println!("Aside ON proxied TCP CONNECT tunnels opened: {a2_new_conns} (H2 multiplexed)");
+        println!("Browser ON proxied TCP CONNECT tunnels opened: {a2_new_conns} (H2 multiplexed)");
         assert!(
             m_a2.proxy_total_conns > conns_before_a2,
-            "Aside ON browser requests must traverse freednsd (before={}, after={})",
+            "browser ON requests must traverse freednsd (before={}, after={})",
             conns_before_a2,
             m_a2.proxy_total_conns
         );
-        assert_eq!(m_a2.doh_queries, 0, "Aside normal WAN must trigger 0 DoH");
-        assert_eq!(m_a2.local_split_ok, 0, "Aside normal WAN must trigger 0 split");
-        assert_eq!(m_a2.stage2_ok, 0, "Aside normal WAN must trigger 0 Stage-2");
+        assert_eq!(m_a2.doh_queries, 0, "browser normal WAN must trigger 0 DoH");
+        assert_eq!(m_a2.local_split_ok, 0, "browser normal WAN must trigger 0 split");
+        assert_eq!(m_a2.stage2_ok, 0, "browser normal WAN must trigger 0 Stage-2");
 
         // A3: Real WAN 25MB download (n=10 interleaved OFF vs ON)
         let dl_url = "https://speed.cloudflare.com/__down?bytes=25000000";
@@ -3717,8 +3728,8 @@ async fn run_t5_suite(
         assert_eq!(m_after_b4.tls_rst - m_after_b3.tls_rst, 10);
         assert_eq!(m_after_b4.stage2_ok - m_after_b3.stage2_ok, 10);
 
-        // Bucket 5: HTTP_451 in real Aside browser (n=5 distinct hostnames)
-        let aside_bin = Path::new("/Applications/Aside.app/Contents/MacOS/Aside");
+        // Bucket 5: HTTP_451 in the real browser (n=5 distinct hostnames)
+        let browser_bin = bench_browser_bin();
         let ext_dir = Path::new("/Volumes/Hyeonssd/Developer/FreeDNS/extension");
         let prof_451 = std::env::temp_dir().join(format!("freedns-t5-451-{}", std::process::id()));
         let _ = fs::remove_dir_all(&prof_451);
@@ -3749,7 +3760,7 @@ async fn run_t5_suite(
 
         let cdp_451: u16 = 43139;
         let rules = "MAP legal451-1.freedns.test 127.0.0.1,MAP legal451-2.freedns.test 127.0.0.1,MAP legal451-3.freedns.test 127.0.0.1,MAP legal451-4.freedns.test 127.0.0.1,MAP legal451-5.freedns.test 127.0.0.1";
-        let mut aside_451 = Command::new(aside_bin)
+        let mut aside_451 = Command::new(&browser_bin)
             .arg("--headless=new")
             .arg(format!("--user-data-dir={}", prof_451.display()))
             .arg(format!("--load-extension={}", ext_dir.display()))
