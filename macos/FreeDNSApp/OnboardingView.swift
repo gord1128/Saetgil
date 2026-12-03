@@ -177,7 +177,7 @@ struct OnboardingView: View {
                 Text("연결 안 됨")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                if isSelected {
+                if isSelected && model.browsers.count > 1 {
                     Image(systemName: "checkmark")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Color.accentColor)

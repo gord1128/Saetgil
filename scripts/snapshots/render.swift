@@ -50,6 +50,10 @@ private func renderSnapshotOnMain<V: View>(
     to url: URL
 ) throws {
     _ = NSApplication.shared
+    // The harness has no bundle, so NSApp's icon is a generic folder; borrow the installed one.
+    if let icon = NSImage(contentsOfFile: "/Applications/Saetgil.app/Contents/Resources/Saetgil.icns") {
+        NSApp.applicationIconImage = icon
+    }
     let isDark = appearance == .darkAqua
     let root = view
         .frame(width: size.width, height: size.height)
