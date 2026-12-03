@@ -92,7 +92,11 @@ final class StatusMenu: NSObject {
         server.submenu = serverMenu
         menu.addItem(server)
         menu.addItem(.separator())
-        menu.addItem(command("설정…", key: ",", #selector(openSettings)))
+        let settings = command("설정…", key: ",", #selector(openSettings))
+        if #available(macOS 27.0, *) {
+            settings.preferredImageVisibility = .hidden  // macOS 27 adds a gear to Settings items
+        }
+        menu.addItem(settings)
         menu.addItem(command("샛길 열기", key: "", #selector(openMain)))
         menu.addItem(.separator())
         menu.addItem(command("샛길 종료", key: "q", #selector(quit)))
