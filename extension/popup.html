@@ -3,243 +3,214 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FreeDNS Connector</title>
+  <title>샛길</title>
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #f4f7fc;
-      --card: #ffffff;
-      --card-subtle: #edf2fa;
-      --text: #161c2a;
-      --muted: #4b5565;
-      --border: rgba(22, 28, 42, 0.12);
-      --accent: #005ae0;
-      --accent-hover: #004ec4;
-      --focus-ring: #005ae0;
-      --ok: #007a51;
-      --warn: #9e5400;
-      --warn-bg: rgba(158, 84, 0, 0.08);
-      --warn-border: rgba(158, 84, 0, 0.28);
-      --err: #c62828;
-      --err-bg: rgba(198, 40, 40, 0.08);
-      --err-border: rgba(198, 40, 40, 0.28);
+      --bg: #ffffff;
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --sep: rgba(0, 0, 0, 0.1);
+      --ok: #1f9d55;
+      --warn: #b25e00;
+      --err: #d70015;
+      --off: #8e8e93;
+      --secondary-bg: #f2f2f4;
+      --secondary-hover: #e8e8ea;
+      --accent: #0a66ff;
+      --accent-hover: #0057e0;
+      --hover: rgba(0, 0, 0, 0.05);
+      --focus: #0a66ff;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #101521;
-        --card: #182032;
-        --card-subtle: #1f2940;
-        --text: #eef3fc;
-        --muted: #a9b6cc;
-        --border: rgba(255, 255, 255, 0.14);
-        --accent: #1668e8;
-        --accent-hover: #0f57cc;
-        --focus-ring: #6ba8ff;
-        --ok: #24d69c;
-        --warn: #ffb32e;
-        --warn-bg: rgba(255, 179, 46, 0.12);
-        --warn-border: rgba(255, 179, 46, 0.34);
-        --err: #ff6b70;
-        --err-bg: rgba(255, 107, 112, 0.12);
-        --err-border: rgba(255, 107, 112, 0.34);
+        --bg: #1e1e1f;
+        --text: #f5f5f7;
+        --muted: #a1a1a6;
+        --sep: rgba(255, 255, 255, 0.12);
+        --ok: #32d74b;
+        --warn: #ff9f0a;
+        --err: #ff453a;
+        --off: #8e8e93;
+        --secondary-bg: #2c2c2e;
+        --secondary-hover: #3a3a3c;
+        --accent: #0a84ff;
+        --accent-hover: #2b95ff;
+        --hover: rgba(255, 255, 255, 0.07);
+        --focus: #409cff;
       }
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    ::selection {
-      background: var(--accent);
-      color: #ffffff;
-    }
     body {
-      width: 280px;
-      padding: 14px;
-      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+      width: 300px;
       background: var(--bg);
       color: var(--text);
+      font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+      -webkit-font-smoothing: antialiased;
     }
     .header {
       display: flex;
       align-items: center;
-      justify-content: space-between;
       gap: 8px;
-      margin-bottom: 10px;
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--sep);
     }
-    .brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-    }
-    .brand-icon {
-      width: 16px;
-      height: 16px;
+    .app-icon {
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
       display: block;
-    }
-    h1 {
-      font-size: 14px;
-      font-weight: 600;
-      line-height: 1.2;
-    }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--muted);
       flex-shrink: 0;
     }
-    .dot.ok { background: var(--ok); }
-    .dot.warn { background: var(--warn); }
-    .dot.err { background: var(--err); }
-    .summary-card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      margin-bottom: 10px;
+    h1 {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      line-height: 1.2;
     }
-    .summary-card.is-warn {
-      background: var(--warn-bg);
-      border-color: var(--warn-border);
-    }
-    .summary-card.is-err {
-      background: var(--err-bg);
-      border-color: var(--err-border);
-    }
-    .summary-text {
-      font-size: 12.5px;
-      line-height: 1.45;
-      color: var(--text);
-    }
-    .summary-card.is-warn .summary-text { color: var(--warn); font-weight: 500; }
-    .summary-card.is-err .summary-text { color: var(--err); font-weight: 500; }
-    .details {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      margin-bottom: 10px;
-      overflow: hidden;
-    }
-    .details summary {
-      list-style: none;
-      cursor: pointer;
-      padding: 8px 12px;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--muted);
+    .icon-btn {
+      margin-left: auto;
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      user-select: none;
-      transition: background-color 150ms ease-out, color 150ms ease-out;
-    }
-    .details summary::-webkit-details-marker { display: none; }
-    .details summary::after {
-      content: "열기";
-      font-size: 11px;
-      font-weight: 500;
-    }
-    .details[open] summary::after {
-      content: "접기";
-    }
-    .details summary:hover {
-      background: var(--card-subtle);
-      color: var(--text);
-    }
-    .details-body {
-      border-top: 1px solid var(--border);
-      padding: 8px 12px;
-    }
-    .row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 3.5px 0;
-      font-size: 12px;
-    }
-    .label { color: var(--muted); }
-    .value { font-weight: 500; font-variant-numeric: tabular-nums; }
-    button {
-      width: 100%;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
       border: 0;
-      border-radius: 8px;
-      padding: 8.5px 12px;
-      font: 600 12.5px/1.2 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
-      color: #ffffff;
-      background: var(--accent);
+      border-radius: 5px;
+      background: transparent;
+      color: var(--muted);
       cursor: pointer;
-      transition: background-color 150ms ease-out, transform 120ms ease-out, opacity 150ms ease-out;
+      transition: background-color 120ms ease-out, color 120ms ease-out;
     }
-    button:hover:not(:disabled) { background: var(--accent-hover); }
-    button:active:not(:disabled) { transform: scale(0.985); }
-    button:disabled { opacity: 0.6; cursor: default; }
-    button:focus-visible,
-    summary:focus-visible {
-      outline: 2px solid var(--focus-ring);
+    .icon-btn:hover { background: var(--hover); color: var(--text); }
+    .icon-btn:active { transform: scale(0.94); }
+    .icon-btn:focus-visible,
+    .actions button:focus-visible {
+      outline: 2px solid var(--focus);
       outline-offset: 2px;
     }
+    main { padding: 16px 16px 0; }
+    .block + .block { margin-top: 18px; }
+    .block-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 20px;
+    }
+    .status-icon {
+      display: flex;
+      flex-shrink: 0;
+      width: 20px;
+      height: 20px;
+      color: var(--ok);
+    }
+    .status-icon.warn { color: var(--warn); }
+    .status-icon.err { color: var(--err); }
+    .status-icon.off { color: var(--off); }
+    .status-icon svg { display: block; }
+    h2 {
+      font-size: 14.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      letter-spacing: -0.01em;
+    }
+    .rows {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      column-gap: 18px;
+      row-gap: 3px;
+      margin: 9px 0 0 30px;
+      font-size: 13.5px;
+      line-height: 1.45;
+    }
+    .rows dt { font-weight: 600; }
+    .rows dd { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .subtitle {
+      margin: 5px 0 0 30px;
+      color: var(--muted);
+      font-size: 13.5px;
+      line-height: 1.45;
+    }
+    .actions {
+      display: flex;
+      padding: 18px 16px 14px;
+    }
+    .actions button {
+      flex: 1;
+      height: 36px;
+      border: 0;
+      font: 500 13.5px/1 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+      cursor: pointer;
+      transition: background-color 120ms ease-out;
+    }
+    .actions button:disabled { opacity: 0.6; cursor: default; }
+    .actions .secondary {
+      background: var(--secondary-bg);
+      color: var(--text);
+      border-radius: 6px 0 0 6px;
+    }
+    .actions .secondary:hover:not(:disabled) { background: var(--secondary-hover); }
+    .actions .primary {
+      background: var(--accent);
+      color: #ffffff;
+      font-weight: 600;
+      border-radius: 0 6px 6px 0;
+    }
+    .actions .primary:hover:not(:disabled) { background: var(--accent-hover); }
     .feedback {
-      min-height: 16px;
-      margin-top: 7px;
+      padding: 0 16px 12px;
       text-align: center;
       font-size: 11.5px;
       font-weight: 500;
       color: var(--muted);
     }
+    .feedback:empty { display: none; }
     .feedback.ok { color: var(--ok); }
     .feedback.warn { color: var(--warn); }
     .feedback.err { color: var(--err); }
     @media (prefers-reduced-motion: reduce) {
-      .details summary,
-      button {
-        transition: none;
-      }
+      .icon-btn,
+      .actions button { transition: none; }
     }
   </style>
 </head>
 <body>
+  <header class="header">
+    <img class="app-icon" src="icons/icon-32.png" width="20" height="20" alt="" />
+    <h1>샛길</h1>
+    <button id="settings-btn" class="icon-btn" type="button" aria-label="설정 열기" title="설정 열기">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+        <circle cx="12" cy="12" r="3" />
+      </svg>
+    </button>
+  </header>
+
   <main>
-    <header class="header">
-      <div class="brand">
-        <svg class="brand-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <defs>
-            <linearGradient id="fd-shield" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#0e7cff"/>
-              <stop offset="100%" stop-color="#0052d6"/>
-            </linearGradient>
-          </defs>
-          <path d="M12 2.2L20.2 5.6V12.2C20.2 17 16.2 20.4 12 21.8C7.8 20.4 3.8 17 3.8 12.2V5.6L12 2.2Z" fill="url(#fd-shield)"/>
-          <path d="M8.2 12.4L10.9 15.1L16 9.7" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <h1>FreeDNS</h1>
+    <section class="block" aria-live="polite">
+      <div class="block-head">
+        <span id="connection-icon" class="status-icon" aria-hidden="true"></span>
+        <h2 id="connection-title">확인 중</h2>
       </div>
-      <span class="badge" aria-live="polite">
-        <span id="dot" class="dot" aria-hidden="true"></span>
-        <span id="status-text">확인 중</span>
-      </span>
-    </header>
-
-    <section id="summary-card" class="summary-card" aria-live="polite">
-      <p id="summary-text" class="summary-text">연결 상태를 확인하고 있습니다.</p>
+      <dl id="connection-rows" class="rows"></dl>
     </section>
-    <p id="site-notice" class="feedback warn" aria-live="polite" hidden></p>
 
-    <details class="details">
-      <summary>연결 상세</summary>
-      <div class="details-body">
-        <div class="row"><span class="label">네이티브 호스트</span><span id="nm-text" class="value">-</span></div>
-        <div class="row"><span class="label">상태 포트</span><span id="port-text" class="value">-</span></div>
-        <div class="row"><span class="label">우회 예외</span><span id="bypass-text" class="value">-</span></div>
+    <section id="site-block" class="block" aria-live="polite" hidden>
+      <div class="block-head">
+        <span id="site-icon" class="status-icon" aria-hidden="true"></span>
+        <h2 id="site-title"></h2>
       </div>
-    </details>
-
-    <button id="sync-btn" type="button">지금 다시 동기화</button>
-    <p id="sync-feedback" class="feedback" aria-live="polite"></p>
+      <p id="site-subtitle" class="subtitle"></p>
+    </section>
   </main>
+
+  <div class="actions">
+    <button id="sync-btn" class="secondary" type="button">다시 동기화</button>
+    <button id="open-btn" class="primary" type="button">샛길 열기</button>
+  </div>
+  <p id="sync-feedback" class="feedback" aria-live="polite"></p>
+
+  <script src="popup-text.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

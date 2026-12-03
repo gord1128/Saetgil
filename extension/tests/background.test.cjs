@@ -34,7 +34,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   };
   const runtime = { connectNative: () => native, onInstalled: event(), onStartup: event(), onMessage: event() };
   const badgeHistory = [];
-  const globalBadge = { text: '', color: undefined, title: 'FreeDNS Connector' };
+  const globalBadge = { text: '', color: undefined, title: '샛길' };
   const tabBadges = new Map();
   const tabBadge = (tabId) => {
     let st = tabBadges.get(tabId);
@@ -205,6 +205,9 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     messages,
     sentPayloads,
     badgeHistory,
+    message: (msg) => new Promise((resolve) => {
+      runtime.onMessage.fire(msg, {}, resolve);
+    }),
     getStatus: () => {
       let reply = null;
       runtime.onMessage.fire({ type: 'freedns_status' }, {}, (resp) => {
@@ -697,7 +700,7 @@ test('an ip_block main_frame failure badges that tab and the next navigation cle
 
   assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.text === '!'));
   const title = ext.badgeHistory.find((b) => b.tabId === 7 && b.title);
-  assert.match(title.title, /IP 차단/);
+  assert.equal(title.title, '샛길: 이 사이트는 IP 차단으로 연결되지 않습니다 (서버 필요)');
 
   // Sub-resources do not clear a marked tab.
   await ext.startSubFrame(7, 'https://ipblocked.example/style.css');
@@ -705,7 +708,7 @@ test('an ip_block main_frame failure badges that tab and the next navigation cle
 
   await ext.startMainFrame(7, 'https://ipblocked.example/next');
   assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.text === null));
-  assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.title === 'FreeDNS Connector'));
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 7 && b.title === '샛길'));
   const tabColors = ext.badgeHistory.filter((b) => b.tabId === 7 && 'color' in b);
   assert.equal(tabColors[tabColors.length - 1].color, '#007a51');
 });
@@ -772,16 +775,16 @@ test('a main_frame navigation clears a mark after the browser reset the badge te
 
   await ext.startMainFrame(15, 'https://textless.example/next');
   assert.ok(ext.badgeHistory.some((b) => b.tabId === 15 && b.text === null));
-  assert.ok(ext.badgeHistory.some((b) => b.tabId === 15 && b.title === 'FreeDNS Connector'));
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 15 && b.title === '샛길'));
   const colors = ext.badgeHistory.filter((b) => b.tabId === 15 && 'color' in b);
   assert.equal(colors[colors.length - 1].color, '#007a51');
-  assert.equal(await ext.badgeTitle(15), 'FreeDNS Connector');
+  assert.equal(await ext.badgeTitle(15), '샛길');
 });
 
 test('a tab whose title is the global title is not touched', async () => {
   const ext = boot({ respond: () => on(60501) });
   await ext.sync();
-  assert.equal(await ext.badgeTitle(13), 'FreeDNS Connector');
+  assert.equal(await ext.badgeTitle(13), '샛길');
   await ext.startMainFrame(13, 'https://plain.example/page');
   assert.equal(ext.badgeHistory.some((b) => b.tabId === 13), false);
 });
@@ -810,5 +813,20 @@ test('a refused 451 on a main_frame badges that tab with the 451 title', async (
 
   assert.ok(ext.badgeHistory.some((b) => b.tabId === 3 && b.text === '!'));
   const title = ext.badgeHistory.find((b) => b.tabId === 3 && b.title);
-  assert.match(title.title, /451/);
+  assert.equal(title.title, '샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)');
+});
+
+test('freedns_open_app forwards a settings target to the native host', { timeout: 5000 }, async () => {
+  const ext = boot({
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'open_app' ? { ok: true } : undefined),
+  });
+  await ext.sync();
+  const resp = await ext.message({ type: 'freedns_open_app', target: 'settings' });
+  assert.equal(resp.ok, true);
+  assert.ok(ext.sentPayloads.some((p) => p.cmd === 'open_app' && p.target === 'settings'));
+  const before = ext.sentPayloads.length;
+  const rejected = await ext.message({ type: 'freedns_open_app', target: 'quit' });
+  assert.equal(rejected.ok, false);
+  assert.equal(ext.sentPayloads.slice(before).some((p) => p.cmd === 'open_app'), false);
 });

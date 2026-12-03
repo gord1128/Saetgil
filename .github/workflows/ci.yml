@@ -18,7 +18,7 @@ jobs:
         with:
           components: clippy
       - name: Run extension tests
-        run: node --test extension/tests/background.test.cjs
+        run: node --test "extension/tests/**/*.test.cjs"
       - name: Run Swift unit tests
         run: bash scripts/test-swift.sh
       - name: Run uninstall script test

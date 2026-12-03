@@ -154,8 +154,8 @@ function updateActionBadge() {
 
 // Tab-specific block badge; the global badge (updateActionBadge) stays untouched.
 const TAB_BLOCK_TITLES = {
-  ip_block: "FreeDNS: 이 사이트는 IP 차단으로 연결되지 않습니다 (외부 출구 필요)",
-  geo451: "FreeDNS: 이 사이트가 한국 접속을 막고 있습니다 (451, 외부 출구 필요)",
+  ip_block: "샛길: 이 사이트는 IP 차단으로 연결되지 않습니다 (서버 필요)",
+  geo451: "샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)",
 };
 // Chromium resets a tab's badge text when its page commits, and the error (or 451) page
 // commits after the webRequest event that marked it: apply the mark again once it has loaded.
@@ -791,6 +791,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     sendResponse(status());
     return false;
+  }
+  if (msg && msg.type === "freedns_open_app") {
+    const target = msg.target;
+    if (target !== "main" && target !== "settings") {
+      sendResponse({ ok: false });
+      return false;
+    }
+    // The native host runs `open saetgil://<target>`; it never reaches the daemon.
+    sendNmRequest({ cmd: "open_app", target })
+      .then((resp) => sendResponse({ ok: Boolean(resp && resp.ok) }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
   }
   if (msg && msg.type === "freedns_site_status") {
     const host = normalizeHost(msg.host);
