@@ -24,6 +24,7 @@ struct MainWindowView: View {
             header
             Toggle("연결", isOn: Binding(get: { model.isOn }, set: { onToggle($0) }))
                 .labelsHidden()
+                .accessibilityLabel(Text("연결"))
                 .toggleStyle(.switch)
                 .controlSize(.large)
                 .disabled(!model.toggleEnabled)
@@ -107,6 +108,8 @@ struct MainWindowView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text("서버: \(model.server.title), \(model.server.subtitle)"))
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
