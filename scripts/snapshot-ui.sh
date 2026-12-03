@@ -28,6 +28,7 @@ files=(
     "$app_dir/Presentation.swift"
     "$app_dir/SupportedBrowsers.swift"
     "$app_dir/MainWindowView.swift"
+    "$app_dir/AdvancedNetworkInput.swift"
 )
 
 # Include the settings/onboarding screens only once they are the pure views: the

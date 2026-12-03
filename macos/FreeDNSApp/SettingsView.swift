@@ -107,23 +107,21 @@ struct SettingsView: View {
             }
     }
 
-    private var proxyDirty: Bool {
-        proxyDirty(against: model)
-    }
-
-    private var advancedDirty: Bool {
-        advancedDirty(against: model)
-    }
-
     private func proxyDirty(against baseline: SettingsModel) -> Bool {
-        proxyURLDraft != baseline.proxyURL
-            || proxyUserDraft != baseline.proxyUser
+        proxyURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) != baseline.proxyURL
+            || proxyUserDraft.trimmingCharacters(in: .whitespacesAndNewlines) != baseline.proxyUser
             || proxyPasswordDraft != baseline.proxyPassword
     }
 
     private func advancedDirty(against baseline: SettingsModel) -> Bool {
-        splitSuffixesDraft != baseline.splitSuffixes.joined(separator: ", ")
-            || sinkholeIPsDraft != baseline.sinkholeIPs.joined(separator: ", ")
+        guard case .success(let suffixes) = DomainSuffixes.normalize(splitSuffixesDraft) else {
+            return true
+        }
+        let ips = sinkholeIPsDraft
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return suffixes != baseline.splitSuffixes || ips != baseline.sinkholeIPs
     }
 
     @ViewBuilder
