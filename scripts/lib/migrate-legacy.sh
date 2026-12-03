@@ -19,7 +19,7 @@ migrate_legacy_launch_agents() {
     [[ -e "$plist" ]] || continue
     current="$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null)" || continue
     [[ "$current" == "$legacy_prefix"* ]] || continue
-    plutil -replace ProgramArguments.0 -string "$new_program" "$plist" || return 1
+    /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 \"$new_program\"" "$plist" || return 1
     changed=$((changed + 1))
   done
 
@@ -40,7 +40,7 @@ restore_legacy_launch_agents() {
     [[ -e "$plist" ]] || continue
     current="$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null)" || continue
     [[ "$current" == "$new_program" ]] || continue
-    plutil -replace ProgramArguments.0 -string "$legacy_program" "$plist" || return 1
+    /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 \"$legacy_program\"" "$plist" || return 1
     changed=$((changed + 1))
   done
 

@@ -23,9 +23,11 @@ CUSTOM_LABEL="dev.hyeonm9.freedns.custom"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 assert_program() {
-  local plist="$1" expected="$2" actual
-  actual="$(plutil -extract ProgramArguments.0 raw -o - "$plist")"
-  [[ "$actual" == "$expected" ]] || fail "$plist ProgramArguments.0 is '$actual', expected '$expected'"
+  local plist="$1" expected="$2" actual expected_json
+  # plutil's JSON serializer escapes '/' as '\/'; unescape so comparison and errors stay readable.
+  actual="$(plutil -extract ProgramArguments json -o - "$plist" | sed 's|\\/|/|g')"
+  expected_json="[\"$expected\",\"daemon\"]"
+  [[ "$actual" == "$expected_json" ]] || fail "$plist ProgramArguments is '$actual', expected '$expected_json'"
 }
 
 write_plist() {
