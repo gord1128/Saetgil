@@ -344,14 +344,14 @@ struct SettingsView: View {
                 }
 
                 HStack(spacing: 12) {
-                    Text("싱크홀 IP")
+                    Text("차단 IP")
                     Spacer(minLength: 12)
                     TextField("", text: $sinkholeIPsDraft, prompt: Text("쉼표로 구분"))
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.leading)
                         .frame(width: 190)
-                        .accessibilityLabel(Text("싱크홀 IP"))
+                        .accessibilityLabel(Text("차단 IP"))
                 }
             } footer: {
                 HStack(spacing: 8) {
