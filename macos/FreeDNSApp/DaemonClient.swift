@@ -852,7 +852,9 @@ final class DaemonClient: ObservableObject {
         let service = SMAppService.mainApp
         do {
             if enabled {
-                try service.register()
+                if service.status == .notRegistered {
+                    try service.register()
+                }
             } else if service.status != .notRegistered {
                 try service.unregister()
             }

@@ -46,6 +46,7 @@ struct SettingsModel: Equatable {
     var advancedFeedbackIsError: Bool
 
     var counts: RecoveryCounts
+    var errorMessage: String?
 }
 
 struct SettingsActions {
@@ -91,20 +92,32 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        content
-            .frame(width: Self.contentWidth)
-            .background(Color(nsColor: .windowBackgroundColor))
-            .onChange(of: model) { old, new in
-                if !proxyDirty(against: old) {
-                    proxyURLDraft = new.proxyURL
-                    proxyUserDraft = new.proxyUser
-                    proxyPasswordDraft = new.proxyPassword
-                }
-                if !advancedDirty(against: old) {
-                    splitSuffixesDraft = new.splitSuffixes.joined(separator: ", ")
-                    sinkholeIPsDraft = new.sinkholeIPs.joined(separator: ", ")
-                }
+        VStack(spacing: 0) {
+            content
+            if let errorMessage = model.errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
             }
+        }
+        .frame(width: Self.contentWidth)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: model) { old, new in
+            if !proxyDirty(against: old) {
+                proxyURLDraft = new.proxyURL
+                proxyUserDraft = new.proxyUser
+                proxyPasswordDraft = new.proxyPassword
+            }
+            if !advancedDirty(against: old) {
+                splitSuffixesDraft = new.splitSuffixes.joined(separator: ", ")
+                sinkholeIPsDraft = new.sinkholeIPs.joined(separator: ", ")
+            }
+        }
     }
 
     private func proxyDirty(against baseline: SettingsModel) -> Bool {

@@ -71,7 +71,8 @@ struct SettingsScreen: View {
             sinkholeIPs: client.config.sinkhole_ips,
             advancedFeedback: advancedFeedback,
             advancedFeedbackIsError: advancedFeedbackIsError,
-            counts: RecoveryCounts(client.metrics)
+            counts: RecoveryCounts(client.metrics),
+            errorMessage: client.lastErrorMessage
         )
     }
 
@@ -88,7 +89,11 @@ struct SettingsScreen: View {
             chooseServer: { client.chooseServer($0) },
             importWireGuard: { client.importWireGuardExitConfig() },
             testProxy: { url, username, password in
-                client.testExternalProxy(url: url, username: username, password: password)
+                client.testExternalProxy(
+                    url: url.trimmingCharacters(in: .whitespacesAndNewlines),
+                    username: username,
+                    password: password
+                )
             },
             saveProxy: { url, username, password in
                 var next = client.config
@@ -97,13 +102,34 @@ struct SettingsScreen: View {
                 next.external_proxy_password = password
                 client.proxyTestResult = nil
                 client.proxyTestSucceeded = nil
-                client.saveConfig(next, notifyUser: true)
+                client.saveConfig(next, notifyUser: true) { result in
+                    switch result {
+                    case .success:
+                        client.proxyTestSucceeded = true
+                        client.proxyTestResult = "저장됨"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            if client.proxyTestResult == "저장됨" {
+                                client.proxyTestResult = nil
+                                client.proxyTestSucceeded = nil
+                            }
+                        }
+                    case .failure(let error):
+                        client.proxyTestSucceeded = false
+                        client.proxyTestResult = error.message
+                    }
+                }
             },
             applyAdvanced: { suffixes, sinkholeIPs in
                 applyAdvanced(suffixes, sinkholeIPs)
             },
             openRecoveryLog: { client.openRecoveryLog() },
-            resetSession: { client.resetSession() }
+            resetSession: {
+                client.resetSession { ok in
+                    if !ok {
+                        client.lastErrorMessage = "세션 초기화에 실패했습니다"
+                    }
+                }
+            }
         )
     }
 
