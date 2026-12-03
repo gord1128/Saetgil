@@ -71,4 +71,41 @@ assert_program "$DAEMON_PLIST" "$NEW_PROGRAM"
 assert_program "$WATCHDOG_PLIST" "$NEW_PROGRAM"
 assert_program "$CUSTOM_PLIST" "$CUSTOM_PROGRAM"
 
+# Restoring a rolled-back install puts both managed plists back on the legacy bundle.
+RESTORE_COUNT="$(restore_legacy_launch_agents "$TEST_HOME" "$NEW_APP" "$OLD_PREFIX")"
+[[ "$RESTORE_COUNT" == "2" ]] || fail "restored $RESTORE_COUNT plists, expected 2"
+assert_program "$DAEMON_PLIST" "$OLD_PREFIX/Contents/MacOS/freednsd"
+assert_program "$WATCHDOG_PLIST" "$OLD_PREFIX/Contents/MacOS/freednsd"
+assert_program "$CUSTOM_PLIST" "$CUSTOM_PROGRAM"
+
+# A managed label pointed at a custom build is never rewritten.
+write_plist "$DAEMON_PLIST" "$CUSTOM_PROGRAM"
+write_plist "$WATCHDOG_PLIST" "$CUSTOM_PROGRAM"
+CUSTOM_COUNT="$(migrate_legacy_launch_agents "$TEST_HOME" "$NEW_APP")"
+[[ "$CUSTOM_COUNT" == "0" ]] || fail "custom managed paths migrated ($CUSTOM_COUNT plists)"
+assert_program "$DAEMON_PLIST" "$CUSTOM_PROGRAM"
+assert_program "$WATCHDOG_PLIST" "$CUSTOM_PROGRAM"
+assert_program "$CUSTOM_PLIST" "$CUSTOM_PROGRAM"
+
+# Existing browser native-messaging manifests are repointed at the new bundle; missing ones stay absent.
+BUNDLED_MANIFEST="$NEW_APP/Contents/Resources/dev.hyeonm9.freedns.json"
+mkdir -p "$(dirname "$BUNDLED_MANIFEST")"
+echo '{"path": "'"$NEW_PROGRAM"'"}' > "$BUNDLED_MANIFEST"
+NM_BASES=("Google/Chrome" "Aside")
+for base in "${NM_BASES[@]}"; do
+  mkdir -p "$TEST_HOME/Library/Application Support/$base/NativeMessagingHosts"
+  echo '{"path": "'"$OLD_PREFIX/Contents/MacOS/freednsd"'"}' \
+    > "$TEST_HOME/Library/Application Support/$base/NativeMessagingHosts/dev.hyeonm9.freedns.json"
+done
+mkdir -p "$TEST_HOME/Library/Application Support/Chromium/NativeMessagingHosts"
+NM_COUNT="$(repoint_native_messaging_manifests "$TEST_HOME" "$NEW_APP")"
+[[ "$NM_COUNT" == "2" ]] || fail "repointed $NM_COUNT manifests, expected 2"
+for base in "${NM_BASES[@]}"; do
+  cmp -s "$BUNDLED_MANIFEST" \
+    "$TEST_HOME/Library/Application Support/$base/NativeMessagingHosts/dev.hyeonm9.freedns.json" \
+    || fail "manifest for $base was not repointed"
+done
+[[ ! -e "$TEST_HOME/Library/Application Support/Chromium/NativeMessagingHosts/dev.hyeonm9.freedns.json" ]] \
+  || fail "repoint created a manifest that did not exist"
+
 echo "All migrate tests passed."

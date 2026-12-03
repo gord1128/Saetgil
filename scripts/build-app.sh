@@ -143,6 +143,7 @@ DAEMON_WAS_RUNNING=0
 LAUNCHAGENT_LOADED=0
 WATCHDOG_LOADED=0
 LEGACY_INSTALL=0
+AGENTS_MIGRATED=0
 uid="$(id -u)"
 if [[ "$APP_PATH" == "$DEFAULT_APP_PATH" ]]; then
   LEGACY_INSTALL=1
@@ -187,7 +188,9 @@ restart_previous() {
   fi
 }
 
-# Puts the previous bundle back (if there was one) and restarts what was running.
+# Puts the previous bundle back (if there was one) and restarts what was running. A legacy-only
+# install has no previous bundle: put the migrated plists back on the legacy bundle instead, so a
+# failed install leaves the previous FreeDNS.app usable.
 roll_back() {
   rm -rf "$APP_PATH" || true
   if [[ -n "$BACKUP_PATH" ]]; then
@@ -197,21 +200,35 @@ roll_back() {
     fi
     BACKUP_PATH=""
     restart_previous
+  elif (( LEGACY_INSTALL && AGENTS_MIGRATED )); then
+    local restored
+    restored="$(restore_legacy_launch_agents "$HOME" "$APP_PATH" "$LEGACY_APP_PATH" 2>/dev/null || echo 0)"
+    echo "Restored $restored LaunchAgent plist(s) to $LEGACY_APP_PATH" >&2
+    reload_agent "$WATCHDOG_LABEL" "$WATCHDOG_LOADED" "$LEGACY_DAEMON_BIN"
+    reload_agent "$DAEMON_LABEL" "$LAUNCHAGENT_LOADED" "$LEGACY_DAEMON_BIN"
+    if (( APP_WAS_RUNNING )); then
+      echo "Relaunching $LEGACY_APP_PATH..."
+      open "$LEGACY_APP_PATH" || true
+    fi
   fi
   exit 1
 }
 
-# Reloads a loaded LaunchAgent whose plist now points at the new bundle, so launchd picks up the
-# migrated ProgramArguments instead of the legacy path that is about to be removed.
-reload_migrated_agent() {
-  local label="$1" loaded="$2" plist current
+# Reloads a loaded LaunchAgent whose plist points at `expected`, so launchd picks up a migrated
+# ProgramArguments. bootstrap can fail transiently right after bootout (exit 5/37), so retry like
+# DaemonClient.bootstrapWithRetry does.
+reload_agent() {
+  local label="$1" loaded="$2" expected="$3" plist current attempt
   (( loaded )) || return 0
   plist="$HOME/Library/LaunchAgents/$label.plist"
   [[ -e "$plist" ]] || return 0
   current="$(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null)" || return 0
-  [[ "$current" == "$DAEMON_BIN" ]] || return 0
+  [[ "$current" == "$expected" ]] || return 0
   launchctl bootout "gui/$uid/$label" >/dev/null 2>&1 || true
-  launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 || true
+  for attempt in $(seq 1 5); do
+    launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 && break
+    (( attempt == 5 )) || sleep 0.2
+  done
 }
 
 # Move the old bundle aside before swapping in the staged one, so a failed swap or a new daemon
@@ -233,9 +250,12 @@ echo "Built and signed: $APP_PATH"
 if (( LEGACY_INSTALL )); then
   echo "Migrating LaunchAgents from $LEGACY_APP_PATH..."
   MIGRATED_AGENTS="$(migrate_legacy_launch_agents "$HOME" "$APP_PATH")"
+  if (( MIGRATED_AGENTS > 0 )); then
+    AGENTS_MIGRATED=1
+  fi
   echo "Migrated $MIGRATED_AGENTS LaunchAgent plist(s)."
-  reload_migrated_agent "$WATCHDOG_LABEL" "$WATCHDOG_LOADED"
-  reload_migrated_agent "$DAEMON_LABEL" "$LAUNCHAGENT_LOADED"
+  reload_agent "$WATCHDOG_LABEL" "$WATCHDOG_LOADED" "$DAEMON_BIN"
+  reload_agent "$DAEMON_LABEL" "$LAUNCHAGENT_LOADED" "$DAEMON_BIN"
 fi
 
 # Only a LaunchAgent restart brings the daemon up before the app relaunch (an app-owned daemon
@@ -272,6 +292,10 @@ if (( LEGACY_INSTALL )) && [[ -e "$LEGACY_APP_PATH" ]]; then
   if pgrep -f "$LEGACY_DAEMON_BIN daemon" >/dev/null; then
     stop_daemon_at "$LEGACY_DAEMON_BIN" || true
   fi
+  # Point every installed native-messaging manifest at the new bundle before the old one goes,
+  # so the extension keeps reaching the daemon even when the app is not relaunched.
+  REPOINTED_MANIFESTS="$(repoint_native_messaging_manifests "$HOME" "$APP_PATH")"
+  echo "Repointed $REPOINTED_MANIFESTS native-messaging manifest(s)."
   echo "Removing the migrated $LEGACY_APP_PATH..."
   rm -rf "$LEGACY_APP_PATH" || echo "Warning: could not remove the migrated $LEGACY_APP_PATH" >&2
 fi
