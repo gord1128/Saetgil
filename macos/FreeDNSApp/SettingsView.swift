@@ -78,8 +78,6 @@ struct SettingsView: View {
     @State private var proxyURLDraft: String
     @State private var proxyUserDraft: String
     @State private var proxyPasswordDraft: String
-    @State private var splitSuffixesDraft: String
-    @State private var sinkholeIPsDraft: String
 
     init(tab: SettingsTab, model: SettingsModel, actions: SettingsActions) {
         self.tab = tab
@@ -88,8 +86,6 @@ struct SettingsView: View {
         _proxyURLDraft = State(initialValue: model.proxyURL)
         _proxyUserDraft = State(initialValue: model.proxyUser)
         _proxyPasswordDraft = State(initialValue: model.proxyPassword)
-        _splitSuffixesDraft = State(initialValue: model.splitSuffixes.joined(separator: ", "))
-        _sinkholeIPsDraft = State(initialValue: model.sinkholeIPs.joined(separator: ", "))
     }
 
     var body: some View {
@@ -114,10 +110,6 @@ struct SettingsView: View {
                 proxyUserDraft = new.proxyUser
                 proxyPasswordDraft = new.proxyPassword
             }
-            if !advancedDirty(against: old) {
-                splitSuffixesDraft = new.splitSuffixes.joined(separator: ", ")
-                sinkholeIPsDraft = new.sinkholeIPs.joined(separator: ", ")
-            }
         }
     }
 
@@ -125,17 +117,6 @@ struct SettingsView: View {
         proxyURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) != baseline.proxyURL
             || proxyUserDraft != baseline.proxyUser
             || proxyPasswordDraft != baseline.proxyPassword
-    }
-
-    private func advancedDirty(against baseline: SettingsModel) -> Bool {
-        guard case .success(let suffixes) = DomainSuffixes.normalize(splitSuffixesDraft) else {
-            return true
-        }
-        let ips = sinkholeIPsDraft
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        return suffixes != baseline.splitSuffixes || ips != baseline.sinkholeIPs
     }
 
     @ViewBuilder
@@ -326,45 +307,19 @@ struct SettingsView: View {
 
     private var advancedTab: some View {
         Form {
-            Section {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("제외된 도메인")
-                        Text("쉼표로 구분")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 12)
-                    TextField("", text: $splitSuffixesDraft, prompt: Text("쉼표로 구분"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .multilineTextAlignment(.leading)
-                        .frame(width: 190)
-                        .accessibilityLabel(Text("제외된 도메인"))
+            Section("제외된 도메인") {
+                StringListEditor(title: "제외된 도메인", items: model.splitSuffixes) { next in
+                    actions.applyAdvanced(next.joined(separator: ", "), model.sinkholeIPs.joined(separator: ", "))
                 }
-
-                HStack(spacing: 12) {
-                    Text("차단 IP")
-                    Spacer(minLength: 12)
-                    TextField("", text: $sinkholeIPsDraft, prompt: Text("쉼표로 구분"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .multilineTextAlignment(.leading)
-                        .frame(width: 190)
-                        .accessibilityLabel(Text("차단 IP"))
+            }
+            Section("차단 IP") {
+                StringListEditor(title: "차단 IP", items: model.sinkholeIPs) { next in
+                    actions.applyAdvanced(model.splitSuffixes.joined(separator: ", "), next.joined(separator: ", "))
                 }
-            } footer: {
-                HStack(spacing: 8) {
-                    Spacer()
-                    Button("적용") {
-                        actions.applyAdvanced(splitSuffixesDraft, sinkholeIPsDraft)
-                    }
-                }
-
                 if let feedback = model.advancedFeedback {
                     Text(feedback)
+                        .font(.caption)
                         .foregroundStyle(model.advancedFeedbackIsError ? Color.orange : Color.green)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -403,5 +358,85 @@ struct SettingsView: View {
             Text("\(value)건")
                 .foregroundStyle(.secondary)
         }
+    }
+}
+/// One editable list in the style of System Settings: a bordered table with + / − below it.
+/// Each change is saved right away through `save`; the rows always show what is saved.
+private struct StringListEditor: View {
+    let title: String
+    let items: [String]
+    let save: ([String]) -> Void
+
+    @State private var selection: String?
+    @State private var isAdding = false
+    @State private var draft = ""
+    @FocusState private var draftFocused: Bool
+
+    private static let rowHeight: CGFloat = 24
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            List(selection: $selection) {
+                ForEach(items, id: \.self) { item in
+                    Text(item).tag(item)
+                }
+                if isAdding {
+                    TextField(title, text: $draft)
+                        .labelsHidden()
+                        .focused($draftFocused)
+                        .onSubmit(commit)
+                        .onExitCommand(perform: cancel)
+                }
+            }
+            .listStyle(.bordered(alternatesRowBackgrounds: false))
+            .frame(height: CGFloat(max(items.count + (isAdding ? 1 : 0), 1)) * Self.rowHeight + 6)
+
+            HStack(spacing: 0) {
+                Button(action: startAdding) {
+                    Image(systemName: "plus").frame(width: 22, height: 20)
+                }
+                .accessibilityLabel(Text("\(title) 추가"))
+                Button(action: removeSelected) {
+                    Image(systemName: "minus").frame(width: 22, height: 20)
+                }
+                .disabled(selection == nil)
+                .accessibilityLabel(Text("\(title) 제거"))
+            }
+            .buttonStyle(.borderless)
+            .padding(.top, 4)
+        }
+        .onChange(of: items) { _, new in
+            if let selected = selection, !new.contains(selected) { selection = nil }
+        }
+        .onChange(of: draftFocused) { _, focused in
+            if !focused && isAdding { commit() }
+        }
+    }
+
+    private func startAdding() {
+        selection = nil
+        draft = ""
+        isAdding = true
+        DispatchQueue.main.async { draftFocused = true }
+    }
+
+    private func commit() {
+        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        isAdding = false
+        draft = ""
+        if !value.isEmpty, !items.contains(value) {
+            save(items + [value])
+        }
+    }
+
+    private func cancel() {
+        isAdding = false
+        draft = ""
+    }
+
+    private func removeSelected() {
+        guard let selected = selection else { return }
+        selection = nil
+        save(items.filter { $0 != selected })
     }
 }

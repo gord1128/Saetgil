@@ -64,7 +64,7 @@ let variants: [(name: String, view: SettingsView, size: CGSize, appearance: NSAp
     ("settings-connection-light.png", settingsView(.connection), CGSize(width: 480, height: 195), .aqua),
     ("settings-connection-dark.png", settingsView(.connection), CGSize(width: 480, height: 195), .darkAqua),
     ("settings-connection-proxy-light.png", settingsView(.connection, server: .proxy), CGSize(width: 480, height: 350), .aqua),
-    ("settings-advanced-light.png", settingsView(.advanced), CGSize(width: 480, height: 150), .aqua),
+    ("settings-advanced-light.png", settingsView(.advanced), CGSize(width: 480, height: 300), .aqua),
     ("settings-history-light.png", settingsView(.history), CGSize(width: 480, height: 210), .aqua),
     ("settings-general-error-light.png",
      settingsView(.general, errorMessage: "로그인 항목 설정에 실패했습니다"),
