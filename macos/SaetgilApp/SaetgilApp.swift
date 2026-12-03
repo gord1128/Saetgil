@@ -100,11 +100,12 @@ final class StatusMenu: NSObject {
         updateItem.isHidden = true
         menu.addItem(updateItem)
         let settings = command(String(localized: "설정…"), key: ",", #selector(openSettings))
-        #if compiler(>=6.4)
-        if #available(macOS 27.0, *) {
-            settings.preferredImageVisibility = .hidden  // macOS 27 adds a gear to Settings items
+        // macOS 27 adds a gear to Settings items. Set NSMenuItem.preferredImageVisibility (27.0+)
+        // through the runtime, so the line works even when built with an older SDK (CI runners).
+        let setVisibility = NSSelectorFromString("setPreferredImageVisibility:")
+        if settings.responds(to: setVisibility) {
+            settings.setValue(2, forKey: "preferredImageVisibility")  // NSMenuItemImageVisibilityHidden
         }
-        #endif
         menu.addItem(settings)
         menu.addItem(command(String(localized: "샛길 열기"), key: "", #selector(openMain)))
         menu.addItem(.separator())
@@ -197,7 +198,8 @@ private struct StatusMenuHeader: View {
         }
         .padding(.leading, 16)
         .padding(.trailing, 20)
-        .frame(width: Self.width, height: Self.height)
+        // Fill the menu's width: a fixed width centers the row when longer items (English) widen the menu.
+        .frame(minWidth: Self.width, maxWidth: .infinity, minHeight: Self.height, maxHeight: Self.height)
     }
 }
 
