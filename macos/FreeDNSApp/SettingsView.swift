@@ -311,11 +311,13 @@ struct SettingsView: View {
                 StringListEditor(title: "제외된 도메인", items: model.splitSuffixes) { next in
                     actions.applyAdvanced(next.joined(separator: ", "), model.sinkholeIPs.joined(separator: ", "))
                 }
+                .padding(-10)
             }
             Section("차단 IP") {
                 StringListEditor(title: "차단 IP", items: model.sinkholeIPs) { next in
                     actions.applyAdvanced(model.splitSuffixes.joined(separator: ", "), next.joined(separator: ", "))
                 }
+                .padding(-10)
                 if let feedback = model.advancedFeedback {
                     Text(feedback)
                         .font(.caption)
@@ -377,7 +379,7 @@ private struct StringListEditor: View {
     private var rowCount: Int { items.count + (isAdding ? 1 : 0) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
             if rowCount > 0 {
                 List(selection: $selection) {
                     ForEach(items, id: \.self) { item in
@@ -393,23 +395,29 @@ private struct StringListEditor: View {
                     }
                 }
                 .listStyle(.plain)
+                .alternatingRowBackgrounds()
                 .scrollContentBackground(.hidden)
                 .scrollDisabled(true)
                 .frame(height: CGFloat(rowCount) * Self.rowHeight)
+
+                Divider()
             }
 
             HStack(spacing: 0) {
                 Button(action: startAdding) {
-                    Image(systemName: "plus").frame(width: 22, height: 20)
+                    Image(systemName: "plus").frame(width: 24, height: 22)
                 }
                 .accessibilityLabel(Text("\(title) 추가"))
+                Divider().frame(height: 14)
                 Button(action: removeSelected) {
-                    Image(systemName: "minus").frame(width: 22, height: 20)
+                    Image(systemName: "minus").frame(width: 24, height: 22)
                 }
                 .disabled(selection == nil)
                 .accessibilityLabel(Text("\(title) 제거"))
             }
             .buttonStyle(.borderless)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
         }
         .onChange(of: items) { _, new in
             if let selected = selection, !new.contains(selected) { selection = nil }
