@@ -43,7 +43,11 @@ final class DaemonClient: ObservableObject {
     @Published var metrics = MetricsSnapshot()
     @Published var config = AppConfig()
     @Published var launchAtLogin: Bool = false
-    @Published var proxyTestResult: String? = nil
+    @Published var proxyTestResult: String? = nil {
+        didSet { proxyResultGeneration += 1 }
+    }
+    /// Bumped on every proxyTestResult write, so a delayed clear can tell whether it is still current.
+    private(set) var proxyResultGeneration = 0
     @Published var proxyTestSucceeded: Bool? = nil
     @Published var lastErrorMessage: String? = nil
     @Published var isTestingProxy: Bool = false

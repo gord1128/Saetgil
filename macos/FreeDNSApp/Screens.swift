@@ -110,8 +110,9 @@ struct SettingsScreen: View {
                     case .success:
                         client.proxyTestSucceeded = true
                         client.proxyTestResult = "저장됨"
+                        let shown = client.proxyResultGeneration
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                            if client.proxyTestResult == "저장됨" {
+                            if client.proxyResultGeneration == shown {
                                 client.proxyTestResult = nil
                                 client.proxyTestSucceeded = nil
                             }
