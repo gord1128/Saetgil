@@ -6,6 +6,8 @@ struct OnboardingModel {
     var defaultBrowserID: String?
     var selectedID: String?
     var status: ExtensionStatus
+    /// The folder the browser loads the unpacked extension from, shown when it needs a reload.
+    var extensionFolderPath: String? = nil
 }
 
 struct OnboardingActions {
@@ -90,12 +92,7 @@ struct OnboardingView: View {
                     hint
                         .padding(.top, 16)
                 case .reloadNeeded:
-                    Text("확장 관리 페이지에서 샛길의 새로고침 버튼을 누르세요.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity)
+                    reloadHint
                         .padding(.top, 16)
                 case .connected:
                     EmptyView()
@@ -117,6 +114,70 @@ struct OnboardingView: View {
                 .padding(.top, 25)
                 .padding(.trailing, 16)
         }
+    }
+
+    // MARK: - Reload
+
+    private var reloadHint: some View {
+        VStack(spacing: 12) {
+            Text("확장 관리 페이지에서 샛길의 새로고침 버튼을 누르세요.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+            if let path = model.extensionFolderPath {
+                folderRow(path)
+            }
+        }
+    }
+
+    /// The unpacked extension folder as a card row, like the browser row above it.
+    private func folderRow(_ path: String) -> some View {
+        let url = URL(fileURLWithPath: path)
+        return HStack(spacing: 12) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                .resizable()
+                .frame(width: 24, height: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(url.lastPathComponent)
+                    .font(.system(size: 13, weight: .semibold))
+                Text((url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: 8)
+            Button { actions.revealFolder() } label: {
+                Image(systemName: "folder")
+                    .frame(width: 18)
+            }
+            .help(String(localized: "Finder에서 보기"))
+            .accessibilityLabel(Text("Finder에서 보기"))
+            Button {
+                actions.copyFolderPath()
+                pathCopied = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                    pathCopied = false
+                }
+            } label: {
+                Image(systemName: pathCopied ? "checkmark" : "doc.on.doc")
+                    .frame(width: 18)
+            }
+            .help(pathCopied ? String(localized: "복사됨") : String(localized: "경로 복사"))
+            .accessibilityLabel(pathCopied ? Text("복사됨") : Text("경로 복사"))
+        }
+        .buttonStyle(.borderless)
+        .font(.system(size: 14))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .frame(minHeight: 50)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(Color.primary.opacity(0.05))
+        )
     }
 
     // MARK: - Help

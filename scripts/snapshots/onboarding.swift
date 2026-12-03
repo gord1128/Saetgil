@@ -8,7 +8,8 @@ func onboardingView(browsers: [ChromiumBrowser], defaultBrowserID: String?,
             browsers: browsers,
             defaultBrowserID: defaultBrowserID,
             selectedID: selectedID,
-            status: status
+            status: status,
+            extensionFolderPath: NSHomeDirectory() + "/Library/Application Support/Saetgil/Extension"
         ),
         actions: OnboardingActions(
             select: { _ in },

@@ -217,7 +217,8 @@ struct OnboardingScreen: View {
             browsers: client.installedBrowsers,
             defaultBrowserID: client.defaultBrowserBundleID,
             selectedID: selectedID,
-            status: client.extensionStatus
+            status: client.extensionStatus,
+            extensionFolderPath: client.resolvedExtensionFolderURL()?.path
         )
     }
 
