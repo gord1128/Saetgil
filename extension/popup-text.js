@@ -23,8 +23,10 @@ globalThis.SaetgilPopupText = (() => {
     return { tone: "ok", title: "샛길 연결됨", rows };
   }
 
-  function siteBlock(host, site) {
-    if (!host) return null;
+  // The site check only means something while the bypass is running; otherwise an unreachable
+  // daemon answers "no known failure" and the block would claim a site is fine.
+  function siteBlock(host, site, status) {
+    if (!host || connectionBlock(status).tone !== "ok") return null;
     const subtitle = `${host} · 서버 경유 필요`;
     if (site && site.ipBlock) {
       return { tone: "warn", title: "이 사이트: IP 차단", subtitle };

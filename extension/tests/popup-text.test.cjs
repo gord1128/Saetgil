@@ -67,7 +67,7 @@ test('a missing status reply is an error', () => {
 });
 
 test('an IP-blocked site warns with the host and server guidance', () => {
-  assert.deepEqual(plain(siteBlock('libgen.is', { ipBlock: true, geo451: false })), {
+  assert.deepEqual(plain(siteBlock('libgen.is', { ipBlock: true, geo451: false }, base)), {
     tone: 'warn',
     title: '이 사이트: IP 차단',
     subtitle: 'libgen.is · 서버 경유 필요',
@@ -75,7 +75,7 @@ test('an IP-blocked site warns with the host and server guidance', () => {
 });
 
 test('a 451 site warns with its own title and the same guidance', () => {
-  assert.deepEqual(plain(siteBlock('libgen.is', { ipBlock: false, geo451: true })), {
+  assert.deepEqual(plain(siteBlock('libgen.is', { ipBlock: false, geo451: true }, base)), {
     tone: 'warn',
     title: '이 사이트: 접속 제한(451)',
     subtitle: 'libgen.is · 서버 경유 필요',
@@ -83,7 +83,7 @@ test('a 451 site warns with its own title and the same guidance', () => {
 });
 
 test('a healthy site shows the host and no warning', () => {
-  assert.deepEqual(plain(siteBlock('example.com', { ipBlock: false, geo451: false })), {
+  assert.deepEqual(plain(siteBlock('example.com', { ipBlock: false, geo451: false }, base)), {
     tone: 'ok',
     title: '이 사이트: 정상',
     subtitle: 'example.com',
@@ -91,6 +91,14 @@ test('a healthy site shows the host and no warning', () => {
 });
 
 test('a tab without a site hides the site block', () => {
-  assert.equal(siteBlock('', { ipBlock: true, geo451: false }), null);
-  assert.equal(siteBlock(null, null), null);
+  assert.equal(siteBlock('', { ipBlock: true, geo451: false }, base), null);
+  assert.equal(siteBlock(null, null, base), null);
+});
+
+test('the site block hides whenever 샛길 itself is not working', () => {
+  const site = { ipBlock: false, geo451: false };
+  assert.equal(siteBlock('example.com', site, { ...base, active: false }), null);
+  assert.equal(siteBlock('example.com', site, { ...base, daemonReachable: false }), null);
+  assert.equal(siteBlock('example.com', site, { ...base, proxyConflict: true }), null);
+  assert.equal(siteBlock('example.com', site, undefined), null);
 });

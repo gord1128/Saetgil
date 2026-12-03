@@ -33,9 +33,9 @@ function renderStatus(st) {
   }
 }
 
-function renderSite(host, site) {
+function renderSite(host, site, status) {
   const el = document.getElementById("site-block");
-  const block = text.siteBlock(host, site);
+  const block = text.siteBlock(host, site, status);
   if (!block) {
     el.hidden = true;
     return;
@@ -71,9 +71,9 @@ function loadStatus(onLoaded) {
   });
 }
 
-function loadSiteStatus() {
-  renderSite(null, null);
-  if (!hasChrome || !chrome.tabs?.query) return;
+function loadSiteStatus(status) {
+  renderSite(null, null, status);
+  if (!hasChrome || !chrome.tabs?.query || text.connectionBlock(status).tone !== "ok") return;
 
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     void chrome.runtime.lastError;
@@ -90,7 +90,7 @@ function loadSiteStatus() {
     chrome.runtime.sendMessage({ type: "freedns_site_status", host: url.hostname }, (resp) => {
       void chrome.runtime.lastError;
       if (!resp) return;
-      renderSite(url.hostname, resp);
+      renderSite(url.hostname, resp, status);
     });
   });
 }
@@ -111,7 +111,7 @@ document.getElementById("sync-btn").addEventListener("click", () => {
   const btn = document.getElementById("sync-btn");
   if (!hasChrome) return;
   btn.disabled = true;
-  btn.textContent = "동기화 중...";
+  btn.textContent = "동기화 중…";
   showFeedback("", "");
 
   chrome.runtime.sendMessage({ type: "freedns_sync" }, () => {
@@ -119,6 +119,7 @@ document.getElementById("sync-btn").addEventListener("click", () => {
     btn.disabled = false;
     btn.textContent = "다시 동기화";
     loadStatus((st) => {
+      loadSiteStatus(st);
       if (!st) {
         showFeedback("상태를 확인하지 못했습니다", "warn");
       } else if (st.proxyConflict) {
@@ -133,4 +134,3 @@ document.getElementById("sync-btn").addEventListener("click", () => {
 });
 
 loadStatus(loadSiteStatus);
-if (!hasChrome) loadSiteStatus();
