@@ -45,7 +45,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
             return
         }
 
-        let view = MainWindowView(client: client)
+        let view = LegacyMainWindowView(client: client)
         let host = NSHostingController(rootView: view)
         host.safeAreaRegions = []
         let win = NSWindow(contentViewController: host)
@@ -56,7 +56,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.backgroundColor = .clear
         win.isOpaque = false
-        win.setContentSize(MainWindowView.windowSize)
+        win.setContentSize(LegacyMainWindowView.windowSize)
         win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self
