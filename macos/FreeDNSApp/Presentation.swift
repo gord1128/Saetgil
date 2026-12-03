@@ -1,0 +1,312 @@
+import Foundation
+
+// MARK: - Connection state
+
+enum ConnectionState: Equatable {
+    case connected
+    case connecting
+    case off
+    case extensionDisconnected
+    case error
+
+    /// Mirrors the daemon's reported state plus the app's local reachability knowledge.
+    static func from(reachable: Bool, initialCheckDone: Bool, reconnecting: Bool,
+                     desiredEnabled: Bool, enabled: Bool, extConnected: Bool) -> ConnectionState {
+        if !reachable {
+            return (!initialCheckDone || reconnecting) ? .connecting : .error
+        }
+        if desiredEnabled && !enabled {
+            return .connecting
+        }
+        if !enabled {
+            return .off
+        }
+        if !extConnected {
+            return .extensionDisconnected
+        }
+        return .connected
+    }
+
+    var menuLabel: String {
+        switch self {
+        case .connected: return "연결됨"
+        case .connecting: return "연결 중…"
+        case .off: return "연결 해제됨"
+        case .extensionDisconnected: return "브라우저 확장 연결 해제됨"
+        case .error: return "응답 없음"
+        }
+    }
+}
+
+// MARK: - Status lines
+
+struct StatusLines: Equatable {
+    let primary: String
+    let secondary: String
+
+    init(primary: String, secondary: String) {
+        self.primary = primary
+        self.secondary = secondary
+    }
+
+    init(_ state: ConnectionState) {
+        switch state {
+        case .connected:
+            primary = "연결됨"
+            secondary = "직접 우회"
+        case .connecting:
+            primary = "연결 중…"
+            secondary = ""
+        case .off:
+            primary = "끔"
+            secondary = "우회하지 않음"
+        case .extensionDisconnected:
+            primary = "연결됨"
+            secondary = "브라우저 확장 연결 해제됨"
+        case .error:
+            primary = "응답 없음"
+            secondary = "샛길을 다시 열어 주세요"
+        }
+    }
+}
+
+// MARK: - Server choice
+
+enum ServerChoice: String, CaseIterable, Equatable {
+    case off
+    case wireGuard
+    case proxy
+
+    init(config: AppConfig) {
+        if config.wireguard_exit_enabled {
+            self = .wireGuard
+        } else if config.external_proxy_enabled {
+            self = .proxy
+        } else {
+            self = .off
+        }
+    }
+
+    /// Expresses the choice through the config flags, turning off the other server kind.
+    func applied(to config: AppConfig) -> AppConfig {
+        var config = config
+        switch self {
+        case .off:
+            config.external_proxy_enabled = false
+            config.wireguard_exit_enabled = false
+        case .wireGuard:
+            config.external_proxy_enabled = false
+            config.wireguard_exit_enabled = true
+        case .proxy:
+            config.external_proxy_enabled = true
+            config.wireguard_exit_enabled = false
+        }
+        return config
+    }
+
+    var title: String {
+        switch self {
+        case .off: return "끔"
+        case .wireGuard: return "WireGuard"
+        case .proxy: return "프록시"
+        }
+    }
+
+    /// WireGuard wins when both flags are set; returns nil when there is nothing to fix.
+    static func normalized(_ config: AppConfig) -> AppConfig? {
+        guard config.external_proxy_enabled && config.wireguard_exit_enabled else { return nil }
+        var config = config
+        config.external_proxy_enabled = false
+        return config
+    }
+}
+
+// MARK: - WireGuard server label
+
+struct WireGuardServerLabel: Equatable {
+    let name: String
+    let countryCode: String?
+
+    private static let countryNames: [String: String] = [
+        "JP": "일본", "US": "미국", "NL": "네덜란드", "CH": "스위스", "DE": "독일",
+        "SG": "싱가포르", "GB": "영국", "CA": "캐나다", "FR": "프랑스", "RO": "루마니아",
+        "PL": "폴란드", "NO": "노르웨이", "MX": "멕시코", "SE": "스웨덴", "HK": "홍콩",
+        "TW": "대만", "AU": "호주",
+    ]
+
+    static func parse(_ conf: String) -> WireGuardServerLabel? {
+        var inPeer = false
+        var sawPeer = false
+        var name: String?
+        var endpoint: String?
+
+        for rawLine in conf.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                let section = String(line.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                inPeer = section == "Peer"
+                sawPeer = sawPeer || inPeer
+                continue
+            }
+            guard inPeer else { continue }
+
+            if line.hasPrefix("#") || line.hasPrefix(";") {
+                let body = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+                if name == nil, !body.isEmpty, !body.contains("=") {
+                    name = body
+                }
+                continue
+            }
+
+            if endpoint == nil, line.lowercased().hasPrefix("endpoint"),
+               let equals = line.firstIndex(of: "=") {
+                let value = String(line[line.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty {
+                    endpoint = value
+                }
+            }
+        }
+
+        guard sawPeer else { return nil }
+        var resolvedName = name
+        if resolvedName == nil, let endpoint {
+            resolvedName = host(fromEndpoint: endpoint)
+        }
+        guard let resolvedName, !resolvedName.isEmpty else { return nil }
+        return WireGuardServerLabel(name: resolvedName, countryCode: countryCode(for: resolvedName))
+    }
+
+    private static func host(fromEndpoint endpoint: String) -> String {
+        let token = endpoint.split(whereSeparator: { $0 == " " || $0 == "\t" }).first.map(String.init) ?? endpoint
+        if token.hasPrefix("[") {
+            if let close = token.firstIndex(of: "]") {
+                return String(token[token.index(after: token.startIndex)..<close])
+            }
+            return token
+        }
+        return String(token.split(separator: ":").first ?? Substring(token))
+    }
+
+    private static func countryCode(for name: String) -> String? {
+        let prefix = name.prefix { $0 != "-" && $0 != "#" }
+        guard prefix.count == 2, prefix.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
+        return String(prefix).uppercased()
+    }
+
+    var countryName: String? {
+        guard let countryCode else { return nil }
+        return Self.countryNames[countryCode]
+    }
+
+    var display: String {
+        if let countryName {
+            return "\(countryName) · \(name)"
+        }
+        return name
+    }
+}
+
+// MARK: - Server card
+
+struct ServerCardText: Equatable {
+    let title: String
+    let subtitle: String
+    let isWarning: Bool
+
+    init(title: String, subtitle: String, isWarning: Bool) {
+        self.title = title
+        self.subtitle = subtitle
+        self.isWarning = isWarning
+    }
+
+    init(choice: ServerChoice, wireGuard: WireGuardServerLabel?, hasWireGuardConfig: Bool,
+         wireGuardError: String, proxyURL: String) {
+        switch choice {
+        case .wireGuard:
+            if let wireGuard {
+                title = wireGuard.display
+                if !wireGuardError.isEmpty {
+                    subtitle = wireGuardError
+                    isWarning = true
+                } else if !hasWireGuardConfig {
+                    subtitle = "구성 파일 필요"
+                    isWarning = true
+                } else {
+                    subtitle = "WireGuard 서버"
+                    isWarning = false
+                }
+            } else {
+                title = "WireGuard"
+                subtitle = "구성 파일 필요"
+                isWarning = true
+            }
+        case .proxy:
+            let host = URL(string: proxyURL)?.host ?? proxyURL
+            if host.isEmpty {
+                title = "프록시"
+                subtitle = "서버 주소 필요"
+                isWarning = true
+            } else {
+                title = host
+                subtitle = "프록시 서버"
+                isWarning = false
+            }
+        case .off:
+            title = "서버 끔"
+            subtitle = "IP 차단 사이트는 열리지 않음"
+            isWarning = false
+        }
+    }
+}
+
+// MARK: - Menu bar glyph
+
+/// Raw value is the PDF resource name.
+enum MenuBarGlyph: String, Equatable {
+    case on
+    case connecting
+    case off
+
+    init(_ state: ConnectionState) {
+        switch state {
+        case .connected:
+            self = .on
+        case .connecting, .extensionDisconnected:
+            self = .connecting
+        case .off, .error:
+            self = .off
+        }
+    }
+}
+
+// MARK: - Routes
+
+enum AppRoute: Equatable {
+    case main
+    case settings
+
+    init?(url: URL) {
+        guard url.scheme?.lowercased() == "saetgil" else { return nil }
+        switch url.host?.lowercased() {
+        case "main": self = .main
+        case "settings": self = .settings
+        default: return nil
+        }
+    }
+}
+
+// MARK: - Recovery counters
+
+struct RecoveryCounts: Equatable {
+    let today: UInt64
+    let doh: UInt64
+    let local: UInt64
+    let server: UInt64
+
+    init(_ m: MetricsSnapshot) {
+        doh = m.doh_recover_ok
+        local = m.local_split_ok + m.http_https_upgrade
+        server = m.stage2_ok + m.http_451_ok
+        today = doh + local + server
+    }
+}

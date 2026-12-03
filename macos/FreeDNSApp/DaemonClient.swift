@@ -3,86 +3,6 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct AppConfig: Codable, Equatable {
-    var config_version: UInt32 = 1
-    var auto_recover: Bool = true
-    var external_proxy_enabled: Bool = false
-    var external_proxy_url: String = ""
-    var external_proxy_username: String = ""
-    var external_proxy_password: String = ""
-    var sinkhole_ips: [String] = []
-    var extra_split_suffixes: [String] = []
-    var onboarding_done: Bool = false
-    var wireguard_exit_enabled: Bool = false
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        config_version = try c.decodeIfPresent(UInt32.self, forKey: .config_version) ?? 1
-        auto_recover = try c.decodeIfPresent(Bool.self, forKey: .auto_recover) ?? true
-        external_proxy_enabled = try c.decodeIfPresent(Bool.self, forKey: .external_proxy_enabled) ?? false
-        external_proxy_url = try c.decodeIfPresent(String.self, forKey: .external_proxy_url) ?? ""
-        external_proxy_username = try c.decodeIfPresent(String.self, forKey: .external_proxy_username) ?? ""
-        external_proxy_password = try c.decodeIfPresent(String.self, forKey: .external_proxy_password) ?? ""
-        sinkhole_ips = try c.decodeIfPresent([String].self, forKey: .sinkhole_ips) ?? []
-        extra_split_suffixes = try c.decodeIfPresent([String].self, forKey: .extra_split_suffixes) ?? []
-        onboarding_done = try c.decodeIfPresent(Bool.self, forKey: .onboarding_done) ?? false
-        wireguard_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .wireguard_exit_enabled) ?? false
-    }
-}
-
-struct MetricsSnapshot: Codable, Equatable {
-    var proxy_total_conns: UInt64 = 0
-    var doh_queries: UInt64 = 0
-    var doh_recover_ok: UInt64 = 0
-    var doh_recover_fail: UInt64 = 0
-    var local_split_ok: UInt64 = 0
-    var local_split_fail: UInt64 = 0
-    var stage2_ok: UInt64 = 0
-    var stage2_fail: UInt64 = 0
-    var http_451_ok: UInt64 = 0
-    var http_451_fail: UInt64 = 0
-    var http_https_upgrade: UInt64 = 0
-    var econnrefused: UInt64 = 0
-    var tls_rst: UInt64 = 0
-    var exit_node_active_events: UInt64 = 0
-    var exit_unreachable: UInt64 = 0
-    var recovery_total_ms: UInt64 = 0
-    var exit_node_active: Bool = false
-    var ext_connected: Bool = false
-    var wg_exit_state: String = "off"
-    var wg_last_handshake_secs_ago: UInt64? = nil
-    var wg_exit_error: String = ""
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        proxy_total_conns = try c.decodeIfPresent(UInt64.self, forKey: .proxy_total_conns) ?? 0
-        doh_queries = try c.decodeIfPresent(UInt64.self, forKey: .doh_queries) ?? 0
-        doh_recover_ok = try c.decodeIfPresent(UInt64.self, forKey: .doh_recover_ok) ?? 0
-        doh_recover_fail = try c.decodeIfPresent(UInt64.self, forKey: .doh_recover_fail) ?? 0
-        local_split_ok = try c.decodeIfPresent(UInt64.self, forKey: .local_split_ok) ?? 0
-        local_split_fail = try c.decodeIfPresent(UInt64.self, forKey: .local_split_fail) ?? 0
-        stage2_ok = try c.decodeIfPresent(UInt64.self, forKey: .stage2_ok) ?? 0
-        stage2_fail = try c.decodeIfPresent(UInt64.self, forKey: .stage2_fail) ?? 0
-        http_451_ok = try c.decodeIfPresent(UInt64.self, forKey: .http_451_ok) ?? 0
-        http_451_fail = try c.decodeIfPresent(UInt64.self, forKey: .http_451_fail) ?? 0
-        http_https_upgrade = try c.decodeIfPresent(UInt64.self, forKey: .http_https_upgrade) ?? 0
-        econnrefused = try c.decodeIfPresent(UInt64.self, forKey: .econnrefused) ?? 0
-        tls_rst = try c.decodeIfPresent(UInt64.self, forKey: .tls_rst) ?? 0
-        exit_node_active_events = try c.decodeIfPresent(UInt64.self, forKey: .exit_node_active_events) ?? 0
-        exit_unreachable = try c.decodeIfPresent(UInt64.self, forKey: .exit_unreachable) ?? 0
-        recovery_total_ms = try c.decodeIfPresent(UInt64.self, forKey: .recovery_total_ms) ?? 0
-        exit_node_active = try c.decodeIfPresent(Bool.self, forKey: .exit_node_active) ?? false
-        ext_connected = try c.decodeIfPresent(Bool.self, forKey: .ext_connected) ?? false
-        wg_exit_state = try c.decodeIfPresent(String.self, forKey: .wg_exit_state) ?? "off"
-        wg_last_handshake_secs_ago = try c.decodeIfPresent(UInt64.self, forKey: .wg_last_handshake_secs_ago)
-        wg_exit_error = try c.decodeIfPresent(String.self, forKey: .wg_exit_error) ?? ""
-    }
-}
-
 struct IpcRequest: Encodable {
     let cmd: String
     var config: AppConfig? = nil
@@ -97,33 +17,6 @@ struct IpcResponse: Decodable {
     let config: AppConfig?
     let message: String?
     let error: String?
-}
-
-enum EffectiveConnectionState {
-    case connected
-    case connecting
-    case off
-    case extensionDisconnected
-    case error
-
-    var label: String {
-        switch self {
-        case .connected: return "연결됨"
-        case .connecting: return "연결 중..."
-        case .off: return "연결 안 됨"
-        case .extensionDisconnected: return "확장 대기"
-        case .error: return "연결 오류"
-        }
-    }
-
-    var dotColor: Color {
-        switch self {
-        case .connected: return FreeDNSTheme.statusGreen
-        case .connecting, .extensionDisconnected: return FreeDNSTheme.statusAmber
-        case .off: return FreeDNSTheme.textSecondary
-        case .error: return FreeDNSTheme.statusRed
-        }
-    }
 }
 
 struct DaemonMessageError: Error {
@@ -373,28 +266,19 @@ final class DaemonClient: ObservableObject {
         timer = t
     }
 
-    var effectiveState: EffectiveConnectionState {
-        if !reachable {
-            if !hasCompletedInitialCheck || isReconnecting {
-                return .connecting
-            }
-            return .error
-        }
-        if desiredEnabled && !enabled {
-            return .connecting
-        }
-        if !enabled {
-            return .off
-        }
-        if !metrics.ext_connected {
-            return .extensionDisconnected
-        }
-        return .connected
+    var effectiveState: ConnectionState {
+        ConnectionState.from(
+            reachable: reachable,
+            initialCheckDone: hasCompletedInitialCheck,
+            reconnecting: isReconnecting,
+            desiredEnabled: desiredEnabled,
+            enabled: enabled,
+            extConnected: metrics.ext_connected
+        )
     }
 
     var todayRecoveryCount: UInt64 {
-        metrics.doh_recover_ok + metrics.local_split_ok + metrics.http_https_upgrade + metrics.stage2_ok
-            + metrics.http_451_ok
+        RecoveryCounts(metrics).today
     }
 
     static func localizeDaemonError(_ raw: String) -> String {

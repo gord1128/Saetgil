@@ -21,6 +21,13 @@ testDomainSuffixes()
 testIPAddressValidation()
 testSupportedBrowserChooser()
 testNativeMessagingManifestPath()
+testStatusLines()
+testMenuBarGlyph()
+testServerChoice()
+testWireGuardServerLabel()
+testServerCardText()
+testAppRoute()
+testRecoveryCounts()
 
 if failures > 0 {
     print("\(failures) of \(checks) checks failed")

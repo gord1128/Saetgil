@@ -8,6 +8,28 @@ enum GlassTier {
     case inset
 }
 
+/// Legacy presentation for the pre-redesign views; removed with them in Task 9.
+extension ConnectionState {
+    var label: String {
+        switch self {
+        case .connected: return "연결됨"
+        case .connecting: return "연결 중..."
+        case .off: return "연결 안 됨"
+        case .extensionDisconnected: return "확장 대기"
+        case .error: return "연결 오류"
+        }
+    }
+
+    var dotColor: Color {
+        switch self {
+        case .connected: return FreeDNSTheme.statusGreen
+        case .connecting, .extensionDisconnected: return FreeDNSTheme.statusAmber
+        case .off: return FreeDNSTheme.textSecondary
+        case .error: return FreeDNSTheme.statusRed
+        }
+    }
+}
+
 enum FreeDNSTheme {
     static func adaptive(light: NSColor, dark: NSColor) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in

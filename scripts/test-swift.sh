@@ -9,6 +9,8 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 swiftc \
   "$ROOT_DIR/macos/FreeDNSApp/AdvancedNetworkInput.swift" \
   "$ROOT_DIR/macos/FreeDNSApp/SupportedBrowsers.swift" \
+  "$ROOT_DIR/macos/FreeDNSApp/Models.swift" \
+  "$ROOT_DIR/macos/FreeDNSApp/Presentation.swift" \
   "$ROOT_DIR"/macos/Tests/*.swift \
   -o "$TMP_DIR/freedns-swift-tests"
 

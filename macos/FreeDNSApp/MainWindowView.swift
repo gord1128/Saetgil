@@ -160,7 +160,7 @@ struct MainWindowView: View {
         .foregroundStyle(FreeDNSTheme.textPrimary)
     }
 
-    private func bottomGlassCapsule(state: EffectiveConnectionState) -> some View {
+    private func bottomGlassCapsule(state: ConnectionState) -> some View {
         HStack(spacing: 12) {
             if !client.reachable {
                 Button {
@@ -905,7 +905,7 @@ private struct RefractedGlassArt {
 }
 
 private struct ConnectionLensButton: View {
-    let state: EffectiveConnectionState
+    let state: ConnectionState
     let isOn: Bool
     let reachable: Bool
     let isReconnecting: Bool

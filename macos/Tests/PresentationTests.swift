@@ -1,0 +1,87 @@
+import Foundation
+
+func testStatusLines() {
+    checkEqual(StatusLines(.connected), StatusLines(primary: "연결됨", secondary: "직접 우회"), "connected")
+    checkEqual(StatusLines(.connecting), StatusLines(primary: "연결 중…", secondary: ""), "connecting")
+    checkEqual(StatusLines(.off), StatusLines(primary: "끔", secondary: "우회하지 않음"), "off")
+    checkEqual(StatusLines(.extensionDisconnected), StatusLines(primary: "연결됨", secondary: "브라우저 확장 연결 해제됨"), "ext")
+    checkEqual(StatusLines(.error), StatusLines(primary: "응답 없음", secondary: "샛길을 다시 열어 주세요"), "error")
+    checkEqual(ConnectionState.error.menuLabel, "응답 없음", "menu error")
+    checkEqual(ConnectionState.off.menuLabel, "연결 해제됨", "menu off")
+    checkEqual(ConnectionState.from(reachable: false, initialCheckDone: true, reconnecting: false,
+        desiredEnabled: true, enabled: true, extConnected: true), .error, "unreachable never reads connected")
+}
+
+func testMenuBarGlyph() {
+    checkEqual(MenuBarGlyph(.connected), .on, "on")
+    checkEqual(MenuBarGlyph(.connecting), .connecting, "connecting")
+    checkEqual(MenuBarGlyph(.extensionDisconnected), .connecting, "ext waits")
+    checkEqual(MenuBarGlyph(.off), .off, "off")
+    checkEqual(MenuBarGlyph(.error), .off, "error")
+}
+
+func testServerChoice() {
+    var both = AppConfig(); both.external_proxy_enabled = true; both.wireguard_exit_enabled = true
+    checkEqual(ServerChoice(config: both), .wireGuard, "WireGuard wins")
+    let fixed = ServerChoice.normalized(both)
+    checkEqual(fixed?.wireguard_exit_enabled, true, "normalize keeps wg")
+    checkEqual(fixed?.external_proxy_enabled, false, "normalize drops proxy")
+    checkEqual(ServerChoice.normalized(AppConfig()) == nil, true, "nothing to fix")
+    let proxy = ServerChoice.proxy.applied(to: both)
+    checkEqual([proxy.external_proxy_enabled, proxy.wireguard_exit_enabled], [true, false], "proxy")
+    let off = ServerChoice.off.applied(to: both)
+    checkEqual([off.external_proxy_enabled, off.wireguard_exit_enabled], [false, false], "off")
+    checkEqual(ServerChoice.allCases.map(\.title), ["끔", "WireGuard", "프록시"], "titles")
+}
+
+func testWireGuardServerLabel() {
+    let proton = """
+    [Interface]
+    # Bouncing = 2
+    PrivateKey = x
+    [Peer]
+    # JP-FREE#32
+    PublicKey = y
+    Endpoint = 149.88.103.163:51820
+    # Uncomment the following line (delete the # symbol) to connect to Proton VPN using IPv6.
+    # Endpoint = [2a02:6ea0:d33b:6280::10]:51820
+    """
+    let label = WireGuardServerLabel.parse(proton)
+    checkEqual(label?.name, "JP-FREE#32", "first peer comment")
+    checkEqual(label?.countryCode, "JP", "country code")
+    checkEqual(label?.display, "일본 · JP-FREE#32", "display")
+    let bare = WireGuardServerLabel.parse("[Peer]\nEndpoint = vpn.example.com:51820\n")
+    checkEqual(bare?.name, "vpn.example.com", "endpoint host fallback")
+    checkEqual(bare?.display, "vpn.example.com", "no country")
+    checkEqual(WireGuardServerLabel.parse("[Interface]\nPrivateKey = x\n") == nil, true, "no peer")
+}
+
+func testServerCardText() {
+    let jp = WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "WireGuard 서버", isWarning: false), "wg")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "WireGuard", subtitle: "구성 파일 필요", isWarning: true), "wg missing")
+    checkEqual(ServerCardText(choice: .wireGuard, wireGuard: jp, hasWireGuardConfig: true, wireGuardError: "핸드셰이크 실패", proxyURL: ""),
+               ServerCardText(title: "일본 · JP-FREE#32", subtitle: "핸드셰이크 실패", isWarning: true), "wg error")
+    checkEqual(ServerCardText(choice: .proxy, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "https://p.example.net:8443"),
+               ServerCardText(title: "p.example.net", subtitle: "프록시 서버", isWarning: false), "proxy")
+    checkEqual(ServerCardText(choice: .proxy, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "프록시", subtitle: "서버 주소 필요", isWarning: true), "proxy empty")
+    checkEqual(ServerCardText(choice: .off, wireGuard: jp, hasWireGuardConfig: true, wireGuardError: "", proxyURL: ""),
+               ServerCardText(title: "서버 끔", subtitle: "IP 차단 사이트는 열리지 않음", isWarning: false), "off")
+}
+
+func testAppRoute() {
+    checkEqual(AppRoute(url: URL(string: "saetgil://main")!), .main, "main")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings")!), .settings, "settings")
+    checkEqual(AppRoute(url: URL(string: "saetgil://quit")!) == nil, true, "unknown host")
+    checkEqual(AppRoute(url: URL(string: "https://settings")!) == nil, true, "other scheme")
+}
+
+func testRecoveryCounts() {
+    var m = MetricsSnapshot()
+    m.doh_recover_ok = 3; m.local_split_ok = 5; m.http_https_upgrade = 1; m.stage2_ok = 2; m.http_451_ok = 1
+    let c = RecoveryCounts(m)
+    checkEqual([c.today, c.doh, c.local, c.server], [12, 3, 6, 3], "today = sum, local = split+upgrade, server = stage2+451")
+}
