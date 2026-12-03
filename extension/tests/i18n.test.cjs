@@ -65,7 +65,7 @@ test('manifest, popup, and background reference only existing keys and contain n
   const manifestRaw = fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8');
   const manifest = JSON.parse(manifestRaw);
 
-  assert.equal(manifest.default_locale, 'ko');
+  assert.equal(manifest.default_locale, 'en');
   assert.equal(hangulRe.test(manifestRaw), false, 'manifest.json must not contain Hangul');
 
   const referenced = new Set();

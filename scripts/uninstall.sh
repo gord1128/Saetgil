@@ -57,6 +57,15 @@ run() {
   fi
 }
 
+# Escapes BRE/ERE regex metacharacters for pgrep/pkill -f patterns.
+regex_escape() {
+  printf '%s' "$1" | sed -e 's/[][\.*^$+(){}|?]/\\&/g'
+}
+
+proc_prefix_pattern() {
+  printf '^%s( |$)' "$(regex_escape "$1")"
+}
+
 # Waits up to 5s for no process to match `pgrep <args>`; returns 1 if one is still running.
 wait_gone() {
   for _ in $(seq 1 50); do
@@ -97,9 +106,9 @@ done
 # telling a stopped app to quit can launch it first. Legacy FreeDNS processes are stopped too.
 NEW_APP_RUNNING=0
 OLD_APP_RUNNING=0
-pgrep -fx "$APP_BIN" >/dev/null && NEW_APP_RUNNING=1
-pgrep -fx "$PRE_V1_APP_BIN" >/dev/null && OLD_APP_RUNNING=1
-if [[ "$LEGACY_APP_PATH" != "$APP_PATH" ]] && pgrep -fx "$LEGACY_APP_BIN" >/dev/null; then
+pgrep -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null && NEW_APP_RUNNING=1
+pgrep -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null && OLD_APP_RUNNING=1
+if [[ "$LEGACY_APP_PATH" != "$APP_PATH" ]] && pgrep -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
   OLD_APP_RUNNING=1
 fi
 if (( NEW_APP_RUNNING || OLD_APP_RUNNING )); then
@@ -111,9 +120,10 @@ if (( NEW_APP_RUNNING || OLD_APP_RUNNING )); then
     (( NEW_APP_RUNNING )) && osascript -e 'tell application id "dev.hyeonm9.saetgil" to quit' >/dev/null 2>&1 || true
     (( OLD_APP_RUNNING )) && osascript -e 'tell application id "dev.hyeonm9.freedns" to quit' >/dev/null 2>&1 || true
     for bin in "${APP_BINS[@]}"; do
-      if ! wait_gone -fx "$bin"; then
-        pkill -TERM -fx "$bin" || true
-        wait_gone -fx "$bin" || true
+      app_pat="$(proc_prefix_pattern "$bin")"
+      if ! wait_gone -f "$app_pat"; then
+        pkill -TERM -f "$app_pat" || true
+        wait_gone -f "$app_pat" || true
       fi
     done
   fi
@@ -153,14 +163,15 @@ done
 for bin in "${DAEMON_BINS[@]}"; do
   [[ -x "$bin" ]] || continue
   echo "Stopping daemon processes ($bin)..."
+  daemon_pat="$(proc_prefix_pattern "$bin")"
   if (( DRY_RUN )); then
     printf '+ %s\n' "\"$bin\" ctl quit"
-    printf '+ %s\n' "pkill -TERM -f '^$bin( |$)'"
+    printf '+ %s\n' "pkill -TERM -f '$daemon_pat'"
   else
     "$bin" ctl quit >/dev/null 2>&1 || true
-    if pgrep -f "^$bin( |$)" >/dev/null; then
-      pkill -TERM -f "^$bin( |$)" || true
-      wait_gone -f "^$bin( |$)" || true
+    if pgrep -f "$daemon_pat" >/dev/null; then
+      pkill -TERM -f "$daemon_pat" || true
+      wait_gone -f "$daemon_pat" || true
     fi
   fi
 done

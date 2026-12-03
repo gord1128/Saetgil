@@ -10,6 +10,11 @@ jobs:
   test:
     runs-on: macos-latest
     steps:
+      - name: Select newest Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+          xcrun --show-sdk-version
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
@@ -37,5 +42,7 @@ jobs:
         run: |
           cargo build --locked -p saetgil-core -p saetgil-bench
           SAETGIL_BENCH_BIN="$PWD/target/debug/saetgild" ./target/debug/saetgil-bench --t2
+      - name: Build and sign app bundle
+        run: bash scripts/build-app.sh --no-install
       - name: Check diff whitespace
         run: git diff --check

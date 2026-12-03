@@ -474,7 +474,7 @@ async fn handle_ipc_line(
                     let wg_enabled = app_config_now.read().unwrap().wireguard_exit_enabled;
                     let mut r = simple_resp(cur_st, true, None);
                     if let Err(err) = wg_exit.sync(wg_enabled) {
-                        r.message = Some(format!("설정은 저장했지만 WireGuard 서버를 시작하지 못했습니다: {err}"));
+                        r.message = Some(format!("settings saved, but failed to start WireGuard exit: {err}"));
                     }
                     r.config = Some(saved_cfg);
                     r
@@ -537,7 +537,7 @@ async fn handle_ipc_line(
                             st,
                             false,
                             Some(format!(
-                                "프록시는 켜졌지만 설정 저장에 실패했습니다 (재시작 후 꺼질 수 있음): {e}"
+                                "proxy enabled, but failed to save settings (may turn off after restart): {e}"
                             )),
                         )
                     } else {
@@ -557,7 +557,7 @@ async fn handle_ipc_line(
                         st,
                         false,
                         Some(format!(
-                            "프록시는 꺼졌지만 설정 저장에 실패했습니다 (재시작 후 다시 켜질 수 있음): {e}"
+                            "proxy disabled, but failed to save settings (may turn back on after restart): {e}"
                         )),
                     ),
                     false,

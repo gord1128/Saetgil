@@ -130,8 +130,11 @@ printf 'dev.hyeonm9.freedns.daemon\n' > "$STUB_STATE_DIR/loaded.txt"
 SRC1="$ROOT/src1/Saetgil.app"
 make_bundle "$SRC1" "1.0.0" "ext-v1" 0
 
+CASE1_OUT="$ROOT/case1.out"
 HOME="$H1" APP_PATH="$APPS1/Saetgil.app" SAETGIL_INSTALL_FULL=1 \
-  bash "$SRC1/Contents/Resources/install-app.sh" --relaunch "$SRC1"
+  bash "$SRC1/Contents/Resources/install-app.sh" --relaunch "$SRC1" > "$CASE1_OUT"
+
+grep -Fq "[6/6] Stopping the running Saetgil/FreeDNS and installing..." "$CASE1_OUT" || fail "case 1 expected FreeDNS banner"
 
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS1/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 1 version mismatch"
 [[ -L "$H1/Library/Application Support/FreeDNS" ]] || fail "case 1 FreeDNS symlink missing"
@@ -145,8 +148,14 @@ SRC2="$ROOT/src2/Saetgil.app"
 make_bundle "$SRC2" "1.1.0" "ext-v2" 0
 : > "$STUB_STATE_DIR/open.log"
 
+CASE2_OUT="$ROOT/case2.out"
 HOME="$H1" SAETGIL_INSTALL_FULL=1 \
-  bash "$SRC2/Contents/Resources/install-app.sh" --dest "$APPS1/Saetgil.app" --relaunch "$SRC2"
+  bash "$SRC2/Contents/Resources/install-app.sh" --dest "$APPS1/Saetgil.app" --relaunch "$SRC2" > "$CASE2_OUT"
+
+grep -Fq "[6/6] Stopping the running Saetgil and installing..." "$CASE2_OUT" || fail "case 2 expected Saetgil-only banner"
+if grep -Fq "FreeDNS" "$CASE2_OUT"; then
+  fail "case 2 unexpectedly mentioned FreeDNS"
+fi
 
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS1/Saetgil.app/Contents/Info.plist")" == "1.1.0" ]] || fail "case 2 upgrade version mismatch"
 [[ "$(cat "$H1/Library/Application Support/Saetgil/Extension/popup.js")" == "ext-v2" ]] || fail "case 2 Extension not updated"
@@ -208,5 +217,94 @@ HOME="$H4" APP_PATH="$APPS4/Saetgil.app" bash "$INSTALL_SCRIPT" "$SRC2"
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS4/Saetgil.app/Contents/Info.plist")" == "1.1.0" ]] || fail "case 4 bundle missing"
 [[ ! -e "$H4/Library" ]] || fail "case 4 touched HOME/Library"
 [[ ! -s "$STUB_STATE_DIR/launchctl.log" ]] || fail "case 4 called launchctl"
+
+# ---- Case 5: Failure after the app was stopped (app relaunched) ----
+H5="$ROOT/home5"
+APPS5="$ROOT/apps5"
+STUB_BIN_5="$ROOT/bin5"
+mkdir -p "$H5/Library/Application Support/Saetgil" "$APPS5" "$STUB_BIN_5"
+make_bundle "$APPS5/Saetgil.app" "1.0.0" "ext-v1" 0
+SRC5="$ROOT/src5/Saetgil.app"
+make_bundle "$SRC5" "2.0.0" "ext-v2" 0
+
+cat > "$STUB_BIN_5/osascript" <<EOF
+#!/usr/bin/env bash
+touch "$STUB_STATE_DIR/case5_app_stopped"
+exit 0
+EOF
+cat > "$STUB_BIN_5/pgrep" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" != "-f" ]]; then
+  exit 1
+fi
+pat="\${2:-}"
+if [[ "\$pat" == ^*/Contents/MacOS/Saetgil'( |$)' ]]; then
+  if [[ ! -f "$STUB_STATE_DIR/case5_app_stopped" ]]; then
+    echo "11111"
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "\$pat" == ^*/Contents/MacOS/saetgild' daemon( |$)' ]]; then
+  echo "22222"
+  exit 0
+fi
+exit 1
+EOF
+cat > "$STUB_BIN_5/pkill" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$STUB_BIN_5/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$STUB_BIN_5"/*
+: > "$STUB_STATE_DIR/open.log"
+
+if PATH="$STUB_BIN_5:$PATH" HOME="$H5" APP_PATH="$APPS5/Saetgil.app" SAETGIL_INSTALL_FULL=1 \
+  bash "$SRC5/Contents/Resources/install-app.sh" "$SRC5" >/dev/null 2>&1; then
+  fail "case 5 expected install to fail when daemon did not stop"
+fi
+[[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS5/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 5 bundle lost or overwritten"
+grep -Fxq "$APPS5/Saetgil.app" "$STUB_STATE_DIR/open.log" || fail "case 5 did not relaunch stopped app"
+
+# ---- Case 6: Failure of backup mv (nothing lost, app relaunched) ----
+H6="$ROOT/home6"
+APPS6="$ROOT/apps6"
+STUB_BIN_6="$ROOT/bin6"
+mkdir -p "$H6/Library/Application Support/Saetgil" "$APPS6" "$STUB_BIN_6"
+make_bundle "$APPS6/Saetgil.app" "1.0.0" "ext-v1" 0
+SRC6="$ROOT/src6/Saetgil.app"
+make_bundle "$SRC6" "2.0.0" "ext-v2" 0
+
+cat > "$STUB_BIN_6/osascript" <<EOF
+#!/usr/bin/env bash
+touch "$STUB_STATE_DIR/case6_app_stopped"
+exit 0
+EOF
+cat > "$STUB_BIN_6/pgrep" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "-f" && "\${2:-}" == ^*/Contents/MacOS/Saetgil'( |$)' ]]; then
+  if [[ ! -f "$STUB_STATE_DIR/case6_app_stopped" ]]; then
+    echo "33333"
+    exit 0
+  fi
+fi
+exit 1
+EOF
+cat > "$STUB_BIN_6/mv" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$STUB_BIN_6"/*
+: > "$STUB_STATE_DIR/open.log"
+
+if PATH="$STUB_BIN_6:$PATH" HOME="$H6" APP_PATH="$APPS6/Saetgil.app" SAETGIL_INSTALL_FULL=1 \
+  bash "$SRC6/Contents/Resources/install-app.sh" "$SRC6" >/dev/null 2>&1; then
+  fail "case 6 expected install to fail on backup mv"
+fi
+[[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS6/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 6 original bundle lost"
+grep -Fxq "$APPS6/Saetgil.app" "$STUB_STATE_DIR/open.log" || fail "case 6 did not relaunch stopped app"
 
 echo "All install-app tests passed."

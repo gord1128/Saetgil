@@ -1,0 +1,2 @@
+/* Keep a Korean Localizable.strings table so ko.lproj uses Korean source keys instead of falling back to CFBundleDevelopmentRegion (en). */
+"%lld건" = "%lld건";

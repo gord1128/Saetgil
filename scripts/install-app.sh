@@ -66,29 +66,39 @@ STAGE_ROOT="$DEST_PARENT/.saetgil-install-staging.$$"
 STAGE_PATH="$STAGE_ROOT/$(basename "$APP_PATH")"
 BACKUP_ROOT="$DEST_PARENT/.saetgil-backup.$$"
 BACKUP_PATH=""
-EXT_BACKUP_ROOT="$DEST_PARENT/.saetgil-ext-backup.$$"
+EXT_DST="$HOME/Library/Application Support/Saetgil/Extension"
+EXT_BACKUP_ROOT="$(dirname "$EXT_DST")/.saetgil-ext-backup.$$"
 EXT_BACKUP_PATH=""
 EXT_CREATED=0
 MIGRATION_STATE=""
 
-cleanup() {
-  rm -rf "$STAGE_ROOT"
-  # Interrupted mid-swap: never leave the destination empty when the old bundle still exists.
-  if [[ -n "$BACKUP_PATH" && -e "$BACKUP_PATH" && ! -e "$APP_PATH" ]]; then
-    mv "$BACKUP_PATH" "$APP_PATH" || echo "Restore failed: the previous bundle is at $BACKUP_PATH" >&2
-  fi
-  if [[ -n "$MIGRATION_STATE" ]]; then
-    cleanup_migration_state "$MIGRATION_STATE" || true
-  fi
-  if [[ -e "$APP_PATH" ]]; then
-    rm -rf "$BACKUP_ROOT" "$EXT_BACKUP_ROOT" || true
-  fi
-}
-trap cleanup EXIT
+INSTALL_COMMITTED=0
+STATE_MUTATED=0
+ROLLBACK_RUNNING=0
+APP_BACKED_UP=0
+APP_SWAPPED=0
 
-rm -rf "$STAGE_ROOT"
-mkdir -p "$STAGE_ROOT"
-ditto "$SRC_BUNDLE" "$STAGE_PATH"
+APP_WAS_RUNNING=0
+DAEMON_WAS_RUNNING=0
+LAUNCHAGENT_LOADED=0
+WATCHDOG_LOADED=0
+uid="$(id -u)"
+
+APP_BIN="$APP_PATH/Contents/MacOS/Saetgil"
+DAEMON_BIN="$APP_PATH/Contents/MacOS/saetgild"
+PRE_V1_APP_BIN="$APP_PATH/Contents/MacOS/FreeDNS"
+PRE_V1_DAEMON_BIN="$APP_PATH/Contents/MacOS/freednsd"
+LEGACY_APP_BIN="$LEGACY_APP_PATH/Contents/MacOS/FreeDNS"
+LEGACY_DAEMON_BIN="$LEGACY_APP_PATH/Contents/MacOS/freednsd"
+
+# Escapes ERE metacharacters so pgrep/pkill -f matches an exact executable path prefix.
+regex_escape() {
+  printf '%s' "$1" | sed -e 's/[][\.*^$+(){}|?]/\\&/g'
+}
+
+proc_prefix_pattern() {
+  printf '^%s( |$)' "$(regex_escape "$1")"
+}
 
 # Waits up to 5s for no process to match `pgrep <args>`; returns 1 if one is still running.
 wait_gone() {
@@ -99,20 +109,15 @@ wait_gone() {
   return 1
 }
 
-APP_BIN="$APP_PATH/Contents/MacOS/Saetgil"
-DAEMON_BIN="$APP_PATH/Contents/MacOS/saetgild"
-PRE_V1_APP_BIN="$APP_PATH/Contents/MacOS/FreeDNS"
-PRE_V1_DAEMON_BIN="$APP_PATH/Contents/MacOS/freednsd"
-LEGACY_APP_BIN="$LEGACY_APP_PATH/Contents/MacOS/FreeDNS"
-LEGACY_DAEMON_BIN="$LEGACY_APP_PATH/Contents/MacOS/freednsd"
-
 # Stops the menu bar app behind the given executable; returns 1 if it is still running.
 stop_app_at() {
   local app_bin="$1" bundle_id="${2:-dev.hyeonm9.saetgil}"
+  local pat
+  pat="$(proc_prefix_pattern "$app_bin")"
   osascript -e "tell application id \"$bundle_id\" to quit" >/dev/null 2>&1 || true
-  if ! wait_gone -fx "$app_bin"; then
-    pkill -TERM -fx "$app_bin" || true
-    wait_gone -fx "$app_bin" || return 1
+  if ! wait_gone -f "$pat"; then
+    pkill -TERM -f "$pat" || true
+    wait_gone -f "$pat" || return 1
   fi
   return 0
 }
@@ -120,82 +125,41 @@ stop_app_at() {
 # Stops the daemon behind the given executable; returns 1 if it is still running.
 stop_daemon_at() {
   local daemon_bin="$1"
+  local pat
+  pat="$(proc_prefix_pattern "$daemon_bin daemon")"
   # Both a clean quit and SIGTERM exit 0, so a LaunchAgent (SuccessfulExit=false) stays stopped
   # until a kickstart restarts it.
   "$daemon_bin" ctl quit >/dev/null 2>&1 || true
-  if ! wait_gone -f "$daemon_bin daemon"; then
-    pkill -TERM -f "$daemon_bin daemon" || true
-    wait_gone -f "$daemon_bin daemon" || return 1
+  if ! wait_gone -f "$pat"; then
+    pkill -TERM -f "$pat" || true
+    wait_gone -f "$pat" || return 1
   fi
   return 0
 }
 
 stop_daemon() { stop_daemon_at "$DAEMON_BIN"; }
 
-APP_WAS_RUNNING=0
-DAEMON_WAS_RUNNING=0
-LAUNCHAGENT_LOADED=0
-WATCHDOG_LOADED=0
-uid="$(id -u)"
-
-if (( LIVE_INSTALL )); then
-  # Installing over the live app: stop the old app and daemon so nothing keeps running the
-  # replaced binaries (the daemon refuses native hosts whose code no longer matches). Both
-  # pre-1.0 Saetgil.app (FreeDNS/freednsd) and legacy FreeDNS.app are handled.
-  echo "[6/6] Stopping the running Saetgil/FreeDNS and installing..."
-  launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && LAUNCHAGENT_LOADED=1 || true
-  launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1 && WATCHDOG_LOADED=1 || true
-  if pgrep -fx "$APP_BIN" >/dev/null; then
-    APP_WAS_RUNNING=1
-    stop_app_at "$APP_BIN" "dev.hyeonm9.saetgil" || { echo "Saetgil app did not quit; aborting before install" >&2; exit 1; }
-  fi
-  if pgrep -fx "$PRE_V1_APP_BIN" >/dev/null; then
-    APP_WAS_RUNNING=1
-    stop_app_at "$PRE_V1_APP_BIN" "dev.hyeonm9.freedns" || { echo "Saetgil (FreeDNS) app did not quit; aborting before install" >&2; exit 1; }
-  fi
-  if pgrep -fx "$LEGACY_APP_BIN" >/dev/null; then
-    APP_WAS_RUNNING=1
-    stop_app_at "$LEGACY_APP_BIN" "dev.hyeonm9.freedns" || { echo "FreeDNS app did not quit; aborting before install" >&2; exit 1; }
-  fi
-  if pgrep -f "$DAEMON_BIN daemon" >/dev/null; then
-    DAEMON_WAS_RUNNING=1
-    stop_daemon || { echo "saetgild did not stop; aborting before install" >&2; exit 1; }
-  fi
-  if pgrep -f "$PRE_V1_DAEMON_BIN daemon" >/dev/null; then
-    DAEMON_WAS_RUNNING=1
-    stop_daemon_at "$PRE_V1_DAEMON_BIN" || { echo "freednsd did not stop; aborting before install" >&2; exit 1; }
-  fi
-  if pgrep -f "$LEGACY_DAEMON_BIN daemon" >/dev/null; then
-    DAEMON_WAS_RUNNING=1
-    stop_daemon_at "$LEGACY_DAEMON_BIN" || { echo "FreeDNS freednsd did not stop; aborting before install" >&2; exit 1; }
-  fi
-else
-  echo "[6/6] Installing..."
-fi
-
-if (( RELAUNCH )); then
-  APP_WAS_RUNNING=1
-fi
-
-# Brings back whatever was running before the stop above, on whatever bundle is now installed.
+# Brings back whatever was running before the stop, on whatever bundle is now installed.
 restart_previous() {
   local d_loaded=0 target_app="$APP_PATH"
-  if launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1; then
-    d_loaded=1
-  elif launchctl print "gui/$uid/$LEGACY_DAEMON_LABEL" >/dev/null 2>&1; then
-    d_loaded=1
-    if (( DAEMON_WAS_RUNNING )); then
-      launchctl kickstart -k "gui/$uid/$LEGACY_DAEMON_LABEL" || true
+  if (( LIVE_INSTALL )); then
+    if launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1; then
+      d_loaded=1
+    elif launchctl print "gui/$uid/$LEGACY_DAEMON_LABEL" >/dev/null 2>&1; then
+      d_loaded=1
+      if (( DAEMON_WAS_RUNNING )); then
+        launchctl kickstart -k "gui/$uid/$LEGACY_DAEMON_LABEL" || true
+      fi
     fi
-  fi
-  if (( d_loaded )) && launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && (( DAEMON_WAS_RUNNING )); then
-    launchctl kickstart -k "gui/$uid/$DAEMON_LABEL" || true
-  fi
+    if (( d_loaded )) && launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && (( DAEMON_WAS_RUNNING )); then
+      launchctl kickstart -k "gui/$uid/$DAEMON_LABEL" || true
+    fi
 
-  if launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$uid/$WATCHDOG_LABEL" || true
-  elif launchctl print "gui/$uid/$LEGACY_WATCHDOG_LABEL" >/dev/null 2>&1; then
-    launchctl kickstart -k "gui/$uid/$LEGACY_WATCHDOG_LABEL" || true
+    if launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1; then
+      launchctl kickstart -k "gui/$uid/$WATCHDOG_LABEL" || true
+    elif launchctl print "gui/$uid/$LEGACY_WATCHDOG_LABEL" >/dev/null 2>&1; then
+      launchctl kickstart -k "gui/$uid/$LEGACY_WATCHDOG_LABEL" || true
+    fi
   fi
 
   if [[ ! -e "$target_app" && -e "$LEGACY_APP_PATH" ]]; then
@@ -208,18 +172,24 @@ restart_previous() {
   fi
 }
 
-EXT_DST="$HOME/Library/Application Support/Saetgil/Extension"
+# Restores mutated state (only when this run actually swapped/backed up or modified files)
+# and restarts whatever was running before. Safe to call from EXIT trap once.
+roll_back_state() {
+  if (( ROLLBACK_RUNNING )); then
+    return 0
+  fi
+  ROLLBACK_RUNNING=1
 
-# Restores the previous bundle (if there was one), rolls back Extension + migrate_install,
-# and restarts whatever was running before.
-roll_back() {
-  rm -rf "$APP_PATH" || true
-  if [[ -n "$BACKUP_PATH" && -e "$BACKUP_PATH" ]]; then
+  if (( APP_SWAPPED )); then
+    rm -rf "$APP_PATH" || true
+  fi
+  if (( APP_BACKED_UP )) && [[ -n "$BACKUP_PATH" && -e "$BACKUP_PATH" ]]; then
     if ! mv "$BACKUP_PATH" "$APP_PATH"; then
       echo "Rollback failed: the previous bundle is at $BACKUP_PATH" >&2
-      exit 1
+      return 1
     fi
     BACKUP_PATH=""
+    APP_BACKED_UP=0
   fi
   if [[ -n "$EXT_BACKUP_PATH" && -e "$EXT_BACKUP_PATH" ]]; then
     rm -rf "$EXT_DST" || true
@@ -234,8 +204,105 @@ roll_back() {
     MIGRATION_STATE=""
   fi
   restart_previous
+  return 0
+}
+
+roll_back() {
+  roll_back_state || true
   exit 1
 }
+
+cleanup() {
+  local rc=$?
+  set +e
+  if (( ! INSTALL_COMMITTED && STATE_MUTATED )); then
+    roll_back_state || true
+  fi
+  rm -rf "$STAGE_ROOT"
+  # Interrupted mid-swap: never leave the destination empty when the old bundle still exists.
+  if [[ -n "$BACKUP_PATH" && -e "$BACKUP_PATH" && ! -e "$APP_PATH" ]]; then
+    mv "$BACKUP_PATH" "$APP_PATH" || echo "Restore failed: the previous bundle is at $BACKUP_PATH" >&2
+  fi
+  if [[ -n "$MIGRATION_STATE" ]]; then
+    cleanup_migration_state "$MIGRATION_STATE" || true
+  fi
+  if [[ -e "$APP_PATH" ]]; then
+    rm -rf "$BACKUP_ROOT" "$EXT_BACKUP_ROOT" || true
+  fi
+  return "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+rm -rf "$STAGE_ROOT"
+mkdir -p "$STAGE_ROOT"
+ditto "$SRC_BUNDLE" "$STAGE_PATH"
+
+if (( LIVE_INSTALL )); then
+  # Installing over the live app: stop the old app and daemon so nothing keeps running the
+  # replaced binaries (the daemon refuses native hosts whose code no longer matches). Both
+  # pre-1.0 Saetgil.app (FreeDNS/freednsd) and legacy FreeDNS.app are handled.
+  HAS_LEGACY=0
+  if [[ -e "$LEGACY_APP_PATH" ]] \
+    || pgrep -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null \
+    || pgrep -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null \
+    || pgrep -f "$(proc_prefix_pattern "$PRE_V1_DAEMON_BIN daemon")" >/dev/null \
+    || pgrep -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
+    HAS_LEGACY=1
+  fi
+  if (( HAS_LEGACY )); then
+    echo "[6/6] Stopping the running Saetgil/FreeDNS and installing..."
+  else
+    echo "[6/6] Stopping the running Saetgil and installing..."
+  fi
+
+  launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && LAUNCHAGENT_LOADED=1 || true
+  launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1 && WATCHDOG_LOADED=1 || true
+  if pgrep -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null; then
+    APP_WAS_RUNNING=1
+    STATE_MUTATED=1
+    stop_app_at "$APP_BIN" "dev.hyeonm9.saetgil" || { echo "Saetgil app did not quit; aborting before install" >&2; exit 1; }
+  fi
+  if pgrep -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null; then
+    APP_WAS_RUNNING=1
+    STATE_MUTATED=1
+    stop_app_at "$PRE_V1_APP_BIN" "dev.hyeonm9.freedns" || { echo "Saetgil (FreeDNS) app did not quit; aborting before install" >&2; exit 1; }
+  fi
+  if pgrep -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
+    APP_WAS_RUNNING=1
+    STATE_MUTATED=1
+    stop_app_at "$LEGACY_APP_BIN" "dev.hyeonm9.freedns" || { echo "FreeDNS app did not quit; aborting before install" >&2; exit 1; }
+  fi
+  if pgrep -f "$(proc_prefix_pattern "$DAEMON_BIN daemon")" >/dev/null; then
+    DAEMON_WAS_RUNNING=1
+    STATE_MUTATED=1
+    stop_daemon || { echo "saetgild did not stop; aborting before install" >&2; exit 1; }
+  fi
+  if pgrep -f "$(proc_prefix_pattern "$PRE_V1_DAEMON_BIN daemon")" >/dev/null; then
+    DAEMON_WAS_RUNNING=1
+    STATE_MUTATED=1
+    stop_daemon_at "$PRE_V1_DAEMON_BIN" || { echo "freednsd did not stop; aborting before install" >&2; exit 1; }
+  fi
+  if pgrep -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
+    DAEMON_WAS_RUNNING=1
+    STATE_MUTATED=1
+    stop_daemon_at "$LEGACY_DAEMON_BIN" || { echo "FreeDNS freednsd did not stop; aborting before install" >&2; exit 1; }
+  fi
+else
+  echo "[6/6] Installing..."
+  if (( RELAUNCH )); then
+    if pgrep -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null; then
+      APP_WAS_RUNNING=1
+      STATE_MUTATED=1
+      stop_app_at "$APP_BIN" "dev.hyeonm9.saetgil" || { echo "Saetgil app did not quit; aborting before install" >&2; exit 1; }
+    fi
+    if pgrep -f "$(proc_prefix_pattern "$DAEMON_BIN daemon")" >/dev/null; then
+      DAEMON_WAS_RUNNING=1
+      STATE_MUTATED=1
+      stop_daemon || { echo "saetgild did not stop; aborting before install" >&2; exit 1; }
+    fi
+  fi
+fi
 
 # Move the old bundle aside before swapping in the staged one, so a failed swap or a new daemon
 # that never answers can be undone instead of leaving $APP_PATH empty or broken.
@@ -243,12 +310,20 @@ if [[ -e "$APP_PATH" ]]; then
   rm -rf "$BACKUP_ROOT"
   mkdir -p "$BACKUP_ROOT"
   BACKUP_PATH="$BACKUP_ROOT/$(basename "$APP_PATH")"
-  mv "$APP_PATH" "$BACKUP_PATH"
+  STATE_MUTATED=1
+  if ! mv "$APP_PATH" "$BACKUP_PATH"; then
+    BACKUP_PATH=""
+    echo "Install failed: cannot back up $APP_PATH" >&2
+    roll_back
+  fi
+  APP_BACKED_UP=1
 fi
+STATE_MUTATED=1
 if ! mv "$STAGE_PATH" "$APP_PATH"; then
   echo "Install failed: cannot move $STAGE_PATH into $APP_PATH" >&2
   roll_back
 fi
+APP_SWAPPED=1
 echo "Installed: $APP_PATH"
 
 if (( LIVE_INSTALL )); then
@@ -267,7 +342,10 @@ if (( LIVE_INSTALL )); then
     if [[ ! -d "$EXT_DST" ]] || ! diff -rq "$EXT_SRC" "$EXT_DST" >/dev/null 2>&1; then
       if [[ -e "$EXT_DST" ]]; then
         rm -rf "$EXT_BACKUP_ROOT"
-        mkdir -p "$EXT_BACKUP_ROOT"
+        if ! mkdir -p "$EXT_BACKUP_ROOT"; then
+          echo "Install failed: could not create Extension backup directory" >&2
+          roll_back
+        fi
         EXT_BACKUP_PATH="$EXT_BACKUP_ROOT/Extension"
         if ! mv "$EXT_DST" "$EXT_BACKUP_PATH"; then
           EXT_BACKUP_PATH=""
@@ -310,11 +388,14 @@ if (( DAEMON_WAS_RUNNING && LAUNCHAGENT_LOADED )); then
     stop_daemon || true
     roll_back
   fi
-  if (( APP_WAS_RUNNING )); then
+  if (( APP_WAS_RUNNING || RELAUNCH )); then
     echo "Relaunching $APP_PATH..."
     open "$APP_PATH" || true
   fi
 elif (( LIVE_INSTALL )); then
+  if (( RELAUNCH )); then
+    APP_WAS_RUNNING=1
+  fi
   restart_previous
 elif (( RELAUNCH )); then
   echo "Relaunching $APP_PATH..."
@@ -322,7 +403,7 @@ elif (( RELAUNCH )); then
 fi
 
 if (( LIVE_INSTALL )) && [[ -e "$LEGACY_APP_PATH" ]]; then
-  if pgrep -f "$LEGACY_DAEMON_BIN daemon" >/dev/null; then
+  if pgrep -f "$(proc_prefix_pattern "$LEGACY_DAEMON_BIN daemon")" >/dev/null; then
     stop_daemon_at "$LEGACY_DAEMON_BIN" || true
   fi
   echo "Removing the migrated $LEGACY_APP_PATH..."
@@ -333,4 +414,6 @@ cleanup_migration_state "$MIGRATION_STATE"
 MIGRATION_STATE=""
 rm -rf "$BACKUP_ROOT" "$EXT_BACKUP_ROOT" || echo "Warning: could not remove backup directory" >&2
 BACKUP_PATH=""
+APP_BACKED_UP=0
 EXT_BACKUP_PATH=""
+INSTALL_COMMITTED=1

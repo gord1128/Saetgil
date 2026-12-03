@@ -100,9 +100,11 @@ final class StatusMenu: NSObject {
         updateItem.isHidden = true
         menu.addItem(updateItem)
         let settings = command(String(localized: "설정…"), key: ",", #selector(openSettings))
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             settings.preferredImageVisibility = .hidden  // macOS 27 adds a gear to Settings items
         }
+        #endif
         menu.addItem(settings)
         menu.addItem(command(String(localized: "샛길 열기"), key: "", #selector(openMain)))
         menu.addItem(.separator())

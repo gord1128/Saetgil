@@ -60,7 +60,7 @@ RES_DIR="$STAGE_PATH/Contents/Resources"
 EXT_DIR="$RES_DIR/Extension"
 
 echo "[1/6] Building saetgil-core (release)..."
-cargo build --release -p saetgil-core --manifest-path "$ROOT_DIR/Cargo.toml"
+cargo build --locked --release -p saetgil-core --manifest-path "$ROOT_DIR/Cargo.toml"
 
 echo "[2/6] Assembling staging bundle..."
 rm -rf "$STAGE_ROOT"
@@ -72,6 +72,16 @@ cp "$ROOT_DIR/macos/Info.plist" "$STAGE_PATH/Contents/Info.plist"
 
 echo "[3/6] Copying resources (Extension, MenuBar glyphs, lproj, LaunchAgent, NM & installer)..."
 cp "$ROOT_DIR"/extension/{manifest.json,popup.html} "$ROOT_DIR"/extension/*.js "$EXT_DIR/"
+python3 - "$EXT_DIR/manifest.json" "$APP_VERSION" <<'PY'
+import json, sys
+path, version = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+data["version"] = version
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2, ensure_ascii=False)
+    fh.write("\n")
+PY
 cp -R "$ROOT_DIR/extension/_locales" "$EXT_DIR/_locales"
 mkdir -p "$EXT_DIR/icons"
 cp "$ROOT_DIR"/extension/icons/icon-{16,32,48,128}.png "$EXT_DIR/icons/"

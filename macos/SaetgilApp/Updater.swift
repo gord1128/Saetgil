@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 private enum UpdaterFailure: Error {
@@ -17,21 +18,29 @@ final class Updater: ObservableObject {
     @Published private(set) var state: UpdateState = .idle
 
     let currentVersionString: String
-    private let currentVersion: AppVersion
+    private let currentVersion: AppVersion?
+    private let launchDate = Date()
+    private var operationGate = UpdateOperationGate()
     private var scheduleTask: Task<Void, Never>?
-    private var activeTask: Task<Void, Never>?
+    private var checkTask: Task<Void, Never>?
+    private var installTask: Task<Void, Never>?
     private var started = false
 
     private init() {
-        let rawVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+        let rawVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         self.currentVersionString = rawVersion
-        self.currentVersion = AppVersion(rawVersion) ?? AppVersion("0.0.0")!
+        self.currentVersion = AppVersion(rawVersion)
     }
 
-    /// Starts the automatic check schedule: 10 seconds after launch, then every 24 hours.
+    /// Prunes stale update artifacts and starts the automatic check schedule (10 s, then every 24 h).
     func start() {
         guard !started else { return }
         started = true
+        let cutoff = launchDate
+        Task.detached(priority: .utility) {
+            pruneOldUpdateCache(in: AppPaths.updatesCacheDirectory, olderThan: cutoff)
+        }
+        guard currentVersion != nil else { return }
         scheduleTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(10))
             while !Task.isCancelled {
@@ -44,21 +53,27 @@ final class Updater: ObservableObject {
     /// Manual check triggered from Settings.
     func check() {
         guard state != .checking, state != .installing else { return }
+        checkTask?.cancel()
+        checkTask = nil
+        let gen = operationGate.begin()
+        guard let current = currentVersion else {
+            state = .failed(String(localized: "업데이트를 확인할 수 없습니다"))
+            return
+        }
         state = .checking
-        let current = currentVersion
         let userAgent = "Saetgil/\(currentVersionString)"
 
-        activeTask = Task { [weak self] in
+        checkTask = Task { [weak self] in
             do {
                 let data = try await Self.fetchLatestReleaseJSON(userAgent: userAgent)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.operationGate.isCurrent(gen) else { return }
                 if let candidate = newerRelease(fromLatestJSON: data, current: current) {
                     self.state = .available(candidate)
                 } else {
                     self.state = .upToDate
                 }
             } catch {
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.operationGate.isCurrent(gen) else { return }
                 self.state = .failed(String(localized: "업데이트를 확인할 수 없습니다"))
             }
         }
@@ -67,14 +82,18 @@ final class Updater: ObservableObject {
     /// Downloads, verifies, and installs the currently available update via its bundled installer.
     func install() {
         guard case .available(let candidate) = state else { return }
+        checkTask?.cancel()
+        checkTask = nil
+        let gen = operationGate.begin()
         state = .installing
         let userAgent = "Saetgil/\(currentVersionString)"
         let updatesDir = AppPaths.updatesCacheDirectory
+        let destAppURL = Bundle.main.bundleURL
 
-        activeTask = Task { [weak self] in
+        installTask = Task { [weak self] in
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try Self.probeAppManagementPermission()
+                    try Self.probeAppManagementPermission(destAppURL: destAppURL)
                     try FileManager.default.createDirectory(at: updatesDir, withIntermediateDirectories: true)
                 }.value
 
@@ -82,54 +101,68 @@ final class Updater: ObservableObject {
                 let zipURL = updatesDir.appendingPathComponent("Saetgil-\(candidate.version.string).zip")
                 try await Self.downloadFile(from: candidate.zipURL, to: zipURL, userAgent: userAgent)
 
-                let result = try await Task.detached(priority: .userInitiated) {
+                try await Task.detached(priority: .userInitiated) {
                     try Self.verifyExtractAndLaunchInstaller(
                         candidate: candidate,
                         zipURL: zipURL,
                         shaLine: shaLine,
-                        updatesDir: updatesDir
-                    )
-                }.value
-
-                guard let self else { return }
-                let logURL = result.logURL
-                let process = result.process
-                process.terminationHandler = { [weak self] proc in
-                    let status = proc.terminationStatus
-                    guard status != 0 else { return }
-                    let logText = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
-                    let message: String
-                    if logText.contains("Operation not permitted") || logText.contains("Permission denied") {
-                        message = Self.appManagementErrorMessage
-                    } else {
-                        message = String(localized: "업데이트 설치에 실패했습니다")
-                    }
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if case .installing = self.state {
-                            self.state = .failed(message)
+                        updatesDir: updatesDir,
+                        destPath: destAppURL.path
+                    ) { [weak self] status, logURL in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.operationGate.isCurrent(gen) else { return }
+                            if status != 0 {
+                                let logText = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+                                let message: String
+                                if logText.contains("Operation not permitted") || logText.contains("Permission denied") {
+                                    message = Self.appManagementErrorMessage
+                                } else {
+                                    message = String(localized: "업데이트 설치에 실패했습니다")
+                                }
+                                if case .installing = self.state {
+                                    self.state = .failed(message)
+                                }
+                                return
+                            }
+                            // Installer exited 0, so this process should have been terminated and replaced.
+                            // If it is still alive 5 seconds later, transition out of `.installing`.
+                            try? await Task.sleep(for: .seconds(5))
+                            guard self.operationGate.isCurrent(gen), case .installing = self.state else { return }
+                            self.state = .failed(String(localized: "업데이트 설치에 실패했습니다"))
                         }
                     }
-                }
+                }.value
             } catch UpdaterFailure.message(let message) {
-                self?.state = .failed(message)
+                guard let self, self.operationGate.isCurrent(gen) else { return }
+                self.state = .failed(message)
             } catch {
-                self?.state = .failed(String(localized: "업데이트 설치에 실패했습니다"))
+                guard let self, self.operationGate.isCurrent(gen) else { return }
+                self.state = .failed(String(localized: "업데이트 설치에 실패했습니다"))
             }
         }
     }
 
     private func checkInBackground() async {
+        guard let current = currentVersion else { return }
         guard state != .checking, state != .installing else { return }
-        do {
-            let data = try await Self.fetchLatestReleaseJSON(userAgent: "Saetgil/\(currentVersionString)")
-            guard state != .checking, state != .installing else { return }
-            if let candidate = newerRelease(fromLatestJSON: data, current: currentVersion) {
-                state = .available(candidate)
+        checkTask?.cancel()
+        let gen = operationGate.begin()
+        let userAgent = "Saetgil/\(currentVersionString)"
+
+        let task = Task { [weak self] in
+            do {
+                let data = try await Self.fetchLatestReleaseJSON(userAgent: userAgent)
+                guard !Task.isCancelled, let self, self.operationGate.isCurrent(gen) else { return }
+                guard self.state != .checking, self.state != .installing else { return }
+                if let candidate = newerRelease(fromLatestJSON: data, current: current) {
+                    self.state = .available(candidate)
+                }
+            } catch {
+                // Background checks fail silently and retry on the next 24-hour cycle.
             }
-        } catch {
-            // Background checks fail silently and retry on the next 24-hour cycle.
         }
+        checkTask = task
+        await task.value
     }
 
     private nonisolated static func fetchLatestReleaseJSON(userAgent: String) async throws -> Data {
@@ -182,8 +215,10 @@ final class Updater: ObservableObject {
         candidate: ReleaseCandidate,
         zipURL: URL,
         shaLine: String,
-        updatesDir: URL
-    ) throws -> (process: Process, logURL: URL) {
+        updatesDir: URL,
+        destPath: String,
+        onExit: @escaping @Sendable (Int32, URL) -> Void
+    ) throws {
         let fm = FileManager.default
         let workDir = updatesDir.appendingPathComponent("staging-\(UUID().uuidString)", isDirectory: true)
         var launchedInstaller = false
@@ -204,10 +239,18 @@ final class Updater: ObservableObject {
             throw UpdaterFailure.message(String(localized: "업데이트 압축을 풀지 못했습니다"))
         }
 
-        let extractedApp = workDir.appendingPathComponent("Saetgil.app", isDirectory: true)
+        let extractedApp: URL
+        let installerScript: URL
+        do {
+            (extractedApp, installerScript) = try validateExtractedUpdate(in: workDir)
+        } catch ExtractedUpdateError.missingInstaller {
+            throw UpdaterFailure.message(String(localized: "설치 스크립트를 찾을 수 없습니다"))
+        } catch {
+            throw UpdaterFailure.message(String(localized: "업데이트 앱 정보가 올바르지 않습니다"))
+        }
+
         let infoPlistURL = extractedApp.appendingPathComponent("Contents/Info.plist")
-        guard fm.fileExists(atPath: infoPlistURL.path),
-              let infoData = try? Data(contentsOf: infoPlistURL),
+        guard let infoData = try? Data(contentsOf: infoPlistURL),
               let plist = try? PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any],
               plist["CFBundleIdentifier"] as? String == expectedBundleID,
               let bundleShortVersion = plist["CFBundleShortVersionString"] as? String,
@@ -220,33 +263,80 @@ final class Updater: ObservableObject {
             throw UpdaterFailure.message(String(localized: "업데이트 서명 확인에 실패했습니다"))
         }
 
-        let installerScript = extractedApp.appendingPathComponent("Contents/Resources/install-app.sh")
-        guard fm.fileExists(atPath: installerScript.path) else {
-            throw UpdaterFailure.message(String(localized: "설치 스크립트를 찾을 수 없습니다"))
-        }
-
         let logURL = updatesDir.appendingPathComponent("install-\(candidate.version.string).log")
-        fm.createFile(atPath: logURL.path, contents: nil)
-        let logHandle = try FileHandle(forWritingTo: logURL)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [installerScript.path, "--relaunch", extractedApp.path]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = logHandle
-        process.standardError = logHandle
-        try process.run()
-        try? logHandle.close()
+        let pid = try spawnDetachedInstaller(
+            scriptPath: installerScript.path,
+            destPath: destPath,
+            sourceBundlePath: extractedApp.path,
+            logPath: logURL.path
+        )
         launchedInstaller = true
-        return (process, logURL)
+
+        DispatchQueue.global(qos: .utility).async {
+            var rawStatus: Int32 = 0
+            while waitpid(pid, &rawStatus, 0) == -1 && errno == EINTR {}
+            let exitCode: Int32
+            if (rawStatus & 0x7f) == 0 {
+                exitCode = (rawStatus >> 8) & 0xff
+            } else {
+                exitCode = 128 + (rawStatus & 0x7f)
+            }
+            onExit(exitCode, logURL)
+        }
     }
 
-    private nonisolated static func probeAppManagementPermission() throws {
+    /// Spawns `/bin/bash <script> --dest <destPath> --relaunch <sourceBundle>` in its own session
+    /// (`POSIX_SPAWN_SETSID`) so stopping `Saetgil.app` cannot signal the installer's process group.
+    private nonisolated static func spawnDetachedInstaller(
+        scriptPath: String,
+        destPath: String,
+        sourceBundlePath: String,
+        logPath: String
+    ) throws -> pid_t {
+        var attr: posix_spawnattr_t?
+        guard posix_spawnattr_init(&attr) == 0 else {
+            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
+        }
+        defer { posix_spawnattr_destroy(&attr) }
+        guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID)) == 0 else {
+            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
+        }
+
+        var actions: posix_spawn_file_actions_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+              posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_TRUNC, 0o644) == 0,
+              posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) == 0 else {
+            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
+        }
+
+        let argvStrings = ["/bin/bash", scriptPath, "--dest", destPath, "--relaunch", sourceBundlePath]
+        var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        defer { cArgv.compactMap { $0 }.forEach { free($0) } }
+
+        var env = ProcessInfo.processInfo.environment
+        if env["PATH"] == nil {
+            env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        }
+        let envStrings = env.map { "\($0.key)=\($0.value)" }
+        var cEnv: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer { cEnv.compactMap { $0 }.forEach { free($0) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, "/bin/bash", &actions, &attr, &cArgv, &cEnv)
+        guard rc == 0 else {
+            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
+        }
+        return pid
+    }
+
+    private nonisolated static func probeAppManagementPermission(destAppURL: URL) throws {
         let fm = FileManager.default
-        let installedApp = URL(fileURLWithPath: "/Applications/Saetgil.app", isDirectory: true)
-        let probeParent = fm.fileExists(atPath: installedApp.path)
-            ? installedApp
-            : URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let probeParent = destAppURL.deletingLastPathComponent()
         let probeURL = probeParent.appendingPathComponent(".saetgil-update-probe-\(ProcessInfo.processInfo.processIdentifier)")
         do {
             try Data().write(to: probeURL, options: .atomic)

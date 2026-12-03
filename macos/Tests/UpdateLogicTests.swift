@@ -4,6 +4,9 @@ func testUpdateLogic() {
     testAppVersionParsingAndOrdering()
     testNewerReleaseFromLatestJSON()
     testSha256Matches()
+    testValidateExtractedUpdate()
+    testUpdateOperationGate()
+    testPruneOldUpdateCache()
 }
 
 private func testAppVersionParsingAndOrdering() {
@@ -17,6 +20,11 @@ private func testAppVersionParsingAndOrdering() {
     checkEqual(prefixed, plain, "v-prefix equals plain")
     checkEqual(prefixed?.string, "1.2.3", "v-prefix stripped in string")
 
+    let zeroVersion = AppVersion("0.0.0")
+    checkEqual(zeroVersion?.string, "0.0.0", "single zero component allowed")
+    let zeroMinor = AppVersion("0.9.9")
+    checkEqual(zeroMinor?.string, "0.9.9", "single leading zero major allowed")
+
     let invalid = [
         "v1.0.0-beta",
         "1.0.0-rc.1",
@@ -24,6 +32,10 @@ private func testAppVersionParsingAndOrdering() {
         "1.0",
         "1.0.0.1",
         "vv1.0.0",
+        "v01.02.03",
+        "01.0.0",
+        "1.02.0",
+        "1.0.00",
         "",
         "-1.0.0",
         "abc",
@@ -78,11 +90,38 @@ private func testNewerReleaseFromLatestJSON() {
     )
     checkEqual(newerRelease(fromLatestJSON: newerData, current: current), expected, "newer release with both assets")
 
+    let evilZip = makeReleaseJSON(
+        tag: "v1.1.0",
+        assets: [
+            ("Saetgil-1.1.0.zip", "https://evil.example/Saetgil-1.1.0.zip"),
+            ("Saetgil-1.1.0.zip.sha256", shaURL),
+        ]
+    )
+    check(newerRelease(fromLatestJSON: evilZip, current: current) == nil, "rejects non-GitHub zip URL")
+
+    let otherRepo = makeReleaseJSON(
+        tag: "v1.1.0",
+        assets: [
+            ("Saetgil-1.1.0.zip", "https://github.com/other/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip"),
+            ("Saetgil-1.1.0.zip.sha256", "https://github.com/other/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256"),
+        ]
+    )
+    check(newerRelease(fromLatestJSON: otherRepo, current: current) == nil, "rejects other GitHub repo URL")
+
+    let badShaHost = makeReleaseJSON(
+        tag: "v1.1.0",
+        assets: [
+            ("Saetgil-1.1.0.zip", zipURL),
+            ("Saetgil-1.1.0.zip.sha256", "https://evil.example/Saetgil-1.1.0.zip.sha256"),
+        ]
+    )
+    check(newerRelease(fromLatestJSON: badShaHost, current: current) == nil, "rejects non-GitHub sha256 URL")
+
     let sameData = makeReleaseJSON(
         tag: "v1.0.0",
         assets: [
-            ("Saetgil-1.0.0.zip", "https://example.com/Saetgil-1.0.0.zip"),
-            ("Saetgil-1.0.0.zip.sha256", "https://example.com/Saetgil-1.0.0.zip.sha256"),
+            ("Saetgil-1.0.0.zip", "https://github.com/gord1128/Saetgil/releases/download/v1.0.0/Saetgil-1.0.0.zip"),
+            ("Saetgil-1.0.0.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v1.0.0/Saetgil-1.0.0.zip.sha256"),
         ]
     )
     check(newerRelease(fromLatestJSON: sameData, current: current) == nil, "same tag yields nil")
@@ -90,8 +129,8 @@ private func testNewerReleaseFromLatestJSON() {
     let olderData = makeReleaseJSON(
         tag: "v0.9.9",
         assets: [
-            ("Saetgil-0.9.9.zip", "https://example.com/Saetgil-0.9.9.zip"),
-            ("Saetgil-0.9.9.zip.sha256", "https://example.com/Saetgil-0.9.9.zip.sha256"),
+            ("Saetgil-0.9.9.zip", "https://github.com/gord1128/Saetgil/releases/download/v0.9.9/Saetgil-0.9.9.zip"),
+            ("Saetgil-0.9.9.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v0.9.9/Saetgil-0.9.9.zip.sha256"),
         ]
     )
     check(newerRelease(fromLatestJSON: olderData, current: current) == nil, "older tag yields nil")
@@ -111,8 +150,8 @@ private func testNewerReleaseFromLatestJSON() {
     let betaTag = makeReleaseJSON(
         tag: "v1.1.0-beta",
         assets: [
-            ("Saetgil-1.1.0-beta.zip", "https://example.com/Saetgil-1.1.0-beta.zip"),
-            ("Saetgil-1.1.0-beta.zip.sha256", "https://example.com/Saetgil-1.1.0-beta.zip.sha256"),
+            ("Saetgil-1.1.0-beta.zip", "https://github.com/gord1128/Saetgil/releases/download/v1.1.0-beta/Saetgil-1.1.0-beta.zip"),
+            ("Saetgil-1.1.0-beta.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v1.1.0-beta/Saetgil-1.1.0-beta.zip.sha256"),
         ]
     )
     check(newerRelease(fromLatestJSON: betaTag, current: current) == nil, "prerelease tag yields nil")
@@ -169,4 +208,151 @@ private func testSha256Matches() {
     check(!sha256Matches(fileAt: fileURL, expectedLine: "abcd  Saetgil-1.0.0.zip"), "short digest fails")
     check(!sha256Matches(fileAt: fileURL, expectedLine: ""), "empty line fails")
     check(!sha256Matches(fileAt: dir.appendingPathComponent("missing.zip"), expectedLine: actualHex), "missing file fails")
+}
+
+private func testValidateExtractedUpdate() {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("saetgil-extract-test-\(UUID().uuidString)", isDirectory: true)
+    try! fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    func makeValidWorkDir(_ name: String) -> URL {
+        let dir = root.appendingPathComponent(name, isDirectory: true)
+        let res = dir.appendingPathComponent("Saetgil.app/Contents/Resources", isDirectory: true)
+        try! fm.createDirectory(at: res, withIntermediateDirectories: true)
+        try! Data("<plist/>".utf8).write(to: dir.appendingPathComponent("Saetgil.app/Contents/Info.plist"))
+        try! Data("#!/bin/bash\n".utf8).write(to: res.appendingPathComponent("install-app.sh"))
+        return dir
+    }
+
+    // Valid layout with __MACOSX ignored
+    let validDir = makeValidWorkDir("valid")
+    try! fm.createDirectory(at: validDir.appendingPathComponent("__MACOSX", isDirectory: true), withIntermediateDirectories: true)
+    let validated = try? validateExtractedUpdate(in: validDir)
+    check(validated != nil, "valid extracted layout passes even with __MACOSX")
+
+    // Extra top-level entry rejected
+    let extraDir = makeValidWorkDir("extra")
+    try! Data("oops".utf8).write(to: extraDir.appendingPathComponent("README.txt"))
+    do {
+        _ = try validateExtractedUpdate(in: extraDir)
+        check(false, "extra top-level entry should fail")
+    } catch let err as ExtractedUpdateError {
+        checkEqual(err, .invalidStructure, "extra top-level entry throws invalidStructure")
+    } catch {
+        check(false, "unexpected error for extra entry: \(error)")
+    }
+
+    // Symlinked Saetgil.app rejected
+    let outsideApp = makeValidWorkDir("outside-source").appendingPathComponent("Saetgil.app")
+    let symlinkAppDir = root.appendingPathComponent("symlink-app", isDirectory: true)
+    try! fm.createDirectory(at: symlinkAppDir, withIntermediateDirectories: true)
+    try! fm.createSymbolicLink(at: symlinkAppDir.appendingPathComponent("Saetgil.app"), withDestinationURL: outsideApp)
+    do {
+        _ = try validateExtractedUpdate(in: symlinkAppDir)
+        check(false, "symlinked Saetgil.app should fail")
+    } catch let err as ExtractedUpdateError {
+        checkEqual(err, .invalidStructure, "symlinked Saetgil.app throws invalidStructure")
+    } catch {
+        check(false, "unexpected error for symlink app: \(error)")
+    }
+
+    // Symlinked install-app.sh rejected
+    let evilScript = root.appendingPathComponent("evil.sh")
+    try! Data("#!/bin/bash\n".utf8).write(to: evilScript)
+    let symlinkInstallerDir = makeValidWorkDir("symlink-installer")
+    let installerPath = symlinkInstallerDir.appendingPathComponent("Saetgil.app/Contents/Resources/install-app.sh")
+    try! fm.removeItem(at: installerPath)
+    try! fm.createSymbolicLink(at: installerPath, withDestinationURL: evilScript)
+    do {
+        _ = try validateExtractedUpdate(in: symlinkInstallerDir)
+        check(false, "symlinked install-app.sh should fail")
+    } catch let err as ExtractedUpdateError {
+        checkEqual(err, .invalidStructure, "symlinked install-app.sh throws invalidStructure")
+    } catch {
+        check(false, "unexpected error for symlink installer: \(error)")
+    }
+
+    // Symlinked Contents/Resources escaping workDir rejected
+    let symlinkResourcesDir = makeValidWorkDir("symlink-resources")
+    let resDir = symlinkResourcesDir.appendingPathComponent("Saetgil.app/Contents/Resources")
+    let escapedRes = root.appendingPathComponent("escaped-res", isDirectory: true)
+    try! fm.createDirectory(at: escapedRes, withIntermediateDirectories: true)
+    try! Data("#!/bin/bash\n".utf8).write(to: escapedRes.appendingPathComponent("install-app.sh"))
+    try! fm.removeItem(at: resDir)
+    try! fm.createSymbolicLink(at: resDir, withDestinationURL: escapedRes)
+    do {
+        _ = try validateExtractedUpdate(in: symlinkResourcesDir)
+        check(false, "symlinked Contents/Resources should fail")
+    } catch let err as ExtractedUpdateError {
+        checkEqual(err, .invalidStructure, "symlinked Contents/Resources throws invalidStructure")
+    } catch {
+        check(false, "unexpected error for symlink resources: \(error)")
+    }
+
+    // Missing install-app.sh throws missingInstaller
+    let missingInstallerDir = makeValidWorkDir("missing-installer")
+    try! fm.removeItem(at: missingInstallerDir.appendingPathComponent("Saetgil.app/Contents/Resources/install-app.sh"))
+    do {
+        _ = try validateExtractedUpdate(in: missingInstallerDir)
+        check(false, "missing install-app.sh should fail")
+    } catch let err as ExtractedUpdateError {
+        checkEqual(err, .missingInstaller, "missing install-app.sh throws missingInstaller")
+    } catch {
+        check(false, "unexpected error for missing installer: \(error)")
+    }
+}
+
+private func testUpdateOperationGate() {
+    var gate = UpdateOperationGate()
+    let bg = gate.begin()
+    check(gate.isCurrent(bg), "initial background token is current")
+    let manual = gate.begin()
+    check(manual > bg, "generation increases monotonically")
+    check(!gate.isCurrent(bg), "background token invalidated by manual check")
+    check(gate.isCurrent(manual), "manual token is current")
+    let install = gate.begin()
+    check(!gate.isCurrent(manual), "manual token invalidated by install")
+    check(gate.isCurrent(install), "install token is current")
+}
+
+private func testPruneOldUpdateCache() {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("saetgil-prune-test-\(UUID().uuidString)", isDirectory: true)
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+
+    let now = Date()
+    let oldDate = now.addingTimeInterval(-120)
+    let newDate = now.addingTimeInterval(10)
+
+    let oldStaging = dir.appendingPathComponent("staging-old", isDirectory: true)
+    let oldZip = dir.appendingPathComponent("Saetgil-1.0.0.zip")
+    let oldLog = dir.appendingPathComponent("install-1.0.0.log")
+    let newStaging = dir.appendingPathComponent("staging-new", isDirectory: true)
+    let newZip = dir.appendingPathComponent("Saetgil-1.1.0.zip")
+    let unrelated = dir.appendingPathComponent("notes.txt")
+
+    try! fm.createDirectory(at: oldStaging, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: newStaging, withIntermediateDirectories: true)
+    try! Data("zip".utf8).write(to: oldZip)
+    try! Data("log".utf8).write(to: oldLog)
+    try! Data("zip".utf8).write(to: newZip)
+    try! Data("keep".utf8).write(to: unrelated)
+
+    for url in [oldStaging, oldZip, oldLog, unrelated] {
+        try! fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: url.path)
+    }
+    for url in [newStaging, newZip] {
+        try! fm.setAttributes([.modificationDate: newDate], ofItemAtPath: url.path)
+    }
+
+    pruneOldUpdateCache(in: dir, olderThan: now)
+
+    check(!fm.fileExists(atPath: oldStaging.path), "old staging folder removed")
+    check(!fm.fileExists(atPath: oldZip.path), "old zip removed")
+    check(!fm.fileExists(atPath: oldLog.path), "old install log removed")
+    check(fm.fileExists(atPath: newStaging.path), "new staging folder kept")
+    check(fm.fileExists(atPath: newZip.path), "new zip kept")
+    check(fm.fileExists(atPath: unrelated.path), "unrelated file kept")
 }

@@ -13,9 +13,9 @@
             <key>NSStringFormatValueTypeKey</key>
             <string>lld</string>
             <key>one</key>
-            <string>%lld time</string>
+            <string>%lld</string>
             <key>other</key>
-            <string>%lld times</string>
+            <string>%lld</string>
         </dict>
     </dict>
 </dict>

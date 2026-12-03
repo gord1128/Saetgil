@@ -61,11 +61,11 @@ cat > "$STUB_BIN/pgrep" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_LOG_DIR/pgrep.log"
 # Both Saetgil and FreeDNS apps count as running until quit via osascript.
-if [[ "${1:-}" == "-fx" && "${2:-}" == */Contents/MacOS/Saetgil ]] \
+if [[ "${1:-}" == "-f" && "${2:-}" == ^*/Contents/MacOS/Saetgil'( |$)' ]] \
    && ! grep -q '"dev.hyeonm9.saetgil" to quit' "$TEST_LOG_DIR/osascript.log" 2>/dev/null; then
   exit 0
 fi
-if [[ "${1:-}" == "-fx" && "${2:-}" == */Contents/MacOS/FreeDNS ]] \
+if [[ "${1:-}" == "-f" && "${2:-}" == ^*/Contents/MacOS/FreeDNS'( |$)' ]] \
    && ! grep -q '"dev.hyeonm9.freedns" to quit' "$TEST_LOG_DIR/osascript.log" 2>/dev/null; then
   exit 0
 fi

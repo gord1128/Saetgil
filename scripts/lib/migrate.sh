@@ -183,7 +183,7 @@ migrate_install() {
       mkdir -p -m 0700 "$new_logs" || { _saetgil_abort_migration; return 1; }
       logs_dir_created=1
     fi
-    local new_label template dst tmp_plist log_file action
+    local new_label template dst tmp_plist log_file action prev_loaded
     for new_label in dev.hyeonm9.saetgil.daemon dev.hyeonm9.saetgil.watchdog; do
       template="$app_path/Contents/Resources/$new_label.plist"
       [[ -f "$template" ]] || { _saetgil_abort_migration; return 1; }
@@ -197,6 +197,9 @@ migrate_install() {
       _saetgil_plist_set "$tmp_plist" "StandardOutPath" "string" "$log_file" || { _saetgil_abort_migration; return 1; }
       _saetgil_plist_set "$tmp_plist" "StandardErrorPath" "string" "$log_file" || { _saetgil_abort_migration; return 1; }
 
+      prev_loaded=0
+      launchctl print "gui/$uid/$new_label" >/dev/null 2>&1 && prev_loaded=1 || true
+
       if [[ -e "$dst" ]]; then
         backup="$backup_dir/LaunchAgents/$new_label.plist"
         cp -p "$dst" "$backup" || { _saetgil_abort_migration; return 1; }
@@ -207,7 +210,7 @@ migrate_install() {
       fi
 
       mv "$tmp_plist" "$dst" || { _saetgil_abort_migration; return 1; }
-      printf '%s\t%s\t%s\t%s\t1\n' "$new_label" "$dst" "$backup" "$action" >> "$new_plists_tsv"
+      printf '%s\t%s\t%s\t%s\t1\t%s\n' "$new_label" "$dst" "$backup" "$action" "$prev_loaded" >> "$new_plists_tsv"
       launchctl bootout "gui/$uid/$new_label" >/dev/null 2>&1 || true
       _saetgil_bootstrap_with_retry "$uid" "$dst" || { _saetgil_abort_migration; return 1; }
     done
@@ -232,21 +235,29 @@ rollback_migration() {
   # 1. Undo new LaunchAgents in reverse order (watchdog before daemon).
   if [[ -s "$new_plists_tsv" ]]; then
     local -a new_lines=()
-    local line i label dst backup action bootstrapped
+    local line i label dst backup action bootstrapped prev_loaded
     while IFS= read -r line; do
       [[ -n "$line" ]] && new_lines+=("$line")
     done < "$new_plists_tsv"
-    for (( i=${#new_lines[@]}-1; i>=0; i-- )); do
-      IFS=$'\t' read -r label dst backup action bootstrapped <<<"${new_lines[$i]}"
-      if [[ "$bootstrapped" == "1" ]]; then
-        launchctl bootout "gui/$UID_NUM/$label" >/dev/null 2>&1 || true
-      fi
-      if [[ "$action" == "CREATED" ]]; then
-        rm -f "$dst" || true
-      elif [[ "$action" == "MODIFIED" && "$backup" != "-" && -e "$backup" ]]; then
-        cp -p "$backup" "$dst" || true
-      fi
-    done
+    if (( ${#new_lines[@]} > 0 )); then
+      for (( i=${#new_lines[@]}-1; i>=0; i-- )); do
+        IFS=$'\t' read -r label dst backup action bootstrapped prev_loaded <<<"${new_lines[$i]}"
+        if [[ "$bootstrapped" == "1" ]]; then
+          launchctl bootout "gui/$UID_NUM/$label" >/dev/null 2>&1 || true
+        fi
+        if [[ "$action" == "CREATED" ]]; then
+          rm -f "$dst" || true
+        elif [[ "$action" == "MODIFIED" && "$backup" != "-" && -e "$backup" ]]; then
+          cp -p "$backup" "$dst" || true
+        fi
+      done
+      for (( i=0; i<${#new_lines[@]}; i++ )); do
+        IFS=$'\t' read -r label dst backup action bootstrapped prev_loaded <<<"${new_lines[$i]}"
+        if [[ "${prev_loaded:-0}" == "1" && -e "$dst" ]]; then
+          _saetgil_bootstrap_with_retry "$UID_NUM" "$dst" || true
+        fi
+      done
+    fi
   fi
 
   # 2. Undo native messaging manifest edits.
@@ -295,19 +306,21 @@ rollback_migration() {
     while IFS= read -r line; do
       [[ -n "$line" ]] && old_lines+=("$line")
     done < "$old_plists_tsv"
-    for line in "${old_lines[@]}"; do
-      IFS=$'\t' read -r label plist backup loaded <<<"$line"
-      if [[ "$backup" != "-" && -e "$backup" ]]; then
-        mkdir -p "$(dirname "$plist")" || true
-        cp -p "$backup" "$plist" || true
-      fi
-    done
-    for (( i=${#old_lines[@]}-1; i>=0; i-- )); do
-      IFS=$'\t' read -r label plist backup loaded <<<"${old_lines[$i]}"
-      if [[ "$loaded" == "1" && -e "$plist" ]]; then
-        _saetgil_bootstrap_with_retry "$UID_NUM" "$plist" || true
-      fi
-    done
+    if (( ${#old_lines[@]} > 0 )); then
+      for line in "${old_lines[@]}"; do
+        IFS=$'\t' read -r label plist backup loaded <<<"$line"
+        if [[ "$backup" != "-" && -e "$backup" ]]; then
+          mkdir -p "$(dirname "$plist")" || true
+          cp -p "$backup" "$plist" || true
+        fi
+      done
+      for (( i=${#old_lines[@]}-1; i>=0; i-- )); do
+        IFS=$'\t' read -r label plist backup loaded <<<"${old_lines[$i]}"
+        if [[ "$loaded" == "1" && -e "$plist" ]]; then
+          _saetgil_bootstrap_with_retry "$UID_NUM" "$plist" || true
+        fi
+      done
+    fi
   fi
 
   rm -rf "$STATE_DIR"
@@ -318,5 +331,8 @@ cleanup_migration_state() {
   [[ -n "$state_file" ]] || return 0
   local state_dir
   state_dir="$(dirname "$state_file")"
-  [[ -n "$state_dir" && "$state_dir" != "/" ]] && rm -rf "$state_dir"
+  if [[ -n "$state_dir" && "$state_dir" != "/" ]]; then
+    rm -rf "$state_dir"
+  fi
+  return 0
 }

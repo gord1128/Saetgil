@@ -109,7 +109,7 @@ impl WgSlot {
     pub fn load(&self) -> Result<(WgConfig, u64), String> {
         use std::hash::{Hash, Hasher};
         let text = std::fs::read_to_string(&self.path)
-            .map_err(|e| format!("WireGuard 설정 파일을 읽을 수 없습니다 ({}): {e}", self.path.display()))?;
+            .map_err(|e| format!("failed to read WireGuard config ({}): {e}", self.path.display()))?;
         let cfg = WgConfig::parse(&text)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut h);

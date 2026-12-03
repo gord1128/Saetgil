@@ -26,7 +26,7 @@ struct MainScreen: View {
                 choice: choice,
                 wireGuard: client.wireGuardServer,
                 hasWireGuardConfig: client.hasWireGuardExitConfig,
-                wireGuardError: client.metrics.wg_exit_error,
+                wireGuardError: client.localizedWireGuardError,
                 proxyURL: client.config.external_proxy_url,
                 proxyError: client.proxyTestSucceeded == false ? client.proxyTestResult : nil
             ),
@@ -62,7 +62,7 @@ struct SettingsScreen: View {
             wireGuard: client.wireGuardServer,
             hasWireGuardConfig: client.hasWireGuardExitConfig,
             wireGuardState: client.metrics.wg_exit_state,
-            wireGuardError: client.metrics.wg_exit_error,
+            wireGuardError: client.localizedWireGuardError,
             wireGuardFeedback: client.wireGuardImportFeedback,
             wireGuardFeedbackIsError: client.wireGuardImportIsError,
             proxyURL: client.config.external_proxy_url,

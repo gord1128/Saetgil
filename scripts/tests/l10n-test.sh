@@ -7,11 +7,12 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 INFO_PLIST="$ROOT_DIR/macos/Info.plist"
 KO_INFO_STRINGS="$ROOT_DIR/macos/Resources/ko.lproj/InfoPlist.strings"
+KO_STRINGS="$ROOT_DIR/macos/Resources/ko.lproj/Localizable.strings"
 EN_INFO_STRINGS="$ROOT_DIR/macos/Resources/en.lproj/InfoPlist.strings"
 EN_STRINGS="$ROOT_DIR/macos/Resources/en.lproj/Localizable.strings"
 EN_STRINGSDICT="$ROOT_DIR/macos/Resources/en.lproj/Localizable.stringsdict"
 
-for f in "$INFO_PLIST" "$KO_INFO_STRINGS" "$EN_INFO_STRINGS" "$EN_STRINGS" "$EN_STRINGSDICT"; do
+for f in "$INFO_PLIST" "$KO_INFO_STRINGS" "$KO_STRINGS" "$EN_INFO_STRINGS" "$EN_STRINGS" "$EN_STRINGSDICT"; do
   [[ -f "$f" ]] || { echo "Missing localization file: $f" >&2; exit 1; }
   plutil -lint -s "$f"
 done
@@ -32,8 +33,8 @@ def plutil_json(path):
     return json.loads(out)
 
 info = plutil_json(info_plist_path)
-if info.get("CFBundleDevelopmentRegion") != "ko":
-    raise SystemExit(f"CFBundleDevelopmentRegion must be 'ko', got {info.get('CFBundleDevelopmentRegion')!r}")
+if info.get("CFBundleDevelopmentRegion") != "en":
+    raise SystemExit(f"CFBundleDevelopmentRegion must be 'en', got {info.get('CFBundleDevelopmentRegion')!r}")
 locs = info.get("CFBundleLocalizations")
 if not isinstance(locs, list) or "ko" not in locs or "en" not in locs:
     raise SystemExit(f"CFBundleLocalizations must include 'ko' and 'en', got {locs!r}")
@@ -193,6 +194,7 @@ cp "$INFO_PLIST" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable L10nProbe" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.hyeonm9.saetgil.l10nprobe" "$APP_BUNDLE/Contents/Info.plist"
 cp "$KO_INFO_STRINGS" "$APP_BUNDLE/Contents/Resources/ko.lproj/"
+cp "$KO_STRINGS" "$APP_BUNDLE/Contents/Resources/ko.lproj/"
 cp "$EN_INFO_STRINGS" "$APP_BUNDLE/Contents/Resources/en.lproj/"
 cp "$EN_STRINGS" "$APP_BUNDLE/Contents/Resources/en.lproj/"
 cp "$EN_STRINGSDICT" "$APP_BUNDLE/Contents/Resources/en.lproj/"
@@ -200,54 +202,71 @@ cp "$EN_STRINGSDICT" "$APP_BUNDLE/Contents/Resources/en.lproj/"
 cat > "$TMP_DIR/main.swift" <<'SWIFT'
 import Foundation
 
+let koMode = CommandLine.arguments.contains("--ko")
+
 func checkEq(_ actual: String, _ expected: String, _ label: String) {
     if actual != expected {
         FileHandle.standardError.write(Data("FAIL \(label): expected \(expected), got \(actual)\n".utf8))
         exit(1)
     }
-    let hasHangul = actual.unicodeScalars.contains { s in
-        (0xAC00...0xD7A3).contains(s.value) || (0x3130...0x318F).contains(s.value)
-    }
-    if hasHangul {
-        FileHandle.standardError.write(Data("FAIL \(label): Hangul leaked into English output: \(actual)\n".utf8))
-        exit(1)
+    if !koMode {
+        let hasHangul = actual.unicodeScalars.contains { s in
+            (0xAC00...0xD7A3).contains(s.value) || (0x3130...0x318F).contains(s.value)
+        }
+        if hasHangul {
+            FileHandle.standardError.write(Data("FAIL \(label): Hangul leaked into English output: \(actual)\n".utf8))
+            exit(1)
+        }
     }
 }
 
 let sConnected = StatusLines(.connected)
-checkEq(sConnected.primary, "Connected", "StatusLines.connected.primary")
-checkEq(sConnected.secondary, "Direct Bypass", "StatusLines.connected.secondary")
-
 let sExt = StatusLines(.extensionDisconnected)
-checkEq(sExt.primary, "Connected", "StatusLines.extensionDisconnected.primary")
-checkEq(sExt.secondary, "Browser Extension Disconnected", "StatusLines.extensionDisconnected.secondary")
-
 let sOff = StatusLines(.off)
-checkEq(sOff.primary, "Off", "StatusLines.off.primary")
-checkEq(sOff.secondary, "Not Bypassing", "StatusLines.off.secondary")
-
 let sErr = StatusLines(.error)
-checkEq(sErr.primary, "Not Responding", "StatusLines.error.primary")
-checkEq(sErr.secondary, "Reopen Saetgil", "StatusLines.error.secondary")
-
 let jp = WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP")
-checkEq(ServerChoice.wireGuard.menuTitle(wireGuard: jp), "WireGuard · Japan", "menuTitle.wireGuard.JP")
-
 let extConn = String(localized: "연결됨")
 let extDisc = String(localized: "연결 해제됨")
-checkEq(String(localized: "브라우저 확장: \(extConn)"), "Browser Extension: Connected", "menu.ext.connected")
-checkEq(String(localized: "브라우저 확장: \(extDisc)"), "Browser Extension: Disconnected", "menu.ext.disconnected")
-
-checkEq(String(localized: "\(0)건"), "0 times", "plural.0")
-checkEq(String(localized: "\(1)건"), "1 time", "plural.1")
-checkEq(String(localized: "\(5)건"), "5 times", "plural.5")
-
 let ver = "1.0.0"
 let nextVer = "1.1.0"
-checkEq(String(localized: "버전 \(ver)"), "Version 1.0.0", "updater.current")
-checkEq(String(localized: "새 버전 \(nextVer)"), "Version 1.1.0 available", "updater.available")
 
-print("Runtime English bundle checks passed")
+if koMode {
+    checkEq(sConnected.primary, "연결됨", "ko.StatusLines.connected.primary")
+    checkEq(sConnected.secondary, "직접 우회", "ko.StatusLines.connected.secondary")
+    checkEq(sExt.primary, "연결됨", "ko.StatusLines.extensionDisconnected.primary")
+    checkEq(sExt.secondary, "브라우저 확장 연결 해제됨", "ko.StatusLines.extensionDisconnected.secondary")
+    checkEq(sOff.primary, "끔", "ko.StatusLines.off.primary")
+    checkEq(sOff.secondary, "우회하지 않음", "ko.StatusLines.off.secondary")
+    checkEq(sErr.primary, "응답 없음", "ko.StatusLines.error.primary")
+    checkEq(sErr.secondary, "샛길을 다시 열어 주세요", "ko.StatusLines.error.secondary")
+    checkEq(ServerChoice.wireGuard.menuTitle(wireGuard: jp), "WireGuard · 일본", "ko.menuTitle.wireGuard.JP")
+    checkEq(String(localized: "브라우저 확장: \(extConn)"), "브라우저 확장: 연결됨", "ko.menu.ext.connected")
+    checkEq(String(localized: "브라우저 확장: \(extDisc)"), "브라우저 확장: 연결 해제됨", "ko.menu.ext.disconnected")
+    checkEq(String(localized: "\(0)건"), "0건", "ko.plural.0")
+    checkEq(String(localized: "\(1)건"), "1건", "ko.plural.1")
+    checkEq(String(localized: "\(5)건"), "5건", "ko.plural.5")
+    checkEq(String(localized: "버전 \(ver)"), "버전 1.0.0", "ko.updater.current")
+    checkEq(String(localized: "새 버전 \(nextVer)"), "새 버전 1.1.0", "ko.updater.available")
+    print("Runtime Korean bundle checks passed")
+} else {
+    checkEq(sConnected.primary, "Connected", "StatusLines.connected.primary")
+    checkEq(sConnected.secondary, "Direct Bypass", "StatusLines.connected.secondary")
+    checkEq(sExt.primary, "Connected", "StatusLines.extensionDisconnected.primary")
+    checkEq(sExt.secondary, "Browser Extension Disconnected", "StatusLines.extensionDisconnected.secondary")
+    checkEq(sOff.primary, "Off", "StatusLines.off.primary")
+    checkEq(sOff.secondary, "Not Bypassing", "StatusLines.off.secondary")
+    checkEq(sErr.primary, "Not Responding", "StatusLines.error.primary")
+    checkEq(sErr.secondary, "Reopen Saetgil", "StatusLines.error.secondary")
+    checkEq(ServerChoice.wireGuard.menuTitle(wireGuard: jp), "WireGuard · Japan", "menuTitle.wireGuard.JP")
+    checkEq(String(localized: "브라우저 확장: \(extConn)"), "Browser Extension: Connected", "menu.ext.connected")
+    checkEq(String(localized: "브라우저 확장: \(extDisc)"), "Browser Extension: Disconnected", "menu.ext.disconnected")
+    checkEq(String(localized: "\(0)건"), "0", "plural.0")
+    checkEq(String(localized: "\(1)건"), "1", "plural.1")
+    checkEq(String(localized: "\(5)건"), "5", "plural.5")
+    checkEq(String(localized: "버전 \(ver)"), "Version 1.0.0", "updater.current")
+    checkEq(String(localized: "새 버전 \(nextVer)"), "Version 1.1.0 available", "updater.available")
+    print("Runtime English bundle checks passed")
+}
 SWIFT
 
 swiftc -target arm64-apple-macosx26.0 \
@@ -257,3 +276,5 @@ swiftc -target arm64-apple-macosx26.0 \
   -o "$APP_BUNDLE/Contents/MacOS/L10nProbe"
 
 "$APP_BUNDLE/Contents/MacOS/L10nProbe" -AppleLanguages '(en)'
+"$APP_BUNDLE/Contents/MacOS/L10nProbe" -AppleLanguages '(ja)'
+"$APP_BUNDLE/Contents/MacOS/L10nProbe" --ko -AppleLanguages '(ko)'

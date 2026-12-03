@@ -375,4 +375,33 @@ assert_not_loaded "$OLD_WATCHDOG_LABEL"
 assert_not_loaded "$NEW_DAEMON_LABEL"
 assert_not_loaded "$NEW_WATCHDOG_LABEL"
 
+# ---- Case (f): mixed machine (old freedns + existing saetgil agent) rollback re-bootstraps saetgil ----
+TEST_HOME_F="$ROOT/home_f"
+mkdir -p "$TEST_HOME_F/Library/LaunchAgents"
+write_old_plist "$TEST_HOME_F/Library/LaunchAgents/$OLD_DAEMON_LABEL.plist" "$OLD_DAEMON_LABEL" "/Applications/FreeDNS.app/Contents/MacOS/freednsd" "daemon"
+write_old_plist "$TEST_HOME_F/Library/LaunchAgents/$NEW_DAEMON_LABEL.plist" "$NEW_DAEMON_LABEL" "/Old/Saetgil.app/Contents/MacOS/saetgild" "daemon"
+printf '%s\n%s\n' "$OLD_DAEMON_LABEL" "$NEW_DAEMON_LABEL" > "$STUB_STATE_DIR/loaded.txt"
+
+PRE_F_SNAP="$(snapshot_tree "$TEST_HOME_F")"
+STATE_FILE_F="$(migrate_install "$TEST_HOME_F" "$NEW_APP")"
+assert_plist_program "$TEST_HOME_F/Library/LaunchAgents/$NEW_DAEMON_LABEL.plist" "$NEW_PROGRAM"
+assert_plist_program "$TEST_HOME_F/Library/LaunchAgents/$NEW_WATCHDOG_LABEL.plist" "$NEW_PROGRAM"
+assert_loaded "$NEW_DAEMON_LABEL"
+assert_loaded "$NEW_WATCHDOG_LABEL"
+assert_not_loaded "$OLD_DAEMON_LABEL"
+
+rollback_migration "$STATE_FILE_F"
+POST_F_SNAP="$(snapshot_tree "$TEST_HOME_F")"
+[[ "$PRE_F_SNAP" == "$POST_F_SNAP" ]] || {
+  diff -u <(printf '%s\n' "$PRE_F_SNAP") <(printf '%s\n' "$POST_F_SNAP") >&2 || true
+  fail "case (f) rollback did not restore mixed-machine state"
+}
+assert_loaded "$OLD_DAEMON_LABEL"
+assert_loaded "$NEW_DAEMON_LABEL"
+assert_not_loaded "$NEW_WATCHDOG_LABEL"
+assert_not_loaded "$OLD_WATCHDOG_LABEL"
+
+# cleanup_migration_state returns 0 even when dirname is "/"
+cleanup_migration_state "/state.env"
+
 echo "All migrate tests passed."

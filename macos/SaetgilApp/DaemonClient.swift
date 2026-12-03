@@ -190,6 +190,11 @@ final class DaemonClient: ObservableObject {
         String(localized: "프록시 서버에 연결할 수 없음")
     }
 
+    var localizedWireGuardError: String {
+        let raw = metrics.wg_exit_error.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "" : Self.localizeDaemonError(raw)
+    }
+
     static func localizeDaemonError(_ raw: String) -> String {
         let msg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if msg.isEmpty {
@@ -256,6 +261,18 @@ final class DaemonClient: ObservableObject {
         }
         if msg == "외부 프록시가 설정되지 않았습니다" {
             return String(localized: "외부 프록시가 설정되지 않았습니다")
+        }
+        if msg.contains("failed to read WireGuard config") {
+            return String(localized: "WireGuard 설정 파일을 읽을 수 없습니다")
+        }
+        if msg.contains("settings saved, but failed to start WireGuard exit") {
+            return String(localized: "설정은 저장했지만 WireGuard 서버를 시작하지 못했습니다")
+        }
+        if msg.contains("proxy enabled, but failed to save settings") {
+            return String(localized: "프록시는 켜졌지만 설정 저장에 실패했습니다 (재시작 후 꺼질 수 있음)")
+        }
+        if msg.contains("proxy disabled, but failed to save settings") {
+            return String(localized: "프록시는 꺼졌지만 설정 저장에 실패했습니다 (재시작 후 다시 켜질 수 있음)")
         }
         return msg
     }
