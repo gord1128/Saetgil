@@ -109,7 +109,7 @@ struct SettingsView: View {
 
     private func proxyDirty(against baseline: SettingsModel) -> Bool {
         proxyURLDraft.trimmingCharacters(in: .whitespacesAndNewlines) != baseline.proxyURL
-            || proxyUserDraft.trimmingCharacters(in: .whitespacesAndNewlines) != baseline.proxyUser
+            || proxyUserDraft != baseline.proxyUser
             || proxyPasswordDraft != baseline.proxyPassword
     }
 
