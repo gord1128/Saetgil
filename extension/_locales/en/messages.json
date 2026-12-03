@@ -1,0 +1,101 @@
+{
+  "extName": {
+    "message": "Saetgil"
+  },
+  "extDescription": {
+    "message": "Browser connection extension for Saetgil"
+  },
+  "openSettings": {
+    "message": "Open Settings"
+  },
+  "checking": {
+    "message": "Checking"
+  },
+  "resync": {
+    "message": "Sync Again"
+  },
+  "syncing": {
+    "message": "Syncing…"
+  },
+  "openApp": {
+    "message": "Open Saetgil"
+  },
+  "feedbackStatusFailed": {
+    "message": "Unable to check status"
+  },
+  "feedbackProxyConflict": {
+    "message": "Proxy conflict persists"
+  },
+  "feedbackDaemonUnreachable": {
+    "message": "Not responding"
+  },
+  "feedbackSyncDone": {
+    "message": "Synced"
+  },
+  "rowConnection": {
+    "message": "Connection"
+  },
+  "transportNativeHost": {
+    "message": "Native Host"
+  },
+  "transportHttpFallback": {
+    "message": "HTTP Fallback"
+  },
+  "rowPort": {
+    "message": "Port"
+  },
+  "rowExcluded": {
+    "message": "Excluded"
+  },
+  "excludedDomainsOne": {
+    "message": "$COUNT$ domain",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "excludedDomainsOther": {
+    "message": "$COUNT$ domains",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "statusUnreachable": {
+    "message": "Not Responding"
+  },
+  "statusProxyConflict": {
+    "message": "Conflict with Another Proxy Extension"
+  },
+  "statusDisconnected": {
+    "message": "Disconnected"
+  },
+  "statusConnected": {
+    "message": "Saetgil Connected"
+  },
+  "siteNeedsServer": {
+    "message": "$HOST$ · Server required",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "siteIpBlock": {
+    "message": "This Site: IP Blocked"
+  },
+  "siteGeo451": {
+    "message": "This Site: Restricted (451)"
+  },
+  "siteOk": {
+    "message": "This Site: OK"
+  },
+  "badgeTitleIpBlock": {
+    "message": "Saetgil: This site is IP-blocked (Server required)"
+  },
+  "badgeTitleGeo451": {
+    "message": "Saetgil: This site restricts access from Korea (451, Server required)"
+  }
+}

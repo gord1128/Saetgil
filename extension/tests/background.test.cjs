@@ -5,6 +5,25 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const script = fs.readFileSync(`${__dirname}/../background.js`, 'utf8');
+const koMessages = JSON.parse(fs.readFileSync(`${__dirname}/../_locales/ko/messages.json`, 'utf8'));
+function koTranslator(key, substitutions) {
+  const entry = koMessages[key];
+  if (!entry) return '';
+  let out = entry.message;
+  const subs = Array.isArray(substitutions)
+    ? substitutions
+    : substitutions !== undefined && substitutions !== null
+      ? [substitutions]
+      : [];
+  if (entry.placeholders) {
+    for (const [name, def] of Object.entries(entry.placeholders)) {
+      const idx = Number(String(def.content).replace(/^\$/, '')) - 1;
+      const val = idx >= 0 && idx < subs.length ? String(subs[idx]) : '';
+      out = out.replace(new RegExp(`\\$${name}\\$`, 'gi'), val);
+    }
+  }
+  return out;
+}
 const off = { enabled: false, proxy_port: 0, generation: 0 };
 const on = (port) => ({ enabled: true, proxy_port: port, generation: 1 });
 const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
@@ -93,6 +112,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     TextEncoder,
     URL,
     chrome: {
+      i18n: { getMessage: koTranslator },
       runtime,
       action,
       storage: {

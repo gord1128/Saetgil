@@ -92,21 +92,21 @@ final class StatusMenu: NSObject {
             entry.item.representedObject = entry.choice.rawValue
             serverMenu.addItem(entry.item)
         }
-        let server = NSMenuItem(title: "서버", action: nil, keyEquivalent: "")
+        let server = NSMenuItem(title: String(localized: "서버"), action: nil, keyEquivalent: "")
         server.submenu = serverMenu
         menu.addItem(server)
         menu.addItem(.separator())
-        updateItem = command("업데이트 설치…", key: "", #selector(openUpdateSettings))
+        updateItem = command(String(localized: "업데이트 설치…"), key: "", #selector(openUpdateSettings))
         updateItem.isHidden = true
         menu.addItem(updateItem)
-        let settings = command("설정…", key: ",", #selector(openSettings))
+        let settings = command(String(localized: "설정…"), key: ",", #selector(openSettings))
         if #available(macOS 27.0, *) {
             settings.preferredImageVisibility = .hidden  // macOS 27 adds a gear to Settings items
         }
         menu.addItem(settings)
-        menu.addItem(command("샛길 열기", key: "", #selector(openMain)))
+        menu.addItem(command(String(localized: "샛길 열기"), key: "", #selector(openMain)))
         menu.addItem(.separator())
-        menu.addItem(command("샛길 종료", key: "q", #selector(quit)))
+        menu.addItem(command(String(localized: "샛길 종료"), key: "q", #selector(quit)))
         item.menu = menu
 
         // The main queue, not RunLoop.main: it also runs while the menu is open (event tracking).
@@ -131,10 +131,11 @@ final class StatusMenu: NSObject {
         let state = client.effectiveState
         if let button = item.button {
             button.image = MenuBarGlyphImage.image(for: MenuBarGlyph(state))
-            button.setAccessibilityLabel("샛길: \(state.menuLabel)")
+            button.setAccessibilityLabel(String(localized: "샛길: \(state.menuLabel)"))
         }
         let extensionConnected = client.reachable && client.metrics.ext_connected
-        extensionItem.title = "브라우저 확장: \(extensionConnected ? "연결됨" : "연결 해제됨")"
+        let extensionStatus = extensionConnected ? String(localized: "연결됨") : String(localized: "연결 해제됨")
+        extensionItem.title = String(localized: "브라우저 확장: \(extensionStatus)")
         let current = ServerChoice(config: client.config)
         for entry in serverItems {
             entry.item.title = entry.choice.menuTitle(wireGuard: client.wireGuardServer)

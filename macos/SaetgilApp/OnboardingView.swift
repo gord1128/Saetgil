@@ -51,13 +51,13 @@ struct OnboardingView: View {
                 .frame(width: 64, height: 64)
                 .accessibilityHidden(true)
 
-            Text(model.connected ? "브라우저 확장 연결됨" : "브라우저 확장 설치 필요")
+            Text(model.connected ? String(localized: "브라우저 확장 연결됨") : String(localized: "브라우저 확장 설치 필요"))
                 .font(.system(size: 15, weight: .bold))
                 .padding(.top, 14)
 
             Text(model.connected
-                 ? "이제 샛길이 브라우저에서 동작합니다."
-                 : "샛길을 쓰려면 브라우저에 확장을 설치해야 합니다. 설치하기 전까지는 샛길이 동작하지 않습니다.")
+                 ? String(localized: "이제 샛길이 브라우저에서 동작합니다.")
+                 : String(localized: "샛길을 쓰려면 브라우저에 확장을 설치해야 합니다. 설치하기 전까지는 샛길이 동작하지 않습니다."))
                 .font(.system(size: 13))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -116,7 +116,7 @@ struct OnboardingView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
-                    Button(pathCopied ? "복사됨" : "경로 복사") {
+                    Button(pathCopied ? String(localized: "복사됨") : String(localized: "경로 복사")) {
                         actions.copyFolderPath()
                         pathCopied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {

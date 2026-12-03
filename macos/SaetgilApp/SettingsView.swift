@@ -3,10 +3,19 @@ import SwiftUI
 // MARK: - Tabs
 
 enum SettingsTab: String, CaseIterable {
-    case general = "일반"
-    case connection = "연결"
-    case advanced = "고급"
-    case history = "기록"
+    case general
+    case connection
+    case advanced
+    case history
+
+    var title: String {
+        switch self {
+        case .general: return String(localized: "일반")
+        case .connection: return String(localized: "연결")
+        case .advanced: return String(localized: "고급")
+        case .history: return String(localized: "기록")
+        }
+    }
 
     var symbol: String {
         switch self {
@@ -168,7 +177,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 12)
-                    Text(model.extensionConnected ? "연결됨" : "연결 해제됨")
+                    Text(model.extensionConnected ? String(localized: "연결됨") : String(localized: "연결 해제됨"))
                     Button("설치 안내…") { actions.showInstallGuide() }
                         .controlSize(.small)
                 }
@@ -316,7 +325,7 @@ struct SettingsView: View {
                     }
                     HStack(spacing: 8) {
                         Spacer(minLength: 12)
-                        Button(model.proxyTesting ? "확인 중…" : "연결 테스트") {
+                        Button(model.proxyTesting ? String(localized: "확인 중…") : String(localized: "연결 테스트")) {
                             actions.testProxy(proxyURLDraft, proxyUserDraft, proxyPasswordDraft)
                         }
                         .disabled(model.proxyTesting)
@@ -344,16 +353,16 @@ struct SettingsView: View {
     }
 
     private var wireGuardRowText: String {
-        guard model.hasWireGuardConfig, let name = model.wireGuard?.name else { return "구성 없음" }
+        guard model.hasWireGuardConfig, let name = model.wireGuard?.name else { return String(localized: "구성 없음") }
         return "\(name) · \(wireGuardStateText)"
     }
 
     private var wireGuardStateText: String {
         switch model.wireGuardState {
-        case "up": return "연결됨"
-        case "connecting": return "연결 중…"
-        case "error": return "오류"
-        default: return "끔"
+        case "up": return String(localized: "연결됨")
+        case "connecting": return String(localized: "연결 중…")
+        case "error": return String(localized: "오류")
+        default: return String(localized: "끔")
         }
     }
 
@@ -370,13 +379,13 @@ struct SettingsView: View {
     private var advancedTab: some View {
         Form {
             Section("제외된 도메인") {
-                StringListEditor(title: "제외된 도메인", items: model.splitSuffixes) { next in
+                StringListEditor(title: String(localized: "제외된 도메인"), items: model.splitSuffixes) { next in
                     actions.applyAdvanced(next.joined(separator: ", "), model.sinkholeIPs.joined(separator: ", "))
                 }
                 .padding(-10)
             }
             Section("차단 IP") {
-                StringListEditor(title: "차단 IP", items: model.sinkholeIPs) { next in
+                StringListEditor(title: String(localized: "차단 IP"), items: model.sinkholeIPs) { next in
                     actions.applyAdvanced(model.splitSuffixes.joined(separator: ", "), next.joined(separator: ", "))
                 }
                 .padding(-10)
@@ -415,11 +424,11 @@ struct SettingsView: View {
         .formStyle(.grouped)
     }
 
-    private func countRow(_ title: String, _ value: UInt64) -> some View {
+    private func countRow(_ title: LocalizedStringKey, _ value: UInt64) -> some View {
         HStack {
             Text(title)
             Spacer(minLength: 12)
-            Text("\(value)건")
+            Text(String(localized: "\(Int(clamping: value))건"))
                 .foregroundStyle(.secondary)
         }
     }

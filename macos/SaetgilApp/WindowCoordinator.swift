@@ -31,7 +31,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         let host = NSHostingController(rootView: MainScreen(client: client))
         host.safeAreaRegions = []
         let win = NSWindow(contentViewController: host)
-        win.title = "샛길"
+        win.title = String(localized: "샛길")
         win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
@@ -77,7 +77,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
             defer: false
         )
         win.contentView = container
-        win.title = target.rawValue
+        win.title = target.title
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.toolbarStyle = .preference
@@ -110,7 +110,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         guard let win = settingsWindow else { return }
         let contentHeight = settingsContentSize(tab: tab, client: client).height
         settingsTab = tab
-        win.title = tab.rawValue
+        win.title = tab.title
         win.toolbar?.selectedItemIdentifier = Self.identifier(for: tab)
         fitSettings(contentHeight: contentHeight, animate: animate)
     }
@@ -162,7 +162,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
             defer: false
         )
         sheet.contentViewController = host
-        sheet.title = "브라우저 확장"
+        sheet.title = String(localized: "브라우저 확장")
         sheet.titlebarAppearsTransparent = true
         sheet.titleVisibility = .hidden
         sheet.isReleasedWhenClosed = false
@@ -191,9 +191,9 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     func confirmQuit(client: DaemonClient) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "샛길을 종료하면 우회가 중단됩니다."
-        alert.addButton(withTitle: "종료")
-        alert.addButton(withTitle: "취소")
+        alert.messageText = String(localized: "샛길을 종료하면 우회가 중단됩니다.")
+        alert.addButton(withTitle: String(localized: "종료"))
+        alert.addButton(withTitle: String(localized: "취소"))
         alert.buttons.first?.hasDestructiveAction = true
         if alert.runModal() == .alertFirstButtonReturn {
             client.quitAll()
@@ -229,10 +229,10 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     ) -> NSToolbarItem? {
         guard let tab = Self.tab(for: itemIdentifier) else { return nil }
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-        item.label = tab.rawValue
-        item.paletteLabel = tab.rawValue
-        item.toolTip = tab.rawValue
-        item.image = NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.rawValue)
+        item.label = tab.title
+        item.paletteLabel = tab.title
+        item.toolTip = tab.title
+        item.image = NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.title)
         item.target = self
         item.action = #selector(selectSettingsTab(_:))
         return item

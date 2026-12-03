@@ -112,7 +112,7 @@ struct SettingsScreen: View {
                     switch result {
                     case .success:
                         client.proxyTestSucceeded = true
-                        client.proxyTestResult = "저장됨"
+                        client.proxyTestResult = String(localized: "저장됨")
                         let shown = client.proxyResultGeneration
                         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                             if client.proxyResultGeneration == shown {
@@ -132,7 +132,7 @@ struct SettingsScreen: View {
             openRecoveryLog: { client.openRecoveryLog() },
             resetSession: {
                 client.resetSession { ok in
-                    let message = "세션 초기화에 실패했습니다"
+                    let message = String(localized: "세션 초기화에 실패했습니다")
                     if ok {
                         if client.lastErrorMessage == message {
                             client.lastErrorMessage = nil
@@ -156,7 +156,7 @@ struct SettingsScreen: View {
             suffixes = normalized
         case .failure(let error):
             advancedFeedbackIsError = true
-            advancedFeedback = "도메인 형식이 아닙니다: \(error.raw)"
+            advancedFeedback = String(localized: "도메인 형식이 아닙니다: \(error.raw)")
             return
         }
         let ips = sinkholeDraft
@@ -165,7 +165,7 @@ struct SettingsScreen: View {
             .filter { !$0.isEmpty }
         for ip in ips where !isValidIPAddress(ip) {
             advancedFeedbackIsError = true
-            advancedFeedback = "잘못된 IP 주소: \(ip)"
+            advancedFeedback = String(localized: "잘못된 IP 주소: \(ip)")
             return
         }
 
@@ -176,10 +176,11 @@ struct SettingsScreen: View {
         client.saveConfig(next) { result in
             switch result {
             case .success:
+                let applied = String(localized: "적용됨")
                 advancedFeedbackIsError = false
-                advancedFeedback = "적용됨"
+                advancedFeedback = applied
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                    if advancedFeedback == "적용됨" {
+                    if advancedFeedback == applied {
                         advancedFeedback = nil
                     }
                 }

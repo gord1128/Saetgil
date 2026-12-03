@@ -1,0 +1,189 @@
+/* App & Menu Bar */
+"샛길" = "Saetgil";
+"샛길: %@" = "Saetgil: %@";
+"샛길 열기" = "Open Saetgil";
+"샛길 종료" = "Quit Saetgil";
+"설정" = "Settings";
+"설정…" = "Settings…";
+"업데이트 설치…" = "Install Update…";
+"브라우저 확장: %@" = "Browser Extension: %@";
+"서버" = "Server";
+"연결" = "Connection";
+
+/* Connection State & Status Lines */
+"연결됨" = "Connected";
+"연결 중…" = "Connecting…";
+"연결 해제됨" = "Disconnected";
+"연결 안 됨" = "Not Connected";
+"브라우저 확장 연결 해제됨" = "Browser Extension Disconnected";
+"응답 없음" = "Not Responding";
+"직접 우회" = "Direct Bypass";
+"끔" = "Off";
+"우회하지 않음" = "Not Bypassing";
+"샛길을 다시 열어 주세요" = "Reopen Saetgil";
+
+/* Server Card & Choices */
+"프록시" = "Proxy";
+"WireGuard 서버" = "WireGuard Server";
+"프록시 서버" = "Proxy Server";
+"구성 파일 필요" = "Configuration Required";
+"서버 주소 필요" = "Server Address Required";
+"서버 끔" = "Server Off";
+"IP 차단 사이트는 열리지 않음" = "IP-blocked sites won’t open";
+"서버: %@, %@" = "Server: %@, %@";
+"연결…" = "Connect…";
+
+/* Countries */
+"일본" = "Japan";
+"미국" = "United States";
+"네덜란드" = "Netherlands";
+"스위스" = "Switzerland";
+"독일" = "Germany";
+"싱가포르" = "Singapore";
+"영국" = "United Kingdom";
+"캐나다" = "Canada";
+"프랑스" = "France";
+"루마니아" = "Romania";
+"폴란드" = "Poland";
+"노르웨이" = "Norway";
+"멕시코" = "Mexico";
+"스웨덴" = "Sweden";
+"홍콩" = "Hong Kong";
+"대만" = "Taiwan";
+"호주" = "Australia";
+
+/* Settings Tabs */
+"일반" = "General";
+"고급" = "Advanced";
+"기록" = "History";
+
+/* Settings: General */
+"로그인 시 열기" = "Open at Login";
+"브라우저 확장" = "Browser Extension";
+"Aside, Chrome 등 Chromium 브라우저" = "Chromium browsers such as Aside and Chrome";
+"설치 안내…" = "Setup Guide…";
+"확장 폴더" = "Extension Folder";
+"Finder에서 보기" = "Show in Finder";
+"업데이트" = "Updates";
+"버전 %@" = "Version %@";
+"업데이트 확인" = "Check for Updates";
+"확인 중…" = "Checking…";
+"최신 상태입니다" = "Up to date";
+"새 버전 %@" = "Version %@ available";
+"지금 업데이트" = "Update Now";
+"업데이트 중…" = "Updating…";
+
+/* Settings: Connection */
+"자동 복구" = "Automatic Recovery";
+"DNS 오염·SNI 차단을 감지하면 우회" = "Bypass when DNS poisoning or SNI blocking is detected";
+"IP 차단·451로 막힌 사이트에만 사용" = "Used only for IP-blocked or HTTP 451 sites";
+"WireGuard 구성" = "WireGuard Configuration";
+"구성 없음" = "Not Configured";
+"오류" = "Error";
+"가져오기…" = "Import…";
+"가져오기" = "Import";
+"서버 주소" = "Server Address";
+"사용자 이름" = "Username";
+"암호" = "Password";
+"연결 테스트" = "Test Connection";
+"저장" = "Save";
+"저장됨" = "Saved";
+
+/* Settings: Advanced */
+"제외된 도메인" = "Excluded Domains";
+"차단 IP" = "Blocked IPs";
+"%@ 추가" = "Add %@";
+"%@ 제거" = "Remove %@";
+"도메인 형식이 아닙니다: %@" = "Invalid domain: %@";
+"잘못된 IP 주소: %@" = "Invalid IP address: %@";
+"적용됨" = "Applied";
+
+/* Settings: History */
+"오늘" = "Today";
+"복구" = "Recoveries";
+"이번 세션" = "This Session";
+"DoH 복구" = "DoH Recovery";
+"로컬 우회" = "Local Bypass";
+"서버 경유 복구" = "Server Recovery";
+"복구 기록 열기…" = "Open Recovery Log…";
+"세션 초기화" = "Reset Session";
+"세션 초기화에 실패했습니다" = "Failed to reset session";
+
+/* Onboarding */
+"브라우저 확장 연결됨" = "Browser Extension Connected";
+"브라우저 확장 설치 필요" = "Browser Extension Required";
+"이제 샛길이 브라우저에서 동작합니다." = "Saetgil is now active in your browser.";
+"샛길을 쓰려면 브라우저에 확장을 설치해야 합니다. 설치하기 전까지는 샛길이 동작하지 않습니다." = "Install the browser extension to use Saetgil. Saetgil will not work until it is installed.";
+"도움말" = "Help";
+"끌어다 놓기가 안 되나요?" = "Drag and drop not working?";
+"‘압축해제된 확장 프로그램 로드’를 누르고 파일 창에서 ⌘⇧G로 경로를 붙여넣으세요." = "Click “Load unpacked”, then press ⌘⇧G in the file dialog and paste the path.";
+"복사됨" = "Copied";
+"경로 복사" = "Copy Path";
+"기본 브라우저" = "Default Browser";
+"지원하는 Chromium 브라우저를 찾지 못했습니다." = "No supported Chromium browser was found.";
+"주소 복사" = "Copy URL";
+"확장 관리 페이지에서 개발자 모드를 켜고, 샛길 확장 폴더를 페이지로 끌어다 놓으세요." = "Turn on Developer mode on the Extensions page, then drag the Saetgil extension folder onto the page.";
+"Finder에서 확장 폴더 보기" = "Show Extension Folder in Finder";
+"완료" = "Done";
+"나중에" = "Later";
+"확장 페이지 열기" = "Open Extensions Page";
+
+/* Quit Alert */
+"샛길을 종료하면 우회가 중단됩니다." = "Quitting Saetgil will stop bypassing.";
+"종료" = "Quit";
+"취소" = "Cancel";
+
+/* Updater Errors */
+"시스템 설정 › 개인정보 보호 및 보안 › 앱 관리에서 샛길을 허용하세요" = "Allow Saetgil in System Settings › Privacy & Security › App Management";
+"업데이트를 확인할 수 없습니다" = "Unable to check for updates";
+"업데이트 설치에 실패했습니다" = "Failed to install update";
+"업데이트 파일을 내려받지 못했습니다" = "Failed to download update";
+"파일 무결성 확인에 실패했습니다" = "Update verification failed";
+"업데이트 압축을 풀지 못했습니다" = "Failed to extract update";
+"업데이트 앱 정보가 올바르지 않습니다" = "Invalid update bundle";
+"업데이트 서명 확인에 실패했습니다" = "Update signature verification failed";
+"설치 스크립트를 찾을 수 없습니다" = "Update installer not found";
+
+/* Daemon & WireGuard Errors */
+"알 수 없는 오류가 발생했습니다" = "An unknown error occurred";
+"프록시 주소는 https:// 또는 http://로 시작해야 합니다" = "Proxy address must start with https:// or http://";
+"프록시 서버 주소를 입력해 주세요" = "Enter a proxy server address";
+"주소에 계정 정보를 넣지 말고 아래 계정·비밀번호 칸을 사용해 주세요" = "Do not include credentials in the address; use the Username and Password fields below";
+"사설·예약 IP는 외부 프록시로 사용할 수 없습니다 (Tailnet 제외)" = "Private or reserved IPs cannot be used as an external proxy (except Tailnet)";
+"외부 공용 프록시는 https:// 주소만 지원합니다" = "Public external proxies require an https:// address";
+"프록시 주소 또는 포트 형식이 올바르지 않습니다" = "Invalid proxy address or port";
+"Tailscale Exit Node가 켜져 있어 공용 외부 프록시를 사용할 수 없습니다" = "Cannot use a public external proxy while Tailscale Exit Node is enabled";
+"연속 실패로 외부 프록시가 잠시 대기 중입니다 (30초 후 재시도)" = "External proxy is paused after repeated failures (retrying in 30s)";
+"외부 프록시 응답 시간이 초과되었습니다" = "External proxy timed out";
+"외부 프록시가 계정·비밀번호를 거부했습니다" = "External proxy rejected the username or password";
+"이 주소는 HTTP CONNECT 프록시가 아닌 것 같습니다 (주소·포트 확인)" = "This address does not appear to be an HTTP CONNECT proxy (check address and port)";
+"외부 프록시 인증 또는 연결이 거부되었습니다 (계정·비밀번호 확인)" = "External proxy rejected authentication or connection (check username and password)";
+"Tailnet 프록시 주소가 Tailnet IP로 확인되지 않습니다 (Tailscale 연결 확인)" = "Tailnet proxy address did not resolve to a Tailnet IP (check Tailscale connection)";
+"프록시 서버 주소 조회 시간이 초과되었습니다" = "Proxy server address lookup timed out";
+"외부 프록시 TLS 연결에 실패했습니다 (인증서·주소 확인)" = "External proxy TLS connection failed (check certificate and address)";
+"프록시 서버 호스트 이름이 올바르지 않습니다" = "Invalid proxy server hostname";
+"외부 프록시가 연결 응답 전에 종료되었습니다" = "External proxy closed before responding";
+"외부 프록시 응답 헤더가 너무 큽니다" = "External proxy response header is too large";
+"프록시 서버 주소를 확인할 수 없습니다" = "Unable to resolve proxy server address";
+"외부 프록시가 설정되지 않았습니다" = "External proxy is not configured";
+"프록시 서버에 연결할 수 없음" = "Unable to connect to proxy server";
+"설정을 저장할 수 없음" = "Unable to save settings";
+"연결 성공" = "Connection succeeded";
+"인증 통과 (시험 대상 연결은 프록시가 거부)" = "Authenticated (probe target refused by proxy)";
+"연결 실패" = "Connection failed";
+"WireGuard 설정 파일이 아닙니다 ([Interface]·PrivateKey 없음)" = "Not a WireGuard configuration file (missing [Interface] or PrivateKey)";
+"WireGuard 설정 파일이 아닙니다 (Address 없음)" = "Not a WireGuard configuration file (missing Address)";
+"WireGuard 설정 파일이 아닙니다 ([Peer]·PublicKey·Endpoint 없음)" = "Not a WireGuard configuration file (missing [Peer], PublicKey, or Endpoint)";
+"Endpoint는 IP 주소여야 합니다" = "Endpoint must be an IP address";
+"WireGuard 설정 파일(.conf)을 선택하세요" = "Choose a WireGuard configuration file (.conf)";
+"설정 파일을 UTF-8 텍스트로 읽을 수 없습니다" = "Unable to read configuration file as UTF-8 text";
+"설정 파일을 저장할 수 없습니다" = "Unable to save configuration file";
+"설정 파일을 가져왔습니다" = "Configuration imported";
+"WireGuard 설정 폴더를 만들 수 없습니다" = "Unable to create WireGuard configuration folder";
+"설정 파일을 쓸 수 없습니다" = "Unable to write configuration file";
+"로그인 시 자동 실행 설정에 실패해 이전 상태로 되돌렸습니다" = "Failed to configure Open at Login; restored previous setting";
+"로그인 시 자동 실행 설정에 실패했습니다 (앱을 /Applications에 설치했는지 확인)" = "Failed to configure Open at Login (check that Saetgil is installed in /Applications)";
+"로그인 항목 설정에 실패했습니다 (%@)" = "Failed to configure login item (%@)";
+"%@ 앱을 찾을 수 없어 주소를 복사했습니다" = "%@ not found; URL copied";
+"%@ 앱을 열지 못해 주소를 복사했습니다" = "Unable to open %@; URL copied";
+"Extension 폴더를 찾을 수 없습니다" = "Extension folder not found";

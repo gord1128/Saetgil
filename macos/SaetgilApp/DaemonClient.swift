@@ -84,6 +84,7 @@ final class DaemonClient: ObservableObject {
     private var menuTrackingObservers: [NSObjectProtocol] = []
     /// Both server flags can be set in configs saved by the old UI; fix that once per launch.
     private var didNormalizeServerChoice = false
+    private var lastLaunchAtLoginError: String? = nil
 
     private static let daemonLabel = "dev.hyeonm9.saetgil.daemon"
     private static let watchdogLabel = "dev.hyeonm9.saetgil.watchdog"
@@ -185,69 +186,90 @@ final class DaemonClient: ObservableObject {
         )
     }
 
+    private static var unreachableProxyMessage: String {
+        String(localized: "프록시 서버에 연결할 수 없음")
+    }
+
     static func localizeDaemonError(_ raw: String) -> String {
         let msg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if msg.isEmpty {
-            return "알 수 없는 오류가 발생했습니다"
+            return String(localized: "알 수 없는 오류가 발생했습니다")
         }
         if msg.contains("proxy URL must start with https:// or http://") {
-            return "프록시 주소는 https:// 또는 http://로 시작해야 합니다"
+            return String(localized: "프록시 주소는 https:// 또는 http://로 시작해야 합니다")
         }
         if msg.contains("missing proxy host") {
-            return "프록시 서버 주소를 입력해 주세요"
+            return String(localized: "프록시 서버 주소를 입력해 주세요")
         }
         if msg.contains("proxy URL must not contain credentials") {
-            return "주소에 계정 정보를 넣지 말고 아래 계정·비밀번호 칸을 사용해 주세요"
+            return String(localized: "주소에 계정 정보를 넣지 말고 아래 계정·비밀번호 칸을 사용해 주세요")
         }
         if msg.contains("private or reserved external proxy IP") {
-            return "사설·예약 IP는 외부 프록시로 사용할 수 없습니다 (Tailnet 제외)"
+            return String(localized: "사설·예약 IP는 외부 프록시로 사용할 수 없습니다 (Tailnet 제외)")
         }
         if msg.contains("public external proxy requires https://") {
-            return "외부 공용 프록시는 https:// 주소만 지원합니다"
+            return String(localized: "외부 공용 프록시는 https:// 주소만 지원합니다")
         }
         if msg.contains("invalid IPv6 host") || msg.contains("invalid port") {
-            return "프록시 주소 또는 포트 형식이 올바르지 않습니다"
+            return String(localized: "프록시 주소 또는 포트 형식이 올바르지 않습니다")
         }
         if msg.contains("double tunneling blocked") {
-            return "Tailscale Exit Node가 켜져 있어 공용 외부 프록시를 사용할 수 없습니다"
+            return String(localized: "Tailscale Exit Node가 켜져 있어 공용 외부 프록시를 사용할 수 없습니다")
         }
         if msg.contains("circuit open") {
-            return "연속 실패로 외부 프록시가 잠시 대기 중입니다 (30초 후 재시도)"
+            return String(localized: "연속 실패로 외부 프록시가 잠시 대기 중입니다 (30초 후 재시도)")
         }
         if msg.contains("TLS handshake timeout")
             || msg.contains("CONNECT response timeout")
             || msg.contains("CONNECT read timeout") {
-            return "외부 프록시 응답 시간이 초과되었습니다"
+            return String(localized: "외부 프록시 응답 시간이 초과되었습니다")
         }
         if msg.contains("rejected CONNECT: 407") {
-            return "외부 프록시가 계정·비밀번호를 거부했습니다"
+            return String(localized: "외부 프록시가 계정·비밀번호를 거부했습니다")
         }
         if msg.contains("not an HTTP CONNECT proxy") {
-            return "이 주소는 HTTP CONNECT 프록시가 아닌 것 같습니다 (주소·포트 확인)"
+            return String(localized: "이 주소는 HTTP CONNECT 프록시가 아닌 것 같습니다 (주소·포트 확인)")
         }
         if msg.contains("rejected CONNECT") {
-            return "외부 프록시 인증 또는 연결이 거부되었습니다 (계정·비밀번호 확인)"
+            return String(localized: "외부 프록시 인증 또는 연결이 거부되었습니다 (계정·비밀번호 확인)")
         }
         if msg.contains("did not resolve to a tailnet address") {
-            return "Tailnet 프록시 주소가 Tailnet IP로 확인되지 않습니다 (Tailscale 연결 확인)"
+            return String(localized: "Tailnet 프록시 주소가 Tailnet IP로 확인되지 않습니다 (Tailscale 연결 확인)")
         }
         if msg.contains("host lookup timeout") {
-            return "프록시 서버 주소 조회 시간이 초과되었습니다"
+            return String(localized: "프록시 서버 주소 조회 시간이 초과되었습니다")
         }
         if msg.contains("external proxy TLS error") {
-            return "외부 프록시 TLS 연결에 실패했습니다 (인증서·주소 확인)"
+            return String(localized: "외부 프록시 TLS 연결에 실패했습니다 (인증서·주소 확인)")
         }
         if msg.contains("invalid TLS server name") {
-            return "프록시 서버 호스트 이름이 올바르지 않습니다"
+            return String(localized: "프록시 서버 호스트 이름이 올바르지 않습니다")
         }
         if msg.contains("external proxy closed before CONNECT response") {
-            return "외부 프록시가 연결 응답 전에 종료되었습니다"
+            return String(localized: "외부 프록시가 연결 응답 전에 종료되었습니다")
         }
         if msg.contains("external proxy CONNECT header too large") {
-            return "외부 프록시 응답 헤더가 너무 큽니다"
+            return String(localized: "외부 프록시 응답 헤더가 너무 큽니다")
         }
         if msg.contains("resolved to no usable addresses") {
-            return "프록시 서버 주소를 확인할 수 없습니다"
+            return String(localized: "프록시 서버 주소를 확인할 수 없습니다")
+        }
+        if msg == "외부 프록시가 설정되지 않았습니다" {
+            return String(localized: "외부 프록시가 설정되지 않았습니다")
+        }
+        return msg
+    }
+
+    static func localizeDaemonMessage(_ raw: String) -> String {
+        let msg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = [
+            "연결 성공",
+            "인증 통과 (시험 대상 연결은 프록시가 거부)",
+        ]
+        for prefix in prefixes where msg.hasPrefix(prefix) {
+            let localized = String(localized: String.LocalizationValue(prefix))
+            let suffix = String(msg.dropFirst(prefix.count))
+            return localized + suffix
         }
         return msg
     }
@@ -292,7 +314,7 @@ final class DaemonClient: ObservableObject {
                     if let snap = st.metrics {
                         self.metrics = snap
                     }
-                    if self.lastErrorMessage == "프록시 서버에 연결할 수 없음" {
+                    if self.lastErrorMessage == Self.unreachableProxyMessage {
                         self.lastErrorMessage = nil
                     }
                     if !self.configLoaded {
@@ -304,7 +326,7 @@ final class DaemonClient: ObservableObject {
                         self.enabled = false
                         self.proxyPort = 0
                     }
-                    self.lastErrorMessage = "프록시 서버에 연결할 수 없음"
+                    self.lastErrorMessage = Self.unreachableProxyMessage
                     if self.isUpdatingLaunchAtLogin || self.reconnectInFlight {
                         // Daemon owner swap or reconnect in progress: keep showing "connecting",
                         // and never respawn here (it would steal the single-instance lock).
@@ -374,13 +396,13 @@ final class DaemonClient: ObservableObject {
                         self.lastErrorMessage = nil
                         completion?(.success(saved))
                     } else {
-                        let msg = Self.localizeDaemonError(reply.error ?? "설정을 저장할 수 없음")
+                        let msg = reply.error.map(Self.localizeDaemonError) ?? String(localized: "설정을 저장할 수 없음")
                         self.config = previousConfig
                         self.lastErrorMessage = msg
                         completion?(.failure(DaemonMessageError(message: msg)))
                     }
                 case .failure:
-                    let msg = "설정을 저장할 수 없음"
+                    let msg = String(localized: "설정을 저장할 수 없음")
                     self.config = previousConfig
                     self.lastErrorMessage = msg
                     completion?(.failure(DaemonMessageError(message: msg)))
@@ -431,7 +453,7 @@ final class DaemonClient: ObservableObject {
                         self.hasCompletedInitialCheck = true
                         self.isReconnecting = false
                     }
-                    self.lastErrorMessage = "프록시 서버에 연결할 수 없음"
+                    self.lastErrorMessage = Self.unreachableProxyMessage
                 }
             }
         }
@@ -471,13 +493,13 @@ final class DaemonClient: ObservableObject {
                 case .success(let r):
                     self.proxyTestSucceeded = r.ok
                     if r.ok {
-                        self.proxyTestResult = r.message ?? "연결 성공"
+                        self.proxyTestResult = r.message.map(Self.localizeDaemonMessage) ?? String(localized: "연결 성공")
                     } else {
-                        self.proxyTestResult = Self.localizeDaemonError(r.error ?? "연결 실패")
+                        self.proxyTestResult = r.error.map(Self.localizeDaemonError) ?? String(localized: "연결 실패")
                     }
                 case .failure:
                     self.proxyTestSucceeded = false
-                    self.proxyTestResult = "프록시 서버에 연결할 수 없음"
+                    self.proxyTestResult = Self.unreachableProxyMessage
                 }
             }
         }
@@ -556,16 +578,16 @@ final class DaemonClient: ObservableObject {
         }
 
         if !seenInterface || !hasPrivateKey {
-            return "WireGuard 설정 파일이 아닙니다 ([Interface]·PrivateKey 없음)"
+            return String(localized: "WireGuard 설정 파일이 아닙니다 ([Interface]·PrivateKey 없음)")
         }
         if !hasAddress {
-            return "WireGuard 설정 파일이 아닙니다 (Address 없음)"
+            return String(localized: "WireGuard 설정 파일이 아닙니다 (Address 없음)")
         }
         if !seenPeer || !hasPublicKey || endpointValue == nil {
-            return "WireGuard 설정 파일이 아닙니다 ([Peer]·PublicKey·Endpoint 없음)"
+            return String(localized: "WireGuard 설정 파일이 아닙니다 ([Peer]·PublicKey·Endpoint 없음)")
         }
         if let endpoint = endpointValue, !isNumericIPPort(endpoint) {
-            return "Endpoint는 IP 주소여야 합니다"
+            return String(localized: "Endpoint는 IP 주소여야 합니다")
         }
         return nil
     }
@@ -637,8 +659,8 @@ final class DaemonClient: ObservableObject {
         panel.canChooseDirectories = false
         panel.canCreateDirectories = false
         panel.allowedContentTypes = [UTType(filenameExtension: "conf") ?? .data]
-        panel.message = "WireGuard 설정 파일(.conf)을 선택하세요"
-        panel.prompt = "가져오기"
+        panel.message = String(localized: "WireGuard 설정 파일(.conf)을 선택하세요")
+        panel.prompt = String(localized: "가져오기")
         if let window {
             panel.beginSheetModal(for: window) { [weak self] response in
                 guard let self, response == .OK, let url = panel.url else { return }
@@ -653,7 +675,7 @@ final class DaemonClient: ObservableObject {
     private func applyWireGuardExitConfig(from url: URL) {
         guard let data = try? Data(contentsOf: url),
               let text = String(data: data, encoding: .utf8) else {
-            showWireGuardImportFeedback("설정 파일을 UTF-8 텍스트로 읽을 수 없습니다", isError: true)
+            showWireGuardImportFeedback(String(localized: "설정 파일을 UTF-8 텍스트로 읽을 수 없습니다"), isError: true)
             return
         }
         if let problem = Self.wireGuardConfigValidationError(text) {
@@ -666,13 +688,13 @@ final class DaemonClient: ObservableObject {
             showWireGuardImportFeedback(err.message, isError: true)
             return
         } catch {
-            showWireGuardImportFeedback("설정 파일을 저장할 수 없습니다", isError: true)
+            showWireGuardImportFeedback(String(localized: "설정 파일을 저장할 수 없습니다"), isError: true)
             return
         }
 
         hasWireGuardExitConfig = true
         wireGuardServer = Self.loadWireGuardServerLabel()
-        showWireGuardImportFeedback("설정 파일을 가져왔습니다", isError: false)
+        showWireGuardImportFeedback(String(localized: "설정 파일을 가져왔습니다"), isError: false)
         // Only now is the choice valid; write both server flags the way the picker does.
         saveConfig(ServerChoice.wireGuard.applied(to: config))
     }
@@ -688,7 +710,7 @@ final class DaemonClient: ObservableObject {
                 attributes: [.posixPermissions: 0o700]
             )
         } catch {
-            throw WireGuardImportError(message: "WireGuard 설정 폴더를 만들 수 없습니다")
+            throw WireGuardImportError(message: String(localized: "WireGuard 설정 폴더를 만들 수 없습니다"))
         }
         // An older install may have left the folder world-readable.
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
@@ -696,7 +718,7 @@ final class DaemonClient: ObservableObject {
         let tmp = dir.appendingPathComponent(".exit.conf.\(UUID().uuidString).tmp").path
         let fd = tmp.withCString { open($0, O_CREAT | O_EXCL | O_WRONLY, 0o600) }
         guard fd >= 0 else {
-            throw WireGuardImportError(message: "설정 파일을 쓸 수 없습니다")
+            throw WireGuardImportError(message: String(localized: "설정 파일을 쓸 수 없습니다"))
         }
 
         let bytes = Array(text.utf8)
@@ -717,7 +739,7 @@ final class DaemonClient: ObservableObject {
 
         guard wrote, rename(tmp, wireGuardExitConfigURL.path) == 0 else {
             unlink(tmp)
-            throw WireGuardImportError(message: "설정 파일을 저장할 수 없습니다")
+            throw WireGuardImportError(message: String(localized: "설정 파일을 저장할 수 없습니다"))
         }
     }
 
@@ -829,22 +851,24 @@ final class DaemonClient: ObservableObject {
                 self.launchAtLogin = actual
                 var messages: [String] = []
                 if rolledBack {
-                    messages.append("로그인 시 자동 실행 설정에 실패해 이전 상태로 되돌렸습니다")
+                    messages.append(String(localized: "로그인 시 자동 실행 설정에 실패해 이전 상태로 되돌렸습니다"))
                 } else if !allSucceeded || actual != enabled {
                     messages.append(
-                        "로그인 시 자동 실행 설정에 실패했습니다 (앱을 /Applications에 설치했는지 확인)"
+                        String(localized: "로그인 시 자동 실행 설정에 실패했습니다 (앱을 /Applications에 설치했는지 확인)")
                     )
                 }
                 if let loginItemError {
                     messages.append(loginItemError)
                 }
                 if messages.isEmpty {
-                    if self.lastErrorMessage?.hasPrefix("로그인 시 자동 실행 설정에 실패") == true
-                        || self.lastErrorMessage?.hasPrefix("로그인 항목 설정에 실패") == true {
+                    if let previous = self.lastLaunchAtLoginError, self.lastErrorMessage == previous {
                         self.lastErrorMessage = nil
                     }
+                    self.lastLaunchAtLoginError = nil
                 } else {
-                    self.lastErrorMessage = messages.joined(separator: " ")
+                    let combined = messages.joined(separator: " ")
+                    self.lastLaunchAtLoginError = combined
+                    self.lastErrorMessage = combined
                 }
             }
         }
@@ -873,7 +897,7 @@ final class DaemonClient: ObservableObject {
             }
             return nil
         } catch {
-            return "로그인 항목 설정에 실패했습니다 (\(error.localizedDescription))"
+            return String(localized: "로그인 항목 설정에 실패했습니다 (\(error.localizedDescription))")
         }
     }
 
@@ -942,8 +966,8 @@ final class DaemonClient: ObservableObject {
     /// to open the page.
     @discardableResult
     func openExtensionsPage(in browser: ChromiumBrowser) -> Bool {
-        let notFound = "\(browser.name) 앱을 찾을 수 없어 주소를 복사했습니다"
-        let openFailed = "\(browser.name) 앱을 열지 못해 주소를 복사했습니다"
+        let notFound = String(localized: "\(browser.name) 앱을 찾을 수 없어 주소를 복사했습니다")
+        let openFailed = String(localized: "\(browser.name) 앱을 열지 못해 주소를 복사했습니다")
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID),
               let pageURL = URL(string: browser.extensionsURL) else {
             copyExtensionsURL(browser.extensionsURL)
@@ -1038,7 +1062,9 @@ final class DaemonClient: ObservableObject {
         return nil
     }
 
-    private static let missingExtensionFolderMessage = "Extension 폴더를 찾을 수 없습니다"
+    private static var missingExtensionFolderMessage: String {
+        String(localized: "Extension 폴더를 찾을 수 없습니다")
+    }
 
     func openExtensionFolder() {
         guard let folder = resolvedExtensionFolderURL() else {

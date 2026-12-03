@@ -1,0 +1,101 @@
+{
+  "extName": {
+    "message": "샛길"
+  },
+  "extDescription": {
+    "message": "샛길 브라우저 연결 확장"
+  },
+  "openSettings": {
+    "message": "설정 열기"
+  },
+  "checking": {
+    "message": "확인 중"
+  },
+  "resync": {
+    "message": "다시 동기화"
+  },
+  "syncing": {
+    "message": "동기화 중…"
+  },
+  "openApp": {
+    "message": "샛길 열기"
+  },
+  "feedbackStatusFailed": {
+    "message": "상태를 확인하지 못했습니다"
+  },
+  "feedbackProxyConflict": {
+    "message": "프록시 충돌이 남아 있습니다"
+  },
+  "feedbackDaemonUnreachable": {
+    "message": "데몬 응답 없음"
+  },
+  "feedbackSyncDone": {
+    "message": "동기화 완료"
+  },
+  "rowConnection": {
+    "message": "연결"
+  },
+  "transportNativeHost": {
+    "message": "네이티브 호스트"
+  },
+  "transportHttpFallback": {
+    "message": "HTTP 폴백"
+  },
+  "rowPort": {
+    "message": "포트"
+  },
+  "rowExcluded": {
+    "message": "제외"
+  },
+  "excludedDomainsOne": {
+    "message": "도메인 $COUNT$개",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "excludedDomainsOther": {
+    "message": "도메인 $COUNT$개",
+    "placeholders": {
+      "count": {
+        "content": "$1"
+      }
+    }
+  },
+  "statusUnreachable": {
+    "message": "응답 없음"
+  },
+  "statusProxyConflict": {
+    "message": "다른 프록시 확장과 충돌"
+  },
+  "statusDisconnected": {
+    "message": "연결 해제됨"
+  },
+  "statusConnected": {
+    "message": "샛길 연결됨"
+  },
+  "siteNeedsServer": {
+    "message": "$HOST$ · 서버 경유 필요",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "siteIpBlock": {
+    "message": "이 사이트: IP 차단"
+  },
+  "siteGeo451": {
+    "message": "이 사이트: 접속 제한(451)"
+  },
+  "siteOk": {
+    "message": "이 사이트: 정상"
+  },
+  "badgeTitleIpBlock": {
+    "message": "샛길: 이 사이트는 IP 차단으로 연결되지 않습니다 (서버 필요)"
+  },
+  "badgeTitleGeo451": {
+    "message": "샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)"
+  }
+}

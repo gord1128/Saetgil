@@ -16,6 +16,11 @@
     <string>dev.hyeonm9.saetgil</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>ko</string>
+        <string>en</string>
+    </array>
     <key>CFBundleName</key>
     <string>Saetgil</string>
     <key>CFBundlePackageType</key>

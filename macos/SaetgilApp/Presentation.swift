@@ -29,11 +29,11 @@ enum ConnectionState: Equatable {
 
     var menuLabel: String {
         switch self {
-        case .connected: return "연결됨"
-        case .connecting: return "연결 중…"
-        case .off: return "연결 해제됨"
-        case .extensionDisconnected: return "브라우저 확장 연결 해제됨"
-        case .error: return "응답 없음"
+        case .connected: return String(localized: "연결됨")
+        case .connecting: return String(localized: "연결 중…")
+        case .off: return String(localized: "연결 해제됨")
+        case .extensionDisconnected: return String(localized: "브라우저 확장 연결 해제됨")
+        case .error: return String(localized: "응답 없음")
         }
     }
 }
@@ -52,20 +52,20 @@ struct StatusLines: Equatable {
     init(_ state: ConnectionState) {
         switch state {
         case .connected:
-            primary = "연결됨"
-            secondary = "직접 우회"
+            primary = String(localized: "연결됨")
+            secondary = String(localized: "직접 우회")
         case .connecting:
-            primary = "연결 중…"
+            primary = String(localized: "연결 중…")
             secondary = ""
         case .off:
-            primary = "끔"
-            secondary = "우회하지 않음"
+            primary = String(localized: "끔")
+            secondary = String(localized: "우회하지 않음")
         case .extensionDisconnected:
-            primary = "연결됨"
-            secondary = "브라우저 확장 연결 해제됨"
+            primary = String(localized: "연결됨")
+            secondary = String(localized: "브라우저 확장 연결 해제됨")
         case .error:
-            primary = "응답 없음"
-            secondary = "샛길을 다시 열어 주세요"
+            primary = String(localized: "응답 없음")
+            secondary = String(localized: "샛길을 다시 열어 주세요")
         }
     }
 }
@@ -106,9 +106,9 @@ enum ServerChoice: String, CaseIterable, Equatable {
 
     var title: String {
         switch self {
-        case .off: return "끔"
+        case .off: return String(localized: "끔")
         case .wireGuard: return "WireGuard"
-        case .proxy: return "프록시"
+        case .proxy: return String(localized: "프록시")
         }
     }
 
@@ -133,13 +133,6 @@ enum ServerChoice: String, CaseIterable, Equatable {
 struct WireGuardServerLabel: Equatable {
     let name: String
     let countryCode: String?
-
-    private static let countryNames: [String: String] = [
-        "JP": "일본", "US": "미국", "NL": "네덜란드", "CH": "스위스", "DE": "독일",
-        "SG": "싱가포르", "GB": "영국", "CA": "캐나다", "FR": "프랑스", "RO": "루마니아",
-        "PL": "폴란드", "NO": "노르웨이", "MX": "멕시코", "SE": "스웨덴", "HK": "홍콩",
-        "TW": "대만", "AU": "호주",
-    ]
 
     static func parse(_ conf: String) -> WireGuardServerLabel? {
         var inPeer = false
@@ -201,8 +194,26 @@ struct WireGuardServerLabel: Equatable {
     }
 
     var countryName: String? {
-        guard let countryCode else { return nil }
-        return Self.countryNames[countryCode]
+        switch countryCode {
+        case "JP": return String(localized: "일본")
+        case "US": return String(localized: "미국")
+        case "NL": return String(localized: "네덜란드")
+        case "CH": return String(localized: "스위스")
+        case "DE": return String(localized: "독일")
+        case "SG": return String(localized: "싱가포르")
+        case "GB": return String(localized: "영국")
+        case "CA": return String(localized: "캐나다")
+        case "FR": return String(localized: "프랑스")
+        case "RO": return String(localized: "루마니아")
+        case "PL": return String(localized: "폴란드")
+        case "NO": return String(localized: "노르웨이")
+        case "MX": return String(localized: "멕시코")
+        case "SE": return String(localized: "스웨덴")
+        case "HK": return String(localized: "홍콩")
+        case "TW": return String(localized: "대만")
+        case "AU": return String(localized: "호주")
+        default: return nil
+        }
     }
 
     var display: String {
@@ -236,35 +247,35 @@ struct ServerCardText: Equatable {
                     subtitle = wireGuardError
                     isWarning = true
                 } else if !hasWireGuardConfig {
-                    subtitle = "구성 파일 필요"
+                    subtitle = String(localized: "구성 파일 필요")
                     isWarning = true
                 } else {
-                    subtitle = "WireGuard 서버"
+                    subtitle = String(localized: "WireGuard 서버")
                     isWarning = false
                 }
             } else {
                 title = "WireGuard"
-                subtitle = "구성 파일 필요"
+                subtitle = String(localized: "구성 파일 필요")
                 isWarning = true
             }
         case .proxy:
             let host = URL(string: proxyURL)?.host ?? proxyURL
             if let proxyError {
-                title = host.isEmpty ? "프록시" : host
+                title = host.isEmpty ? String(localized: "프록시") : host
                 subtitle = proxyError
                 isWarning = true
             } else if host.isEmpty {
-                title = "프록시"
-                subtitle = "서버 주소 필요"
+                title = String(localized: "프록시")
+                subtitle = String(localized: "서버 주소 필요")
                 isWarning = true
             } else {
                 title = host
-                subtitle = "프록시 서버"
+                subtitle = String(localized: "프록시 서버")
                 isWarning = false
             }
         case .off:
-            title = "서버 끔"
-            subtitle = "IP 차단 사이트는 열리지 않음"
+            title = String(localized: "서버 끔")
+            subtitle = String(localized: "IP 차단 사이트는 열리지 않음")
             isWarning = false
         }
     }

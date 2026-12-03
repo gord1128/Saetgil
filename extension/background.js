@@ -153,10 +153,21 @@ function updateActionBadge() {
 }
 
 // Tab-specific block badge; the global badge (updateActionBadge) stays untouched.
-const TAB_BLOCK_TITLES = {
-  ip_block: "샛길: 이 사이트는 IP 차단으로 연결되지 않습니다 (서버 필요)",
-  geo451: "샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)",
+const TAB_BLOCK_TITLE_KEYS = {
+  ip_block: "badgeTitleIpBlock",
+  geo451: "badgeTitleGeo451",
 };
+
+function tabBlockTitle(kind) {
+  const key = TAB_BLOCK_TITLE_KEYS[kind];
+  if (!key) return "";
+  return globalThis.chrome?.i18n?.getMessage?.(key) || key;
+}
+
+function allTabBlockTitles() {
+  return Object.keys(TAB_BLOCK_TITLE_KEYS).map(tabBlockTitle).filter(Boolean);
+}
+
 // Chromium resets a tab's badge text when its page commits, and the error (or 451) page
 // commits after the webRequest event that marked it: apply the mark again once it has loaded.
 const pendingTabMarks = new Map();
@@ -167,12 +178,12 @@ function applyTabMark(tabId, kind) {
     if (!action || typeof action.setBadgeText !== "function") return;
     action.setBadgeText({ tabId, text: "!" });
     action.setBadgeBackgroundColor?.({ tabId, color: "#d97706" });
-    action.setTitle?.({ tabId, title: TAB_BLOCK_TITLES[kind] });
+    action.setTitle?.({ tabId, title: tabBlockTitle(kind) });
   } catch {}
 }
 
 function markTabBlocked(tabId, kind) {
-  if (!(tabId >= 0) || !TAB_BLOCK_TITLES[kind]) return;
+  if (!(tabId >= 0) || !TAB_BLOCK_TITLE_KEYS[kind]) return;
   pendingTabMarks.set(tabId, kind);
   applyTabMark(tabId, kind);
 }
@@ -194,7 +205,7 @@ async function clearTabBlocked(tabId) {
     const action = globalThis.chrome?.action;
     if (!action || typeof action.getTitle !== "function") return;
     const title = await action.getTitle({ tabId });
-    if (!Object.values(TAB_BLOCK_TITLES).includes(title)) return;
+    if (!allTabBlockTitles().includes(title)) return;
     // Null removes the tab-specific text so the global badge applies again.
     action.setBadgeText({ tabId, text: null });
     // Title and color cannot be removed per tab (null throws), only replaced: follow the

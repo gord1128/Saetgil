@@ -120,8 +120,8 @@ struct MainWindowView: View {
     private var extensionCard: some View {
         cardLabel(
             icon: "puzzlepiece.extension",
-            title: "브라우저 확장",
-            subtitle: model.extensionConnected ? "연결됨" : "연결 해제됨",
+            title: String(localized: "브라우저 확장"),
+            subtitle: model.extensionConnected ? String(localized: "연결됨") : String(localized: "연결 해제됨"),
             warning: false
         ) {
             if !model.extensionConnected {

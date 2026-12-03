@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>샛길</title>
+  <title data-i18n="extName">Saetgil</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -177,8 +177,8 @@
 <body>
   <header class="header">
     <img class="app-icon" src="icons/icon-32.png" width="20" height="20" alt="" />
-    <h1>샛길</h1>
-    <button id="settings-btn" class="icon-btn" type="button" aria-label="설정 열기" title="설정 열기">
+    <h1 data-i18n="extName">Saetgil</h1>
+    <button id="settings-btn" class="icon-btn" type="button" data-i18n-aria-label="openSettings" data-i18n-title="openSettings" aria-label="Open Settings" title="Open Settings">
       <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
         <circle cx="12" cy="12" r="3" />
@@ -190,7 +190,7 @@
     <section class="block" aria-live="polite">
       <div class="block-head">
         <span id="connection-icon" class="status-icon" aria-hidden="true"></span>
-        <h2 id="connection-title">확인 중</h2>
+        <h2 id="connection-title" data-i18n="checking">Checking</h2>
       </div>
       <dl id="connection-rows" class="rows"></dl>
     </section>
@@ -205,8 +205,8 @@
   </main>
 
   <div class="actions">
-    <button id="sync-btn" class="secondary" type="button">다시 동기화</button>
-    <button id="open-btn" class="primary" type="button">샛길 열기</button>
+    <button id="sync-btn" class="secondary" type="button" data-i18n="resync">Sync Again</button>
+    <button id="open-btn" class="primary" type="button" data-i18n="openApp">Open Saetgil</button>
   </div>
   <p id="sync-feedback" class="feedback" aria-live="polite"></p>
 

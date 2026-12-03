@@ -21,6 +21,8 @@ jobs:
         run: node --test "extension/tests/**/*.test.cjs"
       - name: Run Swift unit tests
         run: bash scripts/test-swift.sh
+      - name: Run localization test
+        run: bash scripts/tests/l10n-test.sh
       - name: Run uninstall script test
         run: bash scripts/tests/uninstall-test.sh
       - name: Run migration script test

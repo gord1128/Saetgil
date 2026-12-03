@@ -1,4 +1,24 @@
-const text = globalThis.SaetgilPopupText;
+function t(key, substitutions) {
+  return globalThis.chrome?.i18n?.getMessage?.(key, substitutions) || key;
+}
+
+function applyI18n() {
+  const uiLang = globalThis.chrome?.i18n?.getUILanguage?.();
+  if (uiLang) {
+    document.documentElement.lang = uiLang;
+  }
+  for (const el of document.querySelectorAll("[data-i18n]")) {
+    el.textContent = t(el.dataset.i18n);
+  }
+  for (const el of document.querySelectorAll("[data-i18n-title]")) {
+    el.title = t(el.dataset.i18nTitle);
+  }
+  for (const el of document.querySelectorAll("[data-i18n-aria-label]")) {
+    el.setAttribute("aria-label", t(el.dataset.i18nAriaLabel));
+  }
+}
+
+const text = globalThis.SaetgilPopupText.create(t);
 const hasChrome = Boolean(globalThis.chrome?.runtime?.sendMessage);
 let feedbackTimer = null;
 
@@ -111,26 +131,27 @@ document.getElementById("sync-btn").addEventListener("click", () => {
   const btn = document.getElementById("sync-btn");
   if (!hasChrome) return;
   btn.disabled = true;
-  btn.textContent = "동기화 중…";
+  btn.textContent = t("syncing");
   showFeedback("", "");
 
   chrome.runtime.sendMessage({ type: "saetgil_sync" }, () => {
     void chrome.runtime.lastError;
     btn.disabled = false;
-    btn.textContent = "다시 동기화";
+    btn.textContent = t("resync");
     loadStatus((st) => {
       loadSiteStatus(st);
       if (!st) {
-        showFeedback("상태를 확인하지 못했습니다", "warn");
+        showFeedback(t("feedbackStatusFailed"), "warn");
       } else if (st.proxyConflict) {
-        showFeedback("프록시 충돌이 남아 있습니다", "warn");
+        showFeedback(t("feedbackProxyConflict"), "warn");
       } else if (st.daemonReachable === false) {
-        showFeedback("데몬 응답 없음", "err");
+        showFeedback(t("feedbackDaemonUnreachable"), "err");
       } else {
-        showFeedback("동기화 완료", "ok");
+        showFeedback(t("feedbackSyncDone"), "ok");
       }
     });
   });
 });
 
+applyI18n();
 loadStatus(loadSiteStatus);

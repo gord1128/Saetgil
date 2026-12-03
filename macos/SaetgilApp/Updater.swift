@@ -10,7 +10,9 @@ final class Updater: ObservableObject {
 
     nonisolated static let latestReleaseURL = URL(string: "https://api.github.com/repos/gord1128/Saetgil/releases/latest")!
     nonisolated static let expectedBundleID = "dev.hyeonm9.saetgil"
-    nonisolated static let appManagementErrorMessage = "시스템 설정 › 개인정보 보호 및 보안 › 앱 관리에서 샛길을 허용하세요"
+    nonisolated static var appManagementErrorMessage: String {
+        String(localized: "시스템 설정 › 개인정보 보호 및 보안 › 앱 관리에서 샛길을 허용하세요")
+    }
 
     @Published private(set) var state: UpdateState = .idle
 
@@ -57,7 +59,7 @@ final class Updater: ObservableObject {
                 }
             } catch {
                 guard !Task.isCancelled, let self else { return }
-                self.state = .failed("업데이트를 확인할 수 없습니다")
+                self.state = .failed(String(localized: "업데이트를 확인할 수 없습니다"))
             }
         }
     }
@@ -100,7 +102,7 @@ final class Updater: ObservableObject {
                     if logText.contains("Operation not permitted") || logText.contains("Permission denied") {
                         message = Self.appManagementErrorMessage
                     } else {
-                        message = "업데이트 설치에 실패했습니다"
+                        message = String(localized: "업데이트 설치에 실패했습니다")
                     }
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -112,7 +114,7 @@ final class Updater: ObservableObject {
             } catch UpdaterFailure.message(let message) {
                 self?.state = .failed(message)
             } catch {
-                self?.state = .failed("업데이트 설치에 실패했습니다")
+                self?.state = .failed(String(localized: "업데이트 설치에 실패했습니다"))
             }
         }
     }
@@ -139,7 +141,7 @@ final class Updater: ObservableObject {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw UpdaterFailure.message("업데이트를 확인할 수 없습니다")
+            throw UpdaterFailure.message(String(localized: "업데이트를 확인할 수 없습니다"))
         }
         return data
     }
@@ -153,7 +155,7 @@ final class Updater: ObservableObject {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               let text = String(data: data, encoding: .utf8) else {
-            throw UpdaterFailure.message("업데이트 파일을 내려받지 못했습니다")
+            throw UpdaterFailure.message(String(localized: "업데이트 파일을 내려받지 못했습니다"))
         }
         return text
     }
@@ -167,7 +169,7 @@ final class Updater: ObservableObject {
         let (tempURL, response) = try await URLSession.shared.download(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             try? FileManager.default.removeItem(at: tempURL)
-            throw UpdaterFailure.message("업데이트 파일을 내려받지 못했습니다")
+            throw UpdaterFailure.message(String(localized: "업데이트 파일을 내려받지 못했습니다"))
         }
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path) {
@@ -193,13 +195,13 @@ final class Updater: ObservableObject {
 
         guard sha256Matches(fileAt: zipURL, expectedLine: shaLine) else {
             try? fm.removeItem(at: zipURL)
-            throw UpdaterFailure.message("파일 무결성 확인에 실패했습니다")
+            throw UpdaterFailure.message(String(localized: "파일 무결성 확인에 실패했습니다"))
         }
 
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
         let dittoStatus = runSync("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, workDir.path])
         guard dittoStatus == 0 else {
-            throw UpdaterFailure.message("업데이트 압축을 풀지 못했습니다")
+            throw UpdaterFailure.message(String(localized: "업데이트 압축을 풀지 못했습니다"))
         }
 
         let extractedApp = workDir.appendingPathComponent("Saetgil.app", isDirectory: true)
@@ -210,17 +212,17 @@ final class Updater: ObservableObject {
               plist["CFBundleIdentifier"] as? String == expectedBundleID,
               let bundleShortVersion = plist["CFBundleShortVersionString"] as? String,
               AppVersion(bundleShortVersion) == candidate.version else {
-            throw UpdaterFailure.message("업데이트 앱 정보가 올바르지 않습니다")
+            throw UpdaterFailure.message(String(localized: "업데이트 앱 정보가 올바르지 않습니다"))
         }
 
         let codesignStatus = runSync("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
         guard codesignStatus == 0 else {
-            throw UpdaterFailure.message("업데이트 서명 확인에 실패했습니다")
+            throw UpdaterFailure.message(String(localized: "업데이트 서명 확인에 실패했습니다"))
         }
 
         let installerScript = extractedApp.appendingPathComponent("Contents/Resources/install-app.sh")
         guard fm.fileExists(atPath: installerScript.path) else {
-            throw UpdaterFailure.message("설치 스크립트를 찾을 수 없습니다")
+            throw UpdaterFailure.message(String(localized: "설치 스크립트를 찾을 수 없습니다"))
         }
 
         let logURL = updatesDir.appendingPathComponent("install-\(candidate.version.string).log")
