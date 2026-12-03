@@ -12,6 +12,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     private var onboardingSheet: NSWindow?
     private weak var client: DaemonClient?
     private let settingsSelection = SettingsSelection()
+    private var settingsHost: NSView?
     private var settingsTab: SettingsTab {
         get { settingsSelection.tab }
         set { settingsSelection.tab = newValue }
@@ -59,13 +60,24 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         }
 
         settingsTab = target
-        let host = NSHostingController(rootView: SettingsRoot(client: client, selection: settingsSelection))
+        let size = settingsContentSize(tab: target, client: client)
+        let host = NSHostingView(rootView: SettingsRoot(client: client, selection: settingsSelection))
         host.safeAreaRegions = []
         host.sizingOptions = []
-        let win = NSWindow(contentViewController: host)
-        win.setContentSize(settingsContentSize(tab: target, client: client))
+        host.frame = NSRect(origin: .zero, size: size)
+        host.autoresizingMask = [.width, .minYMargin]
+        let container = NSView(frame: host.frame)
+        container.clipsToBounds = true
+        container.addSubview(host)
+        settingsHost = host
+        let win = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.contentView = container
         win.title = target.rawValue
-        win.styleMask = [.titled, .closable, .miniaturizable]
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.toolbarStyle = .preference
@@ -92,13 +104,21 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
     }
 
     /// Switches the tab inside the one hosted view (no new view, so nothing blanks out) and
-    /// resizes the window around it with the top edge held still.
+    /// resizes the window around it with the top edge held still. The hosted view takes the new
+    /// tab's final height before the resize and stays pinned to the top, so the animation only
+    /// reveals or covers its bottom; the Form never relayouts or scrolls mid-animation.
     private func setSettingsContent(_ tab: SettingsTab, client: DaemonClient, animate: Bool) {
-        guard let win = settingsWindow else { return }
+        guard let win = settingsWindow, let host = settingsHost, let container = host.superview else { return }
         let oldFrame = win.frame
         let chromeHeight = max(0, win.frame.height - win.contentLayoutRect.height)
         let contentSize = settingsContentSize(tab: tab, client: client)
 
+        host.frame = NSRect(
+            x: 0,
+            y: container.bounds.height - contentSize.height,
+            width: container.bounds.width,
+            height: contentSize.height
+        )
         settingsTab = tab
         win.title = tab.rawValue
         win.toolbar?.selectedItemIdentifier = Self.identifier(for: tab)
