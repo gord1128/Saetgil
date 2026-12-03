@@ -78,7 +78,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
             pendingMainAfterOnboarding = true
         }
 
-        let view = OnboardingView(client: client) { [weak self] in
+        let view = LegacyOnboardingView(client: client) { [weak self] in
             self?.onboardingWindow?.close()
         }
 
@@ -86,7 +86,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
             let host = NSHostingController(rootView: view)
             host.safeAreaRegions = []
             win.contentViewController = host
-            win.setContentSize(NSSize(width: OnboardingView.windowSize.width, height: OnboardingView.windowSize.height))
+            win.setContentSize(NSSize(width: LegacyOnboardingView.windowSize.width, height: LegacyOnboardingView.windowSize.height))
             NSApp.setActivationPolicy(.regular)
             win.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -103,7 +103,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
         win.isMovableByWindowBackground = true
         win.backgroundColor = .clear
         win.isOpaque = false
-        win.setContentSize(NSSize(width: OnboardingView.windowSize.width, height: OnboardingView.windowSize.height))
+        win.setContentSize(NSSize(width: LegacyOnboardingView.windowSize.width, height: LegacyOnboardingView.windowSize.height))
         win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self

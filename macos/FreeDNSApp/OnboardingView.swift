@@ -1,410 +1,293 @@
 import AppKit
 import SwiftUI
 
+struct OnboardingModel {
+    var browsers: [ChromiumBrowser]
+    var defaultBrowserID: String?
+    var selectedID: String?
+    var connected: Bool
+    var extensionFolder: URL?
+}
+
+struct OnboardingActions {
+    var select: (ChromiumBrowser) -> Void
+    var openExtensionsPage: (ChromiumBrowser) -> Void
+    var revealFolder: () -> Void
+    var copyFolderPath: () -> Void
+    var copyExtensionsURL: () -> Void
+    var close: () -> Void
+}
+
 struct OnboardingView: View {
-    static let windowSize = CGSize(width: 400, height: 470)
+    static let width: CGFloat = 360
 
-    @ObservedObject var client: DaemonClient
-    var onComplete: () -> Void
+    let model: OnboardingModel
+    let actions: OnboardingActions
 
-    @State private var step = 1
-    @State private var openedPage = false
+    @State private var showHelp = false
     @State private var pathCopied = false
-    @State private var urlCopied = false
-    @State private var selectedBrowserBundleID: String? = nil
-    @State private var showManualHelp = false
 
-    private var connected: Bool { client.metrics.ext_connected }
-
-    private var installedBrowsers: [ChromiumBrowser] { client.installedBrowsers }
-
-    /// The picked browser, or the chooser's preference while the user has not picked one.
-    private var chosenBrowser: ChromiumBrowser? {
-        if let selectedBrowserBundleID,
-           let selected = installedBrowsers.first(where: { $0.bundleID == selectedBrowserBundleID }) {
-            return selected
+    /// The row that actions target: the picked one, then the system default, then the first row.
+    private var selectedBrowser: ChromiumBrowser? {
+        if let selectedID = model.selectedID,
+           let picked = model.browsers.first(where: { $0.bundleID == selectedID }) {
+            return picked
         }
-        return client.preferredBrowser
+        if let defaultBrowserID = model.defaultBrowserID,
+           let preferred = model.browsers.first(where: { $0.bundleID == defaultBrowserID }) {
+            return preferred
+        }
+        return model.browsers.first
     }
 
-    private var chosenBrowserName: String { chosenBrowser?.name ?? "브라우저" }
-
-    private var browserSelection: Binding<String> {
-        Binding(
-            get: { chosenBrowser?.bundleID ?? installedBrowsers.first?.bundleID ?? "" },
-            set: { selectedBrowserBundleID = $0 }
-        )
+    private var visibleBrowsers: [ChromiumBrowser] {
+        model.connected ? Array([selectedBrowser].compactMap { $0 }) : model.browsers
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            LuminousGlassBackground(isOn: true)
+        VStack(spacing: 0) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 64, height: 64)
 
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 5) {
-                    Capsule()
-                        .fill(step == 1 ? FreeDNSTheme.accent : Color.primary.opacity(0.20))
-                        .frame(width: step == 1 ? 18 : 6, height: 4)
-                    Capsule()
-                        .fill(step == 2 ? FreeDNSTheme.accent : Color.primary.opacity(0.20))
-                        .frame(width: step == 2 ? 18 : 6, height: 4)
-                }
-                .animation(.easeInOut(duration: 0.2), value: step)
-                .padding(.top, 40)
+            Text(model.connected ? "브라우저 확장 연결됨" : "브라우저 확장 설치 필요")
+                .font(.system(size: 15, weight: .bold))
+                .padding(.top, 14)
 
-                if step == 1 {
-                    connectStep
-                } else {
-                    readyStep
-                }
+            Text(model.connected
+                 ? "이제 샛길이 브라우저에서 동작합니다."
+                 : "샛길을 쓰려면 브라우저에 확장을 설치해야 합니다. 설치하기 전까지는 샛길이 동작하지 않습니다.")
+                .font(.system(size: 13))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 8)
 
-                Spacer(minLength: 0)
-
-                footer
-            }
-            .padding(.horizontal, 22)
-            .padding(.bottom, 20)
-        }
-        .frame(width: Self.windowSize.width, height: Self.windowSize.height)
-        .foregroundColor(FreeDNSTheme.textPrimary)
-        .onAppear(perform: reset)
-        .onChange(of: client.onboardingSessionID) { reset() }
-        .onChange(of: connected) { _, isConnected in
-            guard isConnected, step == 1 else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                if client.metrics.ext_connected && step == 1 {
-                    step = 2
-                }
-            }
-        }
-    }
-
-    // MARK: - Step 1: connect extension
-
-    private var connectStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("브라우저에 확장 추가")
-                        .font(FreeDNSTheme.suitSemiBold(18))
-                    Text("처음 한 번만 하면 됩니다.")
-                        .font(FreeDNSTheme.suitRegular(12))
-                        .foregroundColor(FreeDNSTheme.textSecondary)
-                }
-                Spacer(minLength: 10)
-                if installedBrowsers.count > 1 {
-                    Picker("브라우저", selection: browserSelection) {
-                        ForEach(installedBrowsers) { browser in
-                            Text(browser.name).tag(browser.bundleID)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(width: 134)
-                }
-            }
-
-            if installedBrowsers.isEmpty {
-                noSupportedBrowser
+            if model.browsers.isEmpty {
+                noBrowserNotice
+                    .padding(.top, 15)
             } else {
-                GlassPanel(tier: .primary, cornerRadius: 16) {
-                    stepRow(1, done: openedPage || connected,
-                            title: "확장 관리 페이지 열기",
-                            detail: "\(chosenBrowserName)에서 바로 열립니다") {
-                        Button("열기") {
-                            if let browser = chosenBrowser {
-                                client.openExtensionsPage(in: browser)
-                            } else {
-                                client.copyExtensionsURL()
-                            }
-                            openedPage = true
-                        }
-                        .buttonStyle(SecondaryPillButtonStyle(compact: true))
-                    }
-
-                    HairlineDivider(inset: 50)
-
-                    stepRow(2, done: connected,
-                            title: "개발자 모드 켜기",
-                            detail: "페이지 오른쪽 위 스위치") {
-                        EmptyView()
-                    }
-
-                    HairlineDivider(inset: 50)
-
-                    stepRow(3, done: connected,
-                            title: "폴더를 페이지로 끌어다 놓기",
-                            detail: "오른쪽 폴더를 \(chosenBrowserName) 창에 드롭") {
-                        ExtensionDragTile(folderURL: client.resolvedExtensionFolderURL())
-                    }
+                browserCard
+                    .padding(.top, 15)
+                if !model.connected {
+                    hint
+                        .padding(.top, 16)
                 }
-
-                connectionStatus
-
-                manualFallback
             }
+
+            Spacer(minLength: 12)
+
+            footer
+                .padding(.top, 10)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 26)
+        .padding(.bottom, 24)
+        .frame(width: Self.width)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .topTrailing) {
+            helpButton
+                .padding(.top, 25)
+                .padding(.trailing, 16)
         }
     }
 
-    /// Shown when no supported Chromium browser is installed: point at the extension page
-    /// address instead of an "open" action that cannot work.
-    private var noSupportedBrowser: some View {
-        GlassPanel(tier: .primary, cornerRadius: 16) {
+    // MARK: - Help
+
+    private var helpButton: some View {
+        Button {
+            showHelp.toggle()
+        } label: {
+            Image(systemName: "questionmark.circle.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(.tertiary)
+        }
+        .buttonStyle(.plain)
+        .help("도움말")
+        .accessibilityLabel("도움말")
+        .popover(isPresented: $showHelp, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("지원하는 Chromium 브라우저를 찾지 못했습니다.")
-                    .font(FreeDNSTheme.suitMedium(12.5))
-                Text("확장 관리 페이지 주소를 복사해 브라우저 주소창에 붙여넣으세요.")
-                    .font(FreeDNSTheme.suitRegular(11))
-                    .foregroundColor(FreeDNSTheme.textSecondary)
+                Text("끌어다 놓기가 안 되나요?")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("‘압축해제된 확장 프로그램 로드’를 누르고 파일 창에서 ⌘⇧G로 경로를 붙여넣으세요.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Spacer()
-                    Button(urlCopied ? "복사됨" : "주소 복사") {
-                        client.copyExtensionsURL()
-                        urlCopied = true
+                    Button(pathCopied ? "복사됨" : "경로 복사") {
+                        actions.copyFolderPath()
+                        pathCopied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                            urlCopied = false
+                            pathCopied = false
                         }
                     }
-                    .buttonStyle(SecondaryPillButtonStyle(compact: true))
+                    .controlSize(.small)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(14)
+            .frame(width: 250)
         }
     }
 
-    private var connectionStatus: some View {
-        HStack(spacing: 8) {
-            StatusDot(
-                color: connected ? FreeDNSTheme.statusGreen : FreeDNSTheme.statusAmber,
-                size: 6,
-                activeHalo: true
-            )
-            Text(connected ? "브라우저 확장 연결됨" : "확장이 추가되면 자동으로 넘어갑니다")
-                .font(FreeDNSTheme.suitMedium(12))
-                .foregroundColor(connected ? FreeDNSTheme.statusGreen : FreeDNSTheme.textSecondary)
-            Spacer()
-        }
-        .padding(.horizontal, 4)
-        .animation(.easeInOut(duration: 0.2), value: connected)
-    }
+    // MARK: - Browsers
 
-    private var manualFallback: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { showManualHelp.toggle() }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: showManualHelp ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                    Text("끌어다 놓기가 안 되나요?")
-                        .font(FreeDNSTheme.suitRegular(11.5))
+    private var browserCard: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(visibleBrowsers.enumerated()), id: \.element.id) { index, browser in
+                if index > 0 {
+                    Divider()
+                        .padding(.leading, 52)
                 }
-                .foregroundColor(FreeDNSTheme.textSecondary)
-                .contentShape(Rectangle())
+                browserRow(browser)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .fill(Color.primary.opacity(0.05))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func browserRow(_ browser: ChromiumBrowser) -> some View {
+        let isDefault = browser.bundleID == model.defaultBrowserID
+        let row = HStack(spacing: 12) {
+            browserIcon(browser)
+                .frame(width: 24, height: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(browser.name)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(isDefault ? "기본 브라우저" : "기본 브라우저 아님")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            if model.connected {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 15))
+                    Text("연결됨")
+                        .font(.system(size: 13))
+                }
+                .foregroundStyle(.green)
+            } else {
+                Text("연결 안 됨")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 50)
+        .contentShape(Rectangle())
+
+        return Group {
+            if model.connected {
+                row
+            } else {
+                Button {
+                    actions.select(browser)
+                } label: {
+                    row
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func browserIcon(_ browser: ChromiumBrowser) -> some View {
+        Group {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                    .resizable()
+                    .interpolation(.high)
+            } else {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(Color.secondary.opacity(0.18))
+                    .overlay(
+                        Image(systemName: "globe")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    )
+            }
+        }
+    }
+
+    private var noBrowserNotice: some View {
+        VStack(spacing: 10) {
+            Text("지원하는 Chromium 브라우저를 찾지 못했습니다.")
+                .font(.system(size: 13))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("주소 복사") {
+                actions.copyExtensionsURL()
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: - Hint
+
+    private var hint: some View {
+        VStack(spacing: 2) {
+            Text("확장 관리 페이지에서 개발자 모드를 켜고, 샛길 확장 폴더를 페이지로 끌어다 놓으세요.")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Finder에서 확장 폴더 보기") {
+                actions.revealFolder()
             }
             .buttonStyle(.plain)
-
-            if showManualHelp {
-                HStack(alignment: .center, spacing: 8) {
-                    Text("‘압축해제된 확장 프로그램 로드’를 누르고 파일 창에서 ⌘⇧G로 경로를 붙여넣으세요.")
-                        .font(FreeDNSTheme.suitRegular(11))
-                        .foregroundColor(FreeDNSTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    Button(pathCopied ? "복사됨" : "경로 복사") {
-                        if client.copyExtensionFolderPath() {
-                            pathCopied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                pathCopied = false
-                            }
-                        }
-                    }
-                    .buttonStyle(SecondaryPillButtonStyle(compact: true))
-                }
-                .padding(.leading, 13)
-                .transition(.opacity)
-            }
+            .font(.system(size: 13))
+            .foregroundStyle(Color.accentColor)
         }
-        .padding(.horizontal, 4)
-    }
-
-    // MARK: - Step 2: ready
-
-    private var readyStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("시작할 준비가 되었습니다")
-                .font(FreeDNSTheme.suitSemiBold(18))
-
-            GlassPanel(tier: .primary, cornerRadius: 16) {
-                promiseRow("정상 사이트 직통")
-                HairlineDivider(inset: 14)
-                promiseRow("방문 기록·URL 비저장")
-                HairlineDivider(inset: 14)
-                promiseRow("다른 맥 앱 인터넷 영향 없음")
-            }
-        }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Footer
 
     private var footer: some View {
-        HStack {
-            if step == 1 {
-                Button("나중에 하기") {
-                    finishOnboarding()
-                }
-                .buttonStyle(.plain)
-                .font(FreeDNSTheme.suitRegular(12))
-                .foregroundColor(FreeDNSTheme.textSecondary)
-            } else {
-                Button("이전") {
-                    step = 1
-                }
-                .buttonStyle(SecondaryPillButtonStyle())
-            }
-            Spacer()
-            if step == 1 {
-                Button("다음") {
-                    step = 2
-                }
-                .buttonStyle(PrimaryPillButtonStyle())
-                .keyboardShortcut(.defaultAction)
-            } else {
-                Button("시작하기") {
-                    finishOnboarding()
-                }
-                .buttonStyle(PrimaryPillButtonStyle())
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func reset() {
-        step = 1
-        openedPage = false
-        pathCopied = false
-        urlCopied = false
-        selectedBrowserBundleID = client.preferredBrowser?.bundleID
-        showManualHelp = false
-    }
-
-    private func finishOnboarding() {
-        var next = client.config
-        next.onboarding_done = true
-        client.saveConfig(next)
-        onComplete()
-    }
-
-    private func stepRow<Trailing: View>(
-        _ number: Int,
-        done: Bool,
-        title: String,
-        detail: String,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
         HStack(spacing: 12) {
-            StepBadge(number: number, done: done)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(FreeDNSTheme.suitMedium(13))
-                Text(detail)
-                    .font(FreeDNSTheme.suitRegular(11))
-                    .foregroundColor(FreeDNSTheme.textSecondary)
-            }
-            Spacer(minLength: 6)
-            trailing()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-    }
-
-    private func promiseRow(_ title: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13.5))
-                .foregroundColor(FreeDNSTheme.statusGreen)
-            Text(title)
-                .font(FreeDNSTheme.suitRegular(13))
-            Spacer()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-    }
-}
-
-private struct StepBadge: View {
-    let number: Int
-    let done: Bool
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .fill(done ? FreeDNSTheme.statusGreen : Color.primary.opacity(0.08))
-            Circle()
-                .strokeBorder(done ? Color.clear : Color.primary.opacity(0.14), lineWidth: 0.8)
-            if done {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(.white)
+            if model.connected {
+                Button {
+                    actions.close()
+                } label: {
+                    Text("완료")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
             } else {
-                Text("\(number)")
-                    .font(FreeDNSTheme.suitSemiBold(11.5).monospacedDigit())
-                    .foregroundColor(FreeDNSTheme.textSecondary)
+                Button {
+                    actions.close()
+                } label: {
+                    Text("나중에")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                Button {
+                    if let browser = selectedBrowser {
+                        actions.openExtensionsPage(browser)
+                    }
+                } label: {
+                    Text("확장 페이지 열기")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(selectedBrowser == nil)
             }
         }
-        .frame(width: 24, height: 24)
-        .animation(.easeInOut(duration: 0.2), value: done)
-    }
-}
-
-/// A Finder-style folder chip that can be dragged straight onto a supported browser's
-/// extensions page (developer mode loads dropped folders as unpacked).
-private struct ExtensionDragTile: View {
-    let folderURL: URL?
-    @State private var isHovered = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        HStack(spacing: 6) {
-            if let folderURL {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: folderURL.path))
-                    .resizable()
-                    .frame(width: 22, height: 22)
-            } else {
-                Image(systemName: "folder.badge.questionmark")
-                    .font(.system(size: 15))
-            }
-            Text("FreeDNS")
-                .font(FreeDNSTheme.suitMedium(11.5))
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(shape.fill(Color.primary.opacity(isHovered ? 0.10 : 0.06)))
-        .overlay(
-            shape.strokeBorder(
-                FreeDNSTheme.accent.opacity(isHovered ? 0.7 : 0.45),
-                style: StrokeStyle(lineWidth: 1, dash: [3, 2.5])
-            )
-        )
-        .contentShape(shape)
-        // Hover and tooltip live in the AppKit drag view: it sits on top and receives the mouse.
-        .overlay(FileURLDragSource(
-            url: folderURL,
-            help: folderURL?.path ?? "확장 폴더를 찾을 수 없습니다",
-            onHover: { isHovered = $0 }
-        ))
-        .opacity(folderURL == nil ? 0.5 : 1)
+        .controlSize(.extraLarge)
+        .buttonBorderShape(.roundedRectangle)
     }
 }
 
 /// Drags the folder itself as a `public.file-url`. SwiftUI's `.onDrag` hands file URLs to the
 /// drop target as a copy under ~/Library/Caches/com.apple.SwiftUI.Drag-*, so the browser would load
 /// that throwaway copy instead of the folder the app keeps in sync.
-private struct FileURLDragSource: NSViewRepresentable {
+struct FileURLDragSource: NSViewRepresentable {
     let url: URL?
     let help: String
     let onHover: (Bool) -> Void
