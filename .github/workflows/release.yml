@@ -102,6 +102,13 @@ jobs:
             echo "Missing Contents/Resources/install-app.sh" >&2
             exit 1
           }
+          # Releases are signed offline (scripts/sign-release.sh) with the key whose public half
+          # the app ships; an app without it could never verify the next update.
+          public_key="$(/usr/libexec/PlistBuddy -c "Print :SaetgilUpdatePublicKey" "$extracted/Contents/Info.plist")"
+          [[ -n "$public_key" ]] || {
+            echo "Missing SaetgilUpdatePublicKey in Info.plist" >&2
+            exit 1
+          }
 
       - name: Create GitHub Release
         env:

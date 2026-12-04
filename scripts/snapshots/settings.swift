@@ -71,7 +71,7 @@ func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
 let sampleCandidate = ReleaseCandidate(
     version: AppVersion("1.1.0")!,
     zipURL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip")!,
-    sha256URL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256")!
+    signatureURL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sig")!
 )
 
 let variants: [(name: String, view: SettingsView, appearance: NSAppearance.Name)] = [

@@ -1,9 +1,10 @@
+import CryptoKit
 import Foundation
 
 func testUpdateLogic() {
     testAppVersionParsingAndOrdering()
     testNewerReleaseFromLatestJSON()
-    testSha256Matches()
+    testUpdateSignature()
     testValidateExtractedUpdate()
     testUpdateOperationGate()
     testPruneOldUpdateCache()
@@ -73,7 +74,7 @@ private func makeReleaseJSON(
 private func testNewerReleaseFromLatestJSON() {
     let current = AppVersion("1.0.0")!
     let zipURL = "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip"
-    let shaURL = "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256"
+    let sigURL = "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sig"
 
     let newerData = makeReleaseJSON(
         tag: "v1.1.0",
@@ -81,21 +82,22 @@ private func testNewerReleaseFromLatestJSON() {
         prerelease: false,
         assets: [
             ("Saetgil-1.1.0.zip", zipURL),
-            ("Saetgil-1.1.0.zip.sha256", shaURL),
+            ("Saetgil-1.1.0.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256"),
+            ("Saetgil-1.1.0.zip.sig", sigURL),
         ]
     )
     let expected = ReleaseCandidate(
         version: AppVersion("1.1.0")!,
         zipURL: URL(string: zipURL)!,
-        sha256URL: URL(string: shaURL)!
+        signatureURL: URL(string: sigURL)!
     )
-    checkEqual(newerRelease(fromLatestJSON: newerData, current: current), expected, "newer release with both assets")
+    checkEqual(newerRelease(fromLatestJSON: newerData, current: current), expected, "newer release with zip and signature")
 
     let evilZip = makeReleaseJSON(
         tag: "v1.1.0",
         assets: [
             ("Saetgil-1.1.0.zip", "https://evil.example/Saetgil-1.1.0.zip"),
-            ("Saetgil-1.1.0.zip.sha256", shaURL),
+            ("Saetgil-1.1.0.zip.sig", sigURL),
         ]
     )
     check(newerRelease(fromLatestJSON: evilZip, current: current) == nil, "rejects non-GitHub zip URL")
@@ -104,25 +106,25 @@ private func testNewerReleaseFromLatestJSON() {
         tag: "v1.1.0",
         assets: [
             ("Saetgil-1.1.0.zip", "https://github.com/other/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip"),
-            ("Saetgil-1.1.0.zip.sha256", "https://github.com/other/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256"),
+            ("Saetgil-1.1.0.zip.sig", "https://github.com/other/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sig"),
         ]
     )
     check(newerRelease(fromLatestJSON: otherRepo, current: current) == nil, "rejects other GitHub repo URL")
 
-    let badShaHost = makeReleaseJSON(
+    let badSigHost = makeReleaseJSON(
         tag: "v1.1.0",
         assets: [
             ("Saetgil-1.1.0.zip", zipURL),
-            ("Saetgil-1.1.0.zip.sha256", "https://evil.example/Saetgil-1.1.0.zip.sha256"),
+            ("Saetgil-1.1.0.zip.sig", "https://evil.example/Saetgil-1.1.0.zip.sig"),
         ]
     )
-    check(newerRelease(fromLatestJSON: badShaHost, current: current) == nil, "rejects non-GitHub sha256 URL")
+    check(newerRelease(fromLatestJSON: badSigHost, current: current) == nil, "rejects non-GitHub signature URL")
 
     let sameData = makeReleaseJSON(
         tag: "v1.0.0",
         assets: [
             ("Saetgil-1.0.0.zip", "https://github.com/gord1128/Saetgil/releases/download/v1.0.0/Saetgil-1.0.0.zip"),
-            ("Saetgil-1.0.0.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v1.0.0/Saetgil-1.0.0.zip.sha256"),
+            ("Saetgil-1.0.0.zip.sig", "https://github.com/gord1128/Saetgil/releases/download/v1.0.0/Saetgil-1.0.0.zip.sig"),
         ]
     )
     check(newerRelease(fromLatestJSON: sameData, current: current) == nil, "same tag yields nil")
@@ -131,20 +133,24 @@ private func testNewerReleaseFromLatestJSON() {
         tag: "v0.9.9",
         assets: [
             ("Saetgil-0.9.9.zip", "https://github.com/gord1128/Saetgil/releases/download/v0.9.9/Saetgil-0.9.9.zip"),
-            ("Saetgil-0.9.9.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v0.9.9/Saetgil-0.9.9.zip.sha256"),
+            ("Saetgil-0.9.9.zip.sig", "https://github.com/gord1128/Saetgil/releases/download/v0.9.9/Saetgil-0.9.9.zip.sig"),
         ]
     )
     check(newerRelease(fromLatestJSON: olderData, current: current) == nil, "older tag yields nil")
 
-    let missingSha = makeReleaseJSON(
+    // Releases from before update signing carry only a .sha256; they are never offered.
+    let unsigned = makeReleaseJSON(
         tag: "v1.1.0",
-        assets: [("Saetgil-1.1.0.zip", zipURL)]
+        assets: [
+            ("Saetgil-1.1.0.zip", zipURL),
+            ("Saetgil-1.1.0.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sha256"),
+        ]
     )
-    check(newerRelease(fromLatestJSON: missingSha, current: current) == nil, "missing sha256 asset yields nil")
+    check(newerRelease(fromLatestJSON: unsigned, current: current) == nil, "missing signature asset yields nil")
 
     let missingZip = makeReleaseJSON(
         tag: "v1.1.0",
-        assets: [("Saetgil-1.1.0.zip.sha256", shaURL)]
+        assets: [("Saetgil-1.1.0.zip.sig", sigURL)]
     )
     check(newerRelease(fromLatestJSON: missingZip, current: current) == nil, "missing zip asset yields nil")
 
@@ -152,7 +158,7 @@ private func testNewerReleaseFromLatestJSON() {
         tag: "v1.1.0-beta",
         assets: [
             ("Saetgil-1.1.0-beta.zip", "https://github.com/gord1128/Saetgil/releases/download/v1.1.0-beta/Saetgil-1.1.0-beta.zip"),
-            ("Saetgil-1.1.0-beta.zip.sha256", "https://github.com/gord1128/Saetgil/releases/download/v1.1.0-beta/Saetgil-1.1.0-beta.zip.sha256"),
+            ("Saetgil-1.1.0-beta.zip.sig", "https://github.com/gord1128/Saetgil/releases/download/v1.1.0-beta/Saetgil-1.1.0-beta.zip.sig"),
         ]
     )
     check(newerRelease(fromLatestJSON: betaTag, current: current) == nil, "prerelease tag yields nil")
@@ -162,7 +168,7 @@ private func testNewerReleaseFromLatestJSON() {
         prerelease: true,
         assets: [
             ("Saetgil-1.1.0.zip", zipURL),
-            ("Saetgil-1.1.0.zip.sha256", shaURL),
+            ("Saetgil-1.1.0.zip.sig", sigURL),
         ]
     )
     check(newerRelease(fromLatestJSON: prereleaseFlag, current: current) == nil, "prerelease flag yields nil")
@@ -172,7 +178,7 @@ private func testNewerReleaseFromLatestJSON() {
         draft: true,
         assets: [
             ("Saetgil-1.1.0.zip", zipURL),
-            ("Saetgil-1.1.0.zip.sha256", shaURL),
+            ("Saetgil-1.1.0.zip.sig", sigURL),
         ]
     )
     check(newerRelease(fromLatestJSON: draftFlag, current: current) == nil, "draft flag yields nil")
@@ -180,35 +186,41 @@ private func testNewerReleaseFromLatestJSON() {
     check(newerRelease(fromLatestJSON: Data("not json".utf8), current: current) == nil, "malformed json yields nil")
 }
 
-private func testSha256Matches() {
+private func testUpdateSignature() {
     let dir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("saetgil-sha-test-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent("saetgil-sig-test-\(UUID().uuidString)", isDirectory: true)
     try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
 
-    let fileURL = dir.appendingPathComponent("Saetgil-1.0.0.zip")
-    let payload = Data("hello saetgil\n".utf8)
-    try! payload.write(to: fileURL)
+    let zipURL = dir.appendingPathComponent("Saetgil-1.1.0.zip")
+    try! Data("release archive\n".utf8).write(to: zipURL)
+    let version = AppVersion("1.1.0")!
+    let key = Curve25519.Signing.PrivateKey()
+    let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
+    let digest = sha256Hex(fileAt: zipURL)!
+    let signature = try! key.signature(for: updateSignatureMessage(version: version, zipSHA256Hex: digest))
+        .base64EncodedString()
 
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
-    proc.arguments = ["-a", "256", fileURL.path]
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    try! proc.run()
-    proc.waitUntilExit()
-    let shasumLine = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)!
-    let actualHex = shasumLine.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+    check(updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature + "\n", publicKeyBase64: publicKey),
+          "release key signature verifies")
 
-    check(actualHex.count == 64, "shasum produced 64 hex chars")
-    check(sha256Matches(fileAt: fileURL, expectedLine: "\(actualHex)  Saetgil-1.0.0.zip\n"), "matches shasum line")
-    check(sha256Matches(fileAt: fileURL, expectedLine: actualHex.uppercased()), "matches uppercase bare hex")
+    let otherKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature, publicKeyBase64: otherKey),
+          "signature from another key fails")
+    check(!updateSignatureIsValid(zipAt: zipURL, version: AppVersion("1.1.1")!, signatureText: signature, publicKeyBase64: publicKey),
+          "signature moved to another version fails")
 
-    let wrongHex = String(repeating: "0", count: 64)
-    check(!sha256Matches(fileAt: fileURL, expectedLine: "\(wrongHex)  Saetgil-1.0.0.zip"), "wrong digest fails")
-    check(!sha256Matches(fileAt: fileURL, expectedLine: "abcd  Saetgil-1.0.0.zip"), "short digest fails")
-    check(!sha256Matches(fileAt: fileURL, expectedLine: ""), "empty line fails")
-    check(!sha256Matches(fileAt: dir.appendingPathComponent("missing.zip"), expectedLine: actualHex), "missing file fails")
+    let tamperedURL = dir.appendingPathComponent("tampered.zip")
+    try! Data("release archive!\n".utf8).write(to: tamperedURL)
+    check(!updateSignatureIsValid(zipAt: tamperedURL, version: version, signatureText: signature, publicKeyBase64: publicKey),
+          "changed archive fails")
+    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: "not base64", publicKeyBase64: publicKey),
+          "garbage signature fails")
+    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature, publicKeyBase64: ""),
+          "missing public key fails")
+    check(!updateSignatureIsValid(zipAt: dir.appendingPathComponent("missing.zip"), version: version,
+                                  signatureText: signature, publicKeyBase64: publicKey),
+          "missing archive fails")
 }
 
 private func testValidateExtractedUpdate() {

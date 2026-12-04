@@ -29,6 +29,8 @@ pub struct AppConfig {
     pub sinkhole_ips: Vec<IpAddr>,
     pub extra_split_suffixes: Vec<String>,
     pub onboarding_done: bool,
+    /// Append one line per recovery to recovery.log; off keeps only the in-memory counters.
+    pub recovery_log_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -45,6 +47,7 @@ impl Default for AppConfig {
             sinkhole_ips: Vec::new(),
             extra_split_suffixes: Vec::new(),
             onboarding_done: false,
+            recovery_log_enabled: true,
         }
     }
 }

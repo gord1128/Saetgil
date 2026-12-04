@@ -49,6 +49,9 @@ struct SettingsScreen: View {
 
     @State private var advancedFeedback: String?
     @State private var advancedFeedbackIsError = false
+    @State private var recoveryLogFeedback: String?
+    @State private var recoveryLogFeedbackIsError = false
+    @State private var diagnosticsFeedback: String?
 
     var body: some View {
         SettingsView(tab: tab, model: model, actions: actions)
@@ -81,7 +84,11 @@ struct SettingsScreen: View {
             errorMessage: client.lastErrorMessage,
             currentVersion: updater.currentVersionString,
             updateState: updater.state,
-            appearance: AppAppearance(rawValue: appearanceRaw) ?? .system
+            appearance: AppAppearance(rawValue: appearanceRaw) ?? .system,
+            recoveryLogEnabled: client.config.recovery_log_enabled,
+            recoveryLogFeedback: recoveryLogFeedback,
+            recoveryLogFeedbackIsError: recoveryLogFeedbackIsError,
+            diagnosticsFeedback: diagnosticsFeedback
         )
     }
 
@@ -151,7 +158,31 @@ struct SettingsScreen: View {
             setAppearance: { appearance in
                 appearanceRaw = appearance.rawValue
                 appearance.apply()
-            }
+            },
+            setRecoveryLogEnabled: { value in
+                var next = client.config
+                next.recovery_log_enabled = value
+                client.saveConfig(next)
+            },
+            clearRecoveryLog: {
+                client.clearRecoveryLog { ok in
+                    recoveryLogFeedbackIsError = !ok
+                    let message = ok ? String(localized: "복구 기록을 지웠습니다") : String(localized: "복구 기록을 지우지 못했습니다")
+                    recoveryLogFeedback = message
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                        if recoveryLogFeedback == message { recoveryLogFeedback = nil }
+                    }
+                }
+            },
+            copyDiagnostics: {
+                client.copyDiagnostics(updateState: updater.state)
+                let message = String(localized: "진단 정보를 복사했습니다")
+                diagnosticsFeedback = message
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    if diagnosticsFeedback == message { diagnosticsFeedback = nil }
+                }
+            },
+            uninstall: { Uninstaller.confirmAndRun(client: client) }
         )
     }
 

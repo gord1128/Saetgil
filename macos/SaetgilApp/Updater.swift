@@ -112,7 +112,7 @@ final class Updater: ObservableObject {
                     Self.appendUpdateLog("download start version=\(candidate.version.string)", to: logURL, truncate: true)
                 }.value
 
-                let shaLine = try await Self.downloadText(from: candidate.sha256URL, userAgent: userAgent)
+                let signatureText = try await Self.downloadText(from: candidate.signatureURL, userAgent: userAgent)
                 let zipURL = updatesDir.appendingPathComponent("Saetgil-\(candidate.version.string).zip")
                 try await Self.downloadFile(from: candidate.zipURL, to: zipURL, userAgent: userAgent) { [weak self] progress in
                     Task { @MainActor [weak self] in
@@ -130,7 +130,7 @@ final class Updater: ObservableObject {
                     try Self.verifyAndExtractUpdate(
                         candidate: candidate,
                         zipURL: zipURL,
-                        shaLine: shaLine,
+                        signatureText: signatureText,
                         updatesDir: updatesDir,
                         logURL: logURL
                     )
@@ -396,7 +396,7 @@ final class Updater: ObservableObject {
     private nonisolated static func verifyAndExtractUpdate(
         candidate: ReleaseCandidate,
         zipURL: URL,
-        shaLine: String,
+        signatureText: String,
         updatesDir: URL,
         logURL: URL
     ) throws -> (workDir: URL, appURL: URL, installerURL: URL) {
@@ -409,9 +409,17 @@ final class Updater: ObservableObject {
             }
         }
 
-        guard sha256Matches(fileAt: zipURL, expectedLine: shaLine) else {
+        // The release key's public half ships in this app; a release that someone other than the
+        // key holder uploaded (a taken-over account or CI) fails here, before anything runs.
+        guard let publicKey = Bundle.main.object(forInfoDictionaryKey: "SaetgilUpdatePublicKey") as? String,
+              updateSignatureIsValid(
+                zipAt: zipURL,
+                version: candidate.version,
+                signatureText: signatureText,
+                publicKeyBase64: publicKey
+              ) else {
             try? fm.removeItem(at: zipURL)
-            throw UpdaterFailure.message(String(localized: "파일 무결성 확인에 실패했습니다"))
+            throw UpdaterFailure.message(String(localized: "업데이트 서명 확인에 실패했습니다"))
         }
 
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
@@ -465,12 +473,12 @@ final class Updater: ObservableObject {
         }
 
         appendUpdateLog("installer spawn", to: logURL)
-        let pid = try spawnDetachedInstaller(
-            scriptPath: installerScript.path,
-            destPath: destPath,
-            sourceBundlePath: extractedApp.path,
+        guard let pid = spawnDetachedBash(
+            arguments: [installerScript.path, "--dest", destPath, "--relaunch", extractedApp.path],
             logPath: logURL.path
-        )
+        ) else {
+            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
+        }
         launchedInstaller = true
 
         DispatchQueue.global(qos: .utility).async {
@@ -486,56 +494,7 @@ final class Updater: ObservableObject {
         }
     }
 
-    /// Spawns `/bin/bash <script> --dest <destPath> --relaunch <sourceBundle>` in its own session
-    /// (`POSIX_SPAWN_SETSID`) so stopping `Saetgil.app` cannot signal the installer's process group.
-    private nonisolated static func spawnDetachedInstaller(
-        scriptPath: String,
-        destPath: String,
-        sourceBundlePath: String,
-        logPath: String
-    ) throws -> pid_t {
-        var attr: posix_spawnattr_t?
-        guard posix_spawnattr_init(&attr) == 0 else {
-            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
-        }
-        defer { posix_spawnattr_destroy(&attr) }
-        guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID)) == 0 else {
-            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
-        }
-
-        var actions: posix_spawn_file_actions_t?
-        guard posix_spawn_file_actions_init(&actions) == 0 else {
-            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
-        }
-        defer { posix_spawn_file_actions_destroy(&actions) }
-
-        guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
-              posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o644) == 0,
-              posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) == 0 else {
-            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
-        }
-
-        let argvStrings = ["/bin/bash", scriptPath, "--dest", destPath, "--relaunch", sourceBundlePath]
-        var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
-        defer { cArgv.compactMap { $0 }.forEach { free($0) } }
-
-        var env = ProcessInfo.processInfo.environment
-        if env["PATH"] == nil {
-            env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-        }
-        let envStrings = env.map { "\($0.key)=\($0.value)" }
-        var cEnv: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
-        defer { cEnv.compactMap { $0 }.forEach { free($0) } }
-
-        var pid: pid_t = 0
-        let rc = posix_spawn(&pid, "/bin/bash", &actions, &attr, &cArgv, &cEnv)
-        guard rc == 0 else {
-            throw UpdaterFailure.message(String(localized: "업데이트 설치에 실패했습니다"))
-        }
-        return pid
-    }
-
-    private nonisolated static func probeAppManagementPermission(destAppURL: URL) throws {
+    nonisolated static func probeAppManagementPermission(destAppURL: URL) throws {
         let fm = FileManager.default
         let probeParent = destAppURL.deletingLastPathComponent()
         let probeURL = probeParent.appendingPathComponent(".saetgil-update-probe-\(ProcessInfo.processInfo.processIdentifier)")
@@ -549,7 +508,7 @@ final class Updater: ObservableObject {
         }
     }
 
-    private nonisolated static func permissionErrorMessage() -> String {
+    nonisolated static func permissionErrorMessage() -> String {
         currentUserIsAdmin() ? appManagementErrorMessage : nonAdminPermissionErrorMessage
     }
 
@@ -604,4 +563,41 @@ final class Updater: ObservableObject {
             return -1
         }
     }
+}
+
+/// Spawns `/bin/bash <arguments…>` in its own session (`POSIX_SPAWN_SETSID`), so stopping
+/// `Saetgil.app` cannot signal the script's process group, with stdin from /dev/null and
+/// stdout/stderr appended to `logPath`. Returns nil when the spawn fails.
+func spawnDetachedBash(arguments: [String], environment overrides: [String: String] = [:], logPath: String) -> pid_t? {
+    var attr: posix_spawnattr_t?
+    guard posix_spawnattr_init(&attr) == 0 else { return nil }
+    defer { posix_spawnattr_destroy(&attr) }
+    guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID)) == 0 else { return nil }
+
+    var actions: posix_spawn_file_actions_t?
+    guard posix_spawn_file_actions_init(&actions) == 0 else { return nil }
+    defer { posix_spawn_file_actions_destroy(&actions) }
+
+    guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
+          posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o644) == 0,
+          posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) == 0 else {
+        return nil
+    }
+
+    let argvStrings = ["/bin/bash"] + arguments
+    var cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+    defer { cArgv.compactMap { $0 }.forEach { free($0) } }
+
+    var env = ProcessInfo.processInfo.environment
+    if env["PATH"] == nil {
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    }
+    env.merge(overrides) { _, new in new }
+    let envStrings = env.map { "\($0.key)=\($0.value)" }
+    var cEnv: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+    defer { cEnv.compactMap { $0 }.forEach { free($0) } }
+
+    var pid: pid_t = 0
+    guard posix_spawn(&pid, "/bin/bash", &actions, &attr, &cArgv, &cEnv) == 0 else { return nil }
+    return pid
 }

@@ -535,6 +535,18 @@ async fn handle_ipc_line(
             metrics.reset_counters();
             (simple_resp(st, true, None), false)
         }
+        "clear_recovery_log" => {
+            let guard = ctrl.lock().await;
+            let st = guard.status();
+            let cleared = match &guard.proxy_config.recovery_log {
+                Some(log) => log.clear(),
+                None => Ok(()),
+            };
+            match cleared {
+                Ok(()) => (simple_resp(st, true, None), false),
+                Err(err) => (simple_resp(st, false, Some(err.to_string())), false),
+            }
+        }
         "enable" => {
             let mut guard = ctrl.lock().await;
             let resp = match guard.enable().await {

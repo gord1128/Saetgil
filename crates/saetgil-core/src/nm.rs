@@ -98,6 +98,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
     let sub_task = tokio::spawn(async move {
         let mut reported_offline = false;
         loop {
+            exit_if_replaced(started_exe);
             if let Ok(mut stream) = UnixStream::connect(&sub_sock).await {
                 if stream.write_all(b"{\"cmd\":\"subscribe\"}\n").await.is_ok()
                     && stream.flush().await.is_ok()
@@ -124,18 +125,6 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
                     return;
                 }
                 reported_offline = true;
-            }
-            // After an app update the daemon rejects this host forever (its running code no
-            // longer matches the binary on disk). Exit so the extension's reconnect spawns the
-            // new binary; a binary that is merely missing (mid-install) keeps us retrying.
-            let now_exe = exe_identity();
-            let replaced = match (started_exe, now_exe) {
-                (Some(old), Some(now)) => old != now,
-                (None, Some(_)) => true, // the file was swapped before we could record it
-                (_, None) => false,
-            };
-            if replaced {
-                std::process::exit(0);
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -201,6 +190,7 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
                 "ext_version": req.ext_version,
             });
 
+            exit_if_replaced(started_exe);
             let reply = handle.block_on(forward_to_nm_sock(&rpc_sock, &fwd.to_string()));
             let write_res = match reply {
                 Ok(resp_bytes) => {
@@ -248,11 +238,29 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
     res
 }
 
+type ExeIdentity = (u64, u64, u64, i64, i64);
+
 /// Identity of the executable file on disk; an app update replaces the file (new inode)
 /// and re-signing rewrites it (new size/mtime), so any change means the binary was swapped.
-fn exe_identity() -> Option<(u64, u64, u64, i64, i64)> {
+fn exe_identity() -> Option<ExeIdentity> {
     let meta = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
     Some((meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// An app update swaps the binary while the daemon is down, and the new daemon refuses this
+/// host (its running code no longer matches the file on disk). Exiting before any connection
+/// to the daemon lets the extension's reconnect spawn the new binary without the daemon ever
+/// seeing, and logging, the stale host. A binary that is merely missing (mid-install) keeps
+/// the host alive until the new one lands.
+fn exit_if_replaced(started: Option<ExeIdentity>) {
+    let replaced = match (started, exe_identity()) {
+        (Some(old), Some(now)) => old != now,
+        (None, Some(_)) => true, // the file was swapped before we could record it
+        (_, None) => false,
+    };
+    if replaced {
+        std::process::exit(0);
+    }
 }
 
 async fn forward_to_nm_sock(sock_path: &Path, line: &str) -> io::Result<Vec<u8>> {

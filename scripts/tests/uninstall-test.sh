@@ -65,6 +65,10 @@ EOF
 cat > "$STUB_BIN/pgrep" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_LOG_DIR/pgrep.log"
+if [[ "${1:-}" != "-a" ]]; then
+  exit 1
+fi
+shift
 if [[ "${1:-}" != "-u" || -z "${2:-}" ]]; then
   exit 1
 fi
@@ -161,7 +165,7 @@ assert_file "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 assert_file "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
 assert_file "$TEST_HOME/Library/Caches/Saetgil/Updates/install-1.0.0.log"
 assert_contains "$DRY_OUT" "defaults delete dev.hyeonm9.saetgil"
-assert_contains "$DRY_OUT" "pkill -TERM -u $(id -u) -f"
+assert_contains "$DRY_OUT" "pkill -TERM -a -u $(id -u) -f"
 [[ ! -s "$LOG_DIR/defaults.log" ]] || fail "--dry-run invoked defaults"
 grep -q 'ctl quit' "$LOG_DIR/daemon.log" 2>/dev/null && fail "--dry-run ran ctl quit"
 
@@ -188,7 +192,7 @@ assert_file "$SUPPORT_DIR/config.json"
 assert_file "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 assert_file "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
 assert_contains "$LOG_DIR/defaults.log" "delete dev.hyeonm9.saetgil"
-assert_contains "$LOG_DIR/pgrep.log" "^-u $(id -u) "
+assert_contains "$LOG_DIR/pgrep.log" "^-a -u $(id -u) "
 assert_contains "$DEFAULT_OUT" "Login Items"
 
 for pairs in "$WATCHDOG_LABEL:$DAEMON_LABEL" "$LEGACY_WATCHDOG_LABEL:$LEGACY_DAEMON_LABEL"; do

@@ -73,9 +73,11 @@ proc_prefix_pattern() {
 }
 
 # Waits up to 5s for no process to match `pgrep <args>`; returns 1 if one is still running.
+# -a everywhere: BSD pgrep/pkill skip their own ancestors, and the in-app uninstall runs this
+# script as a child of the very app it has to stop.
 wait_gone() {
   for _ in $(seq 1 50); do
-    pgrep -u "$uid" "$@" >/dev/null || return 0
+    pgrep -a -u "$uid" "$@" >/dev/null || return 0
     sleep 0.1
   done
   return 1
@@ -112,9 +114,9 @@ done
 # telling a stopped app to quit can launch it first. Legacy FreeDNS processes are stopped too.
 NEW_APP_RUNNING=0
 OLD_APP_RUNNING=0
-pgrep -u "$uid" -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null && NEW_APP_RUNNING=1
-pgrep -u "$uid" -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null && OLD_APP_RUNNING=1
-if [[ "$LEGACY_APP_PATH" != "$APP_PATH" ]] && pgrep -u "$uid" -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
+pgrep -a -u "$uid" -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null && NEW_APP_RUNNING=1
+pgrep -a -u "$uid" -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null && OLD_APP_RUNNING=1
+if [[ "$LEGACY_APP_PATH" != "$APP_PATH" ]] && pgrep -a -u "$uid" -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
   OLD_APP_RUNNING=1
 fi
 if (( NEW_APP_RUNNING || OLD_APP_RUNNING )); then
@@ -128,7 +130,7 @@ if (( NEW_APP_RUNNING || OLD_APP_RUNNING )); then
     for bin in "${APP_BINS[@]}"; do
       app_pat="$(proc_prefix_pattern "$bin")"
       if ! wait_gone -f "$app_pat"; then
-        pkill -TERM -u "$uid" -f "$app_pat" || true
+        pkill -TERM -a -u "$uid" -f "$app_pat" || true
         wait_gone -f "$app_pat" || true
       fi
     done
@@ -172,11 +174,11 @@ for bin in "${DAEMON_BINS[@]}"; do
   daemon_pat="$(proc_prefix_pattern "$bin")"
   if (( DRY_RUN )); then
     printf '+ %s\n' "\"$bin\" ctl quit"
-    printf '+ %s\n' "pkill -TERM -u $uid -f '$daemon_pat'"
+    printf '+ %s\n' "pkill -TERM -a -u $uid -f '$daemon_pat'"
   else
     "$bin" ctl quit >/dev/null 2>&1 || true
-    if pgrep -u "$uid" -f "$daemon_pat" >/dev/null; then
-      pkill -TERM -u "$uid" -f "$daemon_pat" || true
+    if pgrep -a -u "$uid" -f "$daemon_pat" >/dev/null; then
+      pkill -TERM -a -u "$uid" -f "$daemon_pat" || true
       wait_gone -f "$daemon_pat" || true
     fi
   fi

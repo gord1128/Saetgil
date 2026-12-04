@@ -146,11 +146,34 @@
 "업데이트를 확인할 수 없습니다" = "Unable to check for updates";
 "업데이트 설치에 실패했습니다" = "Failed to install update";
 "업데이트 파일을 내려받지 못했습니다" = "Failed to download update";
-"파일 무결성 확인에 실패했습니다" = "Update verification failed";
 "업데이트 압축을 풀지 못했습니다" = "Failed to extract update";
 "업데이트 앱 정보가 올바르지 않습니다" = "Invalid update bundle";
 "업데이트 서명 확인에 실패했습니다" = "Update signature verification failed";
 "설치 스크립트를 찾을 수 없습니다" = "Update installer not found";
+
+/* Uninstall */
+"샛길 제거" = "Remove Saetgil";
+"앱과 백그라운드 서비스, 브라우저 연결 파일을 지웁니다" = "Deletes the app, its background services, and its browser connection files";
+"제거…" = "Remove…";
+"샛길 제거…" = "Remove Saetgil…";
+"샛길을 제거할까요?" = "Remove Saetgil?";
+"앱과 백그라운드 서비스, 브라우저 연결 파일을 지우고 샛길을 종료합니다. 브라우저에 설치한 샛길 확장은 확장 프로그램 페이지에서 직접 제거하세요." = "This deletes the app, its background services, and its browser connection files, then quits Saetgil. Remove the Saetgil extension yourself on each browser's extensions page.";
+"설정, WireGuard 구성, 기록도 지우기" = "Also delete settings, the WireGuard configuration, and logs";
+"제거" = "Remove";
+"샛길을 제거하지 못했습니다" = "Could not remove Saetgil";
+
+/* Recovery Log & Diagnostics */
+"복구 기록" = "Recovery Log";
+"복구 기록 남기기" = "Keep Recovery Log";
+"복구한 사이트 주소와 시각을 이 Mac에만 저장" = "Saves recovered site addresses and times on this Mac only";
+"기록 지우기" = "Clear Log";
+"복구 기록을 지웠습니다" = "Recovery log cleared";
+"복구 기록을 지우지 못했습니다" = "Could not clear the recovery log";
+"진단 정보" = "Diagnostics";
+"버전과 상태, 횟수만 복사합니다. 사이트 주소와 키, 암호는 넣지 않습니다" = "Copies versions, states, and counts only. No site addresses, keys, or passwords.";
+"복사" = "Copy";
+"진단 정보 복사" = "Copy Diagnostics";
+"진단 정보를 복사했습니다" = "Diagnostics copied";
 
 /* Install Location Alert */
 "샛길을 응용 프로그램 폴더로 옮기세요" = "Move Saetgil to Applications";

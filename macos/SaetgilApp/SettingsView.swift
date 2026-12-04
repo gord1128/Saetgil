@@ -61,6 +61,11 @@ struct SettingsModel: Equatable {
     var currentVersion: String
     var updateState: UpdateState
     var appearance: AppAppearance = .system
+
+    var recoveryLogEnabled: Bool = true
+    var recoveryLogFeedback: String? = nil
+    var recoveryLogFeedbackIsError: Bool = false
+    var diagnosticsFeedback: String? = nil
 }
 
 struct SettingsActions {
@@ -82,6 +87,10 @@ struct SettingsActions {
     /// Content grew (positive) or shrank (negative) by this many points inside the current tab.
     var resizeContent: (CGFloat) -> Void = { _ in }
     var setAppearance: (AppAppearance) -> Void = { _ in }
+    var setRecoveryLogEnabled: (Bool) -> Void = { _ in }
+    var clearRecoveryLog: () -> Void = {}
+    var copyDiagnostics: () -> Void = {}
+    var uninstall: () -> Void = {}
 }
 
 // MARK: - View
@@ -223,6 +232,14 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(Color.orange)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            SettingsSection {
+                SettingsRow("샛길 제거", subtitle: "앱과 백그라운드 서비스, 브라우저 연결 파일을 지웁니다") {
+                    Button("제거…") { actions.uninstall() }
+                        .controlSize(.small)
+                        .accessibilityLabel(Text("샛길 제거…"))
                 }
             }
         }
@@ -432,9 +449,43 @@ struct SettingsView: View {
                 countRow("로컬 우회", model.counts.local)
                 countRow("서버 경유 복구", model.counts.server)
             } footer: {
-                HStack(spacing: 8) {
-                    Button("복구 기록 열기…") { actions.openRecoveryLog() }
-                    Button("세션 초기화") { actions.resetSession() }
+                Button("세션 초기화") { actions.resetSession() }
+            }
+
+            SettingsSection("복구 기록") {
+                SettingsRow("복구 기록 남기기", subtitle: "복구한 사이트 주소와 시각을 이 Mac에만 저장") {
+                    Toggle("복구 기록 남기기", isOn: Binding(
+                        get: { model.recoveryLogEnabled },
+                        set: { actions.setRecoveryLogEnabled($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                }
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Button("복구 기록 열기…") { actions.openRecoveryLog() }
+                        Button("기록 지우기") { actions.clearRecoveryLog() }
+                    }
+                    if let feedback = model.recoveryLogFeedback {
+                        Text(feedback)
+                            .font(.caption)
+                            .foregroundStyle(model.recoveryLogFeedbackIsError ? Color.orange : Color.green)
+                    }
+                }
+            }
+
+            SettingsSection {
+                SettingsRow("진단 정보", subtitle: "버전과 상태, 횟수만 복사합니다. 사이트 주소와 키, 암호는 넣지 않습니다") {
+                    Button("복사") { actions.copyDiagnostics() }
+                        .controlSize(.small)
+                        .accessibilityLabel(Text("진단 정보 복사"))
+                }
+            } footer: {
+                if let feedback = model.diagnosticsFeedback {
+                    Text(feedback)
+                        .font(.caption)
+                        .foregroundStyle(Color.green)
                 }
             }
         }

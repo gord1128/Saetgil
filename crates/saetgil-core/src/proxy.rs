@@ -50,7 +50,10 @@ impl ProxyConfig {
     }
 
     fn record_recovery(&self, host: &str, trigger: &str, result: &str, started: Instant) {
-        if let Some(log) = &self.recovery_log {
+        let Some(log) = &self.recovery_log else {
+            return;
+        };
+        if self.app_config.read().unwrap().recovery_log_enabled {
             log.record(host, trigger, result, started.elapsed());
         }
     }
@@ -1947,5 +1950,39 @@ mod tests {
             "expected 200 when allow_test_loopback=true, got {resp_lb:?}"
         );
         task_lb.abort();
+    }
+
+    #[tokio::test]
+    async fn test_recovery_log_follows_config_switch() {
+        let dir = std::env::temp_dir().join(format!("saetgil-proxy-reclog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("recovery.log");
+        let cfg = ProxyConfig {
+            doh: Arc::new(DohClient::new(true, HashMap::new())),
+            negative_cache: Arc::new(NegativeDnsCache::new()),
+            session451: Session451Table::new(),
+            metrics: Arc::new(SessionMetrics::default()),
+            split_suffixes: Arc::new(RwLock::new(Vec::new())),
+            app_config: Arc::new(RwLock::new(AppConfig {
+                recovery_log_enabled: false,
+                ..AppConfig::default()
+            })),
+            cli_sinkhole_ips: Vec::new(),
+            test_resolve: HashMap::new(),
+            allow_test_loopback: true,
+            known_split_hosts: Arc::new(HostMemory::known_split()),
+            ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            recovery_log: Some(RecoveryLog::new(path.clone())),
+            wg_exit: Arc::new(WgSlot::for_config(&dir.join("config.json"))),
+        };
+
+        cfg.record_recovery("off.example", "rst", "split", Instant::now());
+        assert!(!path.exists(), "nothing is written while the log is off");
+
+        cfg.app_config.write().unwrap().recovery_log_enabled = true;
+        cfg.record_recovery("on.example", "rst", "split", Instant::now());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("host=on.example") && !text.contains("off.example"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

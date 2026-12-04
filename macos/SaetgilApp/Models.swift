@@ -11,6 +11,7 @@ struct AppConfig: Codable, Equatable {
     var extra_split_suffixes: [String] = []
     var onboarding_done: Bool = false
     var wireguard_exit_enabled: Bool = false
+    var recovery_log_enabled: Bool = true
 
     init() {}
 
@@ -26,6 +27,7 @@ struct AppConfig: Codable, Equatable {
         extra_split_suffixes = try c.decodeIfPresent([String].self, forKey: .extra_split_suffixes) ?? []
         onboarding_done = try c.decodeIfPresent(Bool.self, forKey: .onboarding_done) ?? false
         wireguard_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .wireguard_exit_enabled) ?? false
+        recovery_log_enabled = try c.decodeIfPresent(Bool.self, forKey: .recovery_log_enabled) ?? true
     }
 }
 

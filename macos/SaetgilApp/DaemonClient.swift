@@ -560,6 +560,15 @@ final class DaemonClient: ObservableObject {
         }
     }
 
+    /// The daemon holds recovery.log open, so it deletes the file itself.
+    func clearRecoveryLog(completion: @escaping (Bool) -> Void) {
+        ipcQueue.async { [weak self] in
+            guard let self else { return }
+            let ok = (try? self.send(IpcRequest(cmd: "clear_recovery_log")).get().ok) ?? false
+            DispatchQueue.main.async { completion(ok) }
+        }
+    }
+
     // MARK: - WireGuard 터널
 
     /// ~/Library/Application Support/Saetgil/wireguard (directory 0700, exit.conf 0600).
@@ -1212,6 +1221,61 @@ final class DaemonClient: ObservableObject {
             lastErrorMessage = nil
         }
         return true
+    }
+
+    /// Copies a support report: versions, states, and counters only. Site hosts, server
+    /// addresses, user names, passwords, and keys never go in, so it can be pasted publicly.
+    func copyDiagnostics(updateState: UpdateState) {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let m = metrics
+        func onOff(_ value: Bool) -> String { value ? "on" : "off" }
+        let ext: String
+        switch extensionStatus {
+        case .disconnected: ext = "disconnected"
+        case .connected: ext = "connected"
+        case .reloadNeeded: ext = "reload needed"
+        }
+        let update: String
+        switch updateState {
+        case .idle: update = "not checked"
+        case .checking: update = "checking"
+        case .upToDate: update = "up to date"
+        case .available(let candidate): update = "available \(candidate.version.string)"
+        case .downloading: update = "downloading"
+        case .verifying: update = "verifying"
+        case .installing: update = "installing"
+        case .failed(let message): update = "failed: \(message)"
+        }
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+        let handshake = m.wg_last_handshake_secs_ago.map { "\($0)s ago" } ?? "-"
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        // Daemon errors may name files under the home folder; the user name stays out.
+        let wgError = m.wg_exit_error.isEmpty ? "-" : m.wg_exit_error.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        let session: String = "session (ok/fail): connections \(m.proxy_total_conns)"
+            + ", doh \(m.doh_recover_ok)/\(m.doh_recover_fail)"
+            + ", local split \(m.local_split_ok)/\(m.local_split_fail)"
+            + ", https upgrade \(m.http_https_upgrade)"
+            + ", server \(m.stage2_ok)/\(m.stage2_fail)"
+            + ", 451 \(m.http_451_ok)/\(m.http_451_fail)"
+            + ", exit unreachable \(m.exit_unreachable), tls reset \(m.tls_rst), refused \(m.econnrefused)"
+        let lines: [String] = [
+            "Saetgil \(info["CFBundleShortVersionString"] as? String ?? "?") (\(info["CFBundleVersion"] as? String ?? "?"))",
+            "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion), \(arch)",
+            "daemon: \(reachable ? "reachable" : "unreachable"), proxy \(onOff(enabled))",
+            "extension: \(ext), build \(m.ext_version ?? "-"), bundled \(bundledExtensionVersion ?? "-")",
+            "server: \(ServerChoice(config: config).rawValue)",
+            "wireguard: \(m.wg_exit_state), handshake \(handshake), error \(wgError)",
+            "settings: auto recover \(onOff(config.auto_recover)), recovery log \(onOff(config.recovery_log_enabled)), open at login \(onOff(launchAtLogin))",
+            session,
+            "update: \(update)",
+        ]
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n") + "\n", forType: .string)
     }
 
     func quitAll() {

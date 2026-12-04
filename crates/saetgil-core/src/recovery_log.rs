@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -61,6 +61,20 @@ impl RecoveryLog {
         }
     }
 
+    /// Deletes the log and its previous generation; the next record starts a fresh file.
+    pub fn clear(&self) -> io::Result<()> {
+        let mut file = self.file.lock().unwrap();
+        *file = None;
+        for path in [self.path.clone(), self.path.with_extension("log.1")] {
+            if let Err(err) = fs::remove_file(&path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn open(&self) -> Option<File> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).ok()?;
@@ -110,6 +124,14 @@ mod tests {
         assert!(rotated.exists(), "full log must rotate to .1");
         assert!(fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES / 2);
         assert!(fs::read_to_string(&path).unwrap().contains("host=after.example"));
+
+        // Clearing drops both generations, even while this logger holds the file open.
+        log.clear().unwrap();
+        assert!(!path.exists() && !rotated.exists());
+        log.record("fresh.example", "rst", "split", Duration::ZERO);
+        let fresh = fs::read_to_string(&path).unwrap();
+        assert_eq!(fresh.lines().count(), 1);
+        assert!(fresh.contains("host=fresh.example"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

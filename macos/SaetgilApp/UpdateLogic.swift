@@ -42,7 +42,7 @@ struct AppVersion: Comparable, Hashable, Sendable, CustomStringConvertible {
 struct ReleaseCandidate: Equatable, Sendable {
     let version: AppVersion
     let zipURL: URL
-    let sha256URL: URL
+    let signatureURL: URL
 }
 
 enum UpdateState: Equatable, Sendable {
@@ -241,29 +241,24 @@ func newerRelease(fromLatestJSON data: Data, current: AppVersion) -> ReleaseCand
         return nil
     }
     let zipName = "Saetgil-\(version.string).zip"
-    let shaName = "\(zipName).sha256"
+    let signatureName = "\(zipName).sig"
     guard let zipAsset = payload.assets.first(where: { $0.name == zipName }),
-          let shaAsset = payload.assets.first(where: { $0.name == shaName }),
+          let signatureAsset = payload.assets.first(where: { $0.name == signatureName }),
           zipAsset.browser_download_url.hasPrefix(allowedReleaseDownloadPrefix),
-          shaAsset.browser_download_url.hasPrefix(allowedReleaseDownloadPrefix),
+          signatureAsset.browser_download_url.hasPrefix(allowedReleaseDownloadPrefix),
           let zipURL = URL(string: zipAsset.browser_download_url),
-          let sha256URL = URL(string: shaAsset.browser_download_url),
+          let signatureURL = URL(string: signatureAsset.browser_download_url),
           zipURL.scheme?.lowercased() == "https",
-          sha256URL.scheme?.lowercased() == "https" else {
+          signatureURL.scheme?.lowercased() == "https" else {
         return nil
     }
-    return ReleaseCandidate(version: version, zipURL: zipURL, sha256URL: sha256URL)
+    return ReleaseCandidate(version: version, zipURL: zipURL, signatureURL: signatureURL)
 }
 
-func sha256Matches(fileAt url: URL, expectedLine: String) -> Bool {
-    let trimmed = expectedLine.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let token = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init),
-          token.count == 64,
-          token.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
-        return false
-    }
+/// Lowercase hex SHA-256 of the file, read in chunks; nil when it cannot be read.
+func sha256Hex(fileAt url: URL) -> String? {
     guard let handle = try? FileHandle(forReadingFrom: url) else {
-        return false
+        return nil
     }
     defer { try? handle.close() }
 
@@ -273,9 +268,30 @@ func sha256Matches(fileAt url: URL, expectedLine: String) -> Bool {
             hasher.update(data: chunk)
         }
     } catch {
+        return nil
+    }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
+
+/// The bytes a release signature covers: the version and the archive's SHA-256, so a signature
+/// cannot be moved to another version's archive. `scripts/sign-update.sh` signs the same bytes.
+func updateSignatureMessage(version: AppVersion, zipSHA256Hex: String) -> Data {
+    Data("saetgil-update-v1\n\(version.string)\n\(zipSHA256Hex.lowercased())\n".utf8)
+}
+
+/// Whether `signatureText` (a base64 Ed25519 signature; surrounding whitespace ignored) signs
+/// `updateSignatureMessage` for the archive at `zipURL` under the raw 32-byte public key.
+func updateSignatureIsValid(
+    zipAt zipURL: URL,
+    version: AppVersion,
+    signatureText: String,
+    publicKeyBase64: String
+) -> Bool {
+    guard let keyData = Data(base64Encoded: publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)),
+          let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
+          let signature = Data(base64Encoded: signatureText.trimmingCharacters(in: .whitespacesAndNewlines)),
+          let digest = sha256Hex(fileAt: zipURL) else {
         return false
     }
-    let digest = hasher.finalize()
-    let actualHex = digest.map { String(format: "%02x", $0) }.joined()
-    return actualHex == token.lowercased()
+    return publicKey.isValidSignature(signature, for: updateSignatureMessage(version: version, zipSHA256Hex: digest))
 }
