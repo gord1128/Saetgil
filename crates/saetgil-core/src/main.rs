@@ -6,6 +6,7 @@ mod ipc;
 mod metrics;
 mod netwatch;
 mod nm;
+mod ovpn;
 mod proxy;
 mod recovery_log;
 mod session451;
@@ -41,7 +42,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{watch, Mutex};
 
-const USAGE: &str = "usage: saetgild <daemon|watchdog|ctl|nm> [options]";
+const USAGE: &str = "usage: saetgild <daemon|watchdog|ctl|nm> [options]\n       saetgild ovpn-probe <config.ovpn> [https://url ...]";
 
 /// Serializes read-modify-write of config.json between set_config and enable/disable.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -977,6 +978,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kickstart_label.as_deref(),
             )
             .await?
+        }
+        "ovpn-probe" => {
+            let Some(config) = positional.first() else {
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            };
+            let mut urls: Vec<String> = positional[1..].to_vec();
+            if urls.is_empty() {
+                urls.push("https://www.cloudflare.com/cdn-cgi/trace".to_string());
+            }
+            if let Err(err) = ovpn::probe(Path::new(config), &urls).await {
+                eprintln!("ovpn-probe: {err}");
+                std::process::exit(1);
+            }
         }
         "ctl" => {
             let resp = if let Some(raw_json) = ctl_json {
