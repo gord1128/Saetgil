@@ -133,23 +133,26 @@ struct OnboardingView: View {
     }
 
     /// The unpacked extension folder as a card row, like the browser row above it. Dragging the
-    /// card drags the folder itself, so it can be dropped straight onto the extensions page.
+    /// icon and name drags the folder itself, so it can be dropped straight onto the extensions page.
     private func folderRow(_ path: String) -> some View {
         let url = URL(fileURLWithPath: path)
         return HStack(spacing: 12) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: path))
-                .resizable()
-                .frame(width: 24, height: 24)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(url.lastPathComponent)
-                    .font(.system(size: 13, weight: .semibold))
-                Text((url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 12) {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                    .resizable()
+                    .frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(url.lastPathComponent)
+                        .font(.system(size: 13, weight: .semibold))
+                    Text((url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
             }
-            Spacer(minLength: 8)
+            .overlay(FileURLDragSource(url: url, help: String(localized: "확장 관리 페이지로 끌어다 놓으세요")))
             Button { actions.revealFolder() } label: {
                 Image(systemName: "folder")
                     .frame(width: 18)
@@ -178,11 +181,6 @@ struct OnboardingView: View {
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color.primary.opacity(0.05))
         )
-        .contentShape(RoundedRectangle(cornerRadius: 12))
-        .onDrag { NSItemProvider(object: url as NSURL) }
-        .onHover { inside in
-            if inside { NSCursor.openHand.push() } else { NSCursor.pop() }
-        }
     }
 
     // MARK: - Help
@@ -394,5 +392,72 @@ struct OnboardingView: View {
         }
         .controlSize(.extraLarge)
         .buttonBorderShape(.roundedRectangle)
+    }
+}
+
+/// Drags the folder itself as a `public.file-url`. SwiftUI's `.onDrag` hands file URLs to the
+/// drop target as a copy under ~/Library/Caches/com.apple.SwiftUI.Drag-*, so the browser would
+/// load that throwaway copy instead of the folder the app keeps in sync (and lose it when the
+/// cache is purged).
+private struct FileURLDragSource: NSViewRepresentable {
+    let url: URL
+    let help: String
+
+    func makeNSView(context: Context) -> DragView {
+        let view = DragView()
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: DragView, context: Context) {
+        view.url = url
+        view.toolTip = help
+    }
+
+    final class DragView: NSView, NSDraggingSource {
+        var url: URL?
+        private var mouseDownEvent: NSEvent?
+        private static let dragThreshold: CGFloat = 3
+
+        // The sheet must start a drag here instead of moving the window.
+        override var mouseDownCanMoveWindow: Bool { false }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        // A cursor rect, unlike push/pop, cannot outlive the view when the sheet closes mid-hover.
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            mouseDownEvent = event
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            mouseDownEvent = nil
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let url, let down = mouseDownEvent else { return }
+            let dx = event.locationInWindow.x - down.locationInWindow.x
+            let dy = event.locationInWindow.y - down.locationInWindow.y
+            guard hypot(dx, dy) >= Self.dragThreshold else { return }
+            mouseDownEvent = nil
+            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let side = min(bounds.height, 32)
+            let origin = convert(down.locationInWindow, from: nil)
+            item.setDraggingFrame(
+                NSRect(x: origin.x - side / 2, y: origin.y - side / 2, width: side, height: side),
+                contents: NSWorkspace.shared.icon(forFile: url.path)
+            )
+            beginDraggingSession(with: [item], event: down, source: self)
+        }
+
+        func draggingSession(
+            _ session: NSDraggingSession,
+            sourceOperationMaskFor context: NSDraggingContext
+        ) -> NSDragOperation {
+            context == .outsideApplication ? [.copy, .link, .generic] : []
+        }
     }
 }

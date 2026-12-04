@@ -129,6 +129,7 @@
 "주소 복사" = "Copy URL";
 "확장 관리 페이지에서 개발자 모드를 켜고, 아래 폴더를 페이지로 끌어다 놓으세요." = "Turn on Developer mode on the Extensions page, then drag the folder below onto the page.";
 "Finder에서 확장 폴더 보기" = "Show Extension Folder in Finder";
+"확장 관리 페이지로 끌어다 놓으세요" = "Drag onto the Extensions page";
 "완료" = "Done";
 "나중에" = "Later";
 "확장 페이지 열기" = "Open Extensions Page";
