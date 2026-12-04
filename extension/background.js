@@ -215,13 +215,19 @@ function allTabBlockTitles() {
 // commits after the webRequest event that marked it: apply the mark again once it has loaded.
 const pendingTabMarks = new Map();
 
+// chrome.action setters return promises in MV3; one for a tab closed in the meantime rejects
+// ("No tab with id"), which try/catch does not see.
+function quietly(result) {
+  if (result && typeof result.catch === "function") result.catch(() => {});
+}
+
 function applyTabMark(tabId, kind) {
   try {
     const action = globalThis.chrome?.action;
     if (!action || typeof action.setBadgeText !== "function") return;
-    action.setBadgeText({ tabId, text: "!" });
-    action.setBadgeBackgroundColor?.({ tabId, color: "#d97706" });
-    action.setTitle?.({ tabId, title: tabBlockTitle(kind) });
+    quietly(action.setBadgeText({ tabId, text: "!" }));
+    quietly(action.setBadgeBackgroundColor?.({ tabId, color: "#d97706" }));
+    quietly(action.setTitle?.({ tabId, title: tabBlockTitle(kind) }));
   } catch {}
 }
 
@@ -250,15 +256,15 @@ async function clearTabBlocked(tabId) {
     const title = await action.getTitle({ tabId });
     if (!allTabBlockTitles().includes(title)) return;
     // Null removes the tab-specific text so the global badge applies again.
-    action.setBadgeText({ tabId, text: null });
+    quietly(action.setBadgeText({ tabId, text: null }));
     // Title and color cannot be removed per tab (null throws), only replaced: follow the
     // global ones.
     const [globalTitle, color] = await Promise.all([
       action.getTitle({}),
       action.getBadgeBackgroundColor({}),
     ]);
-    action.setTitle({ tabId, title: globalTitle });
-    action.setBadgeBackgroundColor?.({ tabId, color });
+    quietly(action.setTitle({ tabId, title: globalTitle }));
+    quietly(action.setBadgeBackgroundColor?.({ tabId, color }));
   } catch {}
 }
 
@@ -638,7 +644,7 @@ if (chrome.webRequest?.onBeforeRequest?.addListener) {
       if (details.type !== "main_frame") return;
       clearTabBlocked(details.tabId);
     },
-    REQUEST_FILTER
+    { ...REQUEST_FILTER, types: ["main_frame"] }
   );
 }
 
@@ -828,7 +834,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.type === "saetgil_sync") {
-    syncStatus().then(sendResponse);
+    syncStatus().then(sendResponse, () => sendResponse(undefined));
     return true;
   }
   if (msg && msg.type === "saetgil_status") {

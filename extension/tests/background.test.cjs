@@ -27,6 +27,9 @@ function koTranslator(key, substitutions) {
 const off = { enabled: false, proxy_port: 0, generation: 0 };
 const on = (port) => ({ enabled: true, proxy_port: port, generation: 1 });
 const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
+// Real chrome.action setters return promises; for a tab that no longer exists they reject.
+const CLOSED_TAB = 404;
+const noTab = () => Promise.reject(new Error(`No tab with id: ${CLOSED_TAB}.`));
 
 function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false, manifestVersion = '1.0.4', buildHash = null } = {}) {
   levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
@@ -80,6 +83,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   };
   const action = {
     setBadgeText(details) {
+      if (details?.tabId === CLOSED_TAB) return noTab();
       const tabId = details?.tabId;
       badgeHistory.push({ tabId, text: details?.text });
       if (tabId === undefined) globalBadge.text = details?.text ?? '';
@@ -88,6 +92,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     },
     setBadgeBackgroundColor(details) {
       const tabId = details?.tabId;
+      if (details?.tabId === CLOSED_TAB) return noTab();
       badgeHistory.push({ tabId, color: details?.color });
       if (tabId === undefined) globalBadge.color = details?.color;
       else if (details?.color === null) delete tabBadge(tabId).color;
@@ -95,6 +100,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     },
     setTitle(details) {
       // Chrome (and Aside) require a title: null/undefined throws in the real action API.
+      if (details?.tabId === CLOSED_TAB) return noTab();
       if (details?.title == null) throw new Error('setTitle: title is required');
       const tabId = details?.tabId;
       badgeHistory.push({ tabId, title: details?.title });
@@ -931,4 +937,28 @@ test('ext_ping sends the build.json content hash instead of the manifest version
   await ext.sync();
   const ping = ext.sentPayloads.find((p) => p.cmd === 'ext_ping');
   assert.equal(ping?.ext_version, '3f2a9c01b7e4d561');
+});
+
+test('marking a tab that was closed meanwhile leaves no unhandled rejection', async () => {
+  const rejections = [];
+  const onRejection = (reason) => rejections.push(reason);
+  process.on('unhandledRejection', onRejection);
+  try {
+    const ext = boot({
+      respond: () => on(60501),
+      nmReply: (m) => {
+        if (m.cmd === 'host_failure') return { ok: true };
+        if (m.cmd === 'register_451') return { ok: false, error: 'no external proxy' };
+        return undefined;
+      },
+    });
+    await ext.sync();
+    await ext.trigger451(CLOSED_TAB, 'https://closed-tab.example/page');
+    await ext.fireTabUpdated(CLOSED_TAB, { status: 'complete' });
+    await ext.startMainFrame(CLOSED_TAB, 'https://closed-tab.example/next');
+    await new Promise(setImmediate);
+    assert.deepEqual(rejections, []);
+  } finally {
+    process.off('unhandledRejection', onRejection);
+  }
 });
