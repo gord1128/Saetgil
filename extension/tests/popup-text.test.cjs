@@ -97,7 +97,7 @@ test('an IP-blocked site warns with the host and server guidance', () => {
 test('a 451 site warns with its own title and the same guidance', () => {
   assert.deepEqual(plain(siteBlock('libgen.is', { ipBlock: false, geo451: true }, base)), {
     tone: 'warn',
-    title: '이 사이트: 접속 제한(451)',
+    title: '이 사이트: 접속 제한',
     subtitle: 'libgen.is · 서버 경유 필요',
   });
 });

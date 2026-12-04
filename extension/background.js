@@ -674,6 +674,95 @@ chrome.webRequest.onHeadersReceived.addListener(
   REQUEST_FILTER
 );
 
+// Routes a geo-blocked host through the exit once and lets `resume` load the page again; a
+// second block after that gives up (cooldown + unregister), so a site that also blocks the
+// server's country cannot loop.
+async function retryViaExit(entry, resume) {
+  const key = `${entry.tabId}|${entry.url}`;
+  if (retriedKeys.has(key)) {
+    retriedKeys.delete(key);
+    failed451Cooldown.set(normalizeHost(entry.host), Date.now() + FAIL_451_COOLDOWN_MS);
+    await sendNmRequest({ cmd: "unregister_451", host: entry.host });
+    return;
+  }
+
+  retriedKeys.add(key);
+  const ack = await sendNmRequest({
+    cmd: "register_451",
+    host: entry.host,
+  });
+  if (ack && ack.ok) {
+    if (entry.type === "main_frame") resume();
+  } else {
+    retriedKeys.delete(key);
+    // Only a refused external exit means this site is geo-blocking without a route.
+    if (ack && (ack.error === "no external proxy" || ack.error === "exit unavailable")) {
+      const cooldownMs =
+        ack.error === "exit unavailable"
+          ? EXIT_UNAVAILABLE_451_COOLDOWN_MS
+          : FAIL_451_COOLDOWN_MS;
+      failed451Cooldown.set(normalizeHost(entry.host), Date.now() + cooldownMs);
+      markGeoBlocked(entry.host);
+      if (entry.type === "main_frame") markTabBlocked(entry.tabId, "geo451");
+    }
+  }
+}
+
+// Paths sites redirect to when they refuse a country ("/unavailable", "/geo-blocked", ...).
+const GEO_BLOCK_PATH =
+  /(^|[/_-])(unavailable|not[-_]?available|geo[-_]?(block(ed)?|restrict(ed|ion)?)|(region|country)[-_]?(block(ed)?|restrict(ed|ion)?|unavailable))([/_.?#-]|$)/i;
+
+function siteOf(host) {
+  return normalizeHost(host).replace(/^www\./, "");
+}
+
+function isSameSite(a, b) {
+  const x = siteOf(a);
+  const y = siteOf(b);
+  return x === y || x.endsWith(`.${y}`) || y.endsWith(`.${x}`);
+}
+
+// A main-frame redirect within the same site to a "not available in your region" page.
+function isGeoBlockRedirect(fromUrl, toUrl) {
+  try {
+    const from = new URL(fromUrl);
+    const to = new URL(toUrl);
+    if (!["http:", "https:"].includes(from.protocol) || !["http:", "https:"].includes(to.protocol)) return false;
+    if (!isSameSite(from.hostname, to.hostname)) return false;
+    return GEO_BLOCK_PATH.test(to.pathname) && !GEO_BLOCK_PATH.test(from.pathname);
+  } catch {
+    return false;
+  }
+}
+
+// Requests whose redirect was handled here: their landing page must not clear the retry mark,
+// or a site that also blocks the server's country would bounce forever.
+const geoRedirectRequests = new Set();
+
+if (chrome.webRequest?.onBeforeRedirect?.addListener) {
+  chrome.webRequest.onBeforeRedirect.addListener(
+    (details) => {
+      if (
+        !appliedPac ||
+        details.tabId < 0 ||
+        details.type !== "main_frame" ||
+        details.method !== "GET" ||
+        !isGeoBlockRedirect(details.url, details.redirectUrl)
+      ) {
+        return;
+      }
+      const host = normalizeHost(new URL(details.url).hostname);
+      if (isLocalOrExcluded(host) || isHostInCooling(host)) return;
+      geoRedirectRequests.add(details.requestId);
+      retryViaExit(
+        { tabId: details.tabId, type: details.type, url: details.url, host },
+        () => chrome.tabs.update(details.tabId, { url: details.url }).catch(() => {})
+      );
+    },
+    { ...REQUEST_FILTER, types: ["main_frame"] }
+  );
+}
+
 chrome.webRequest.onCompleted.addListener(
   async (details) => {
     if (
@@ -684,6 +773,7 @@ chrome.webRequest.onCompleted.addListener(
     }
     const entry = pending451.get(details.requestId);
     pending451.delete(details.requestId);
+    if (geoRedirectRequests.delete(details.requestId)) return;
 
     if (!entry) {
       if (details.type === "main_frame" && details.statusCode !== 451) {
@@ -697,37 +787,9 @@ chrome.webRequest.onCompleted.addListener(
       return;
     }
 
-    const key = `${entry.tabId}|${entry.url}`;
-    if (retriedKeys.has(key)) {
-      // Already retried once via external exit and still received 451 -> cooldown + unregister immediately.
-      retriedKeys.delete(key);
-      failed451Cooldown.set(normalizeHost(entry.host), Date.now() + FAIL_451_COOLDOWN_MS);
-      await sendNmRequest({ cmd: "unregister_451", host: entry.host });
-      return;
-    }
-
-    retriedKeys.add(key);
-    const ack = await sendNmRequest({
-      cmd: "register_451",
-      host: entry.host,
-    });
-    if (ack && ack.ok) {
-      if (entry.type === "main_frame") {
-        chrome.tabs.reload(entry.tabId, { bypassCache: true }).catch(() => {});
-      }
-    } else {
-      retriedKeys.delete(key);
-      // Only a refused external exit means this site is geo-blocking without a route.
-      if (ack && (ack.error === "no external proxy" || ack.error === "exit unavailable")) {
-        const cooldownMs =
-          ack.error === "exit unavailable"
-            ? EXIT_UNAVAILABLE_451_COOLDOWN_MS
-            : FAIL_451_COOLDOWN_MS;
-        failed451Cooldown.set(normalizeHost(entry.host), Date.now() + cooldownMs);
-        markGeoBlocked(entry.host);
-        if (entry.type === "main_frame") markTabBlocked(entry.tabId, "geo451");
-      }
-    }
+    await retryViaExit(entry, () =>
+      chrome.tabs.reload(entry.tabId, { bypassCache: true }).catch(() => {})
+    );
   },
   REQUEST_FILTER
 );
@@ -737,6 +799,7 @@ chrome.webRequest.onErrorOccurred.addListener(
     if (!["main_frame", "sub_frame", "xmlhttprequest"].includes(details.type)) return;
     const entry = pending451.get(details.requestId);
     pending451.delete(details.requestId);
+    geoRedirectRequests.delete(details.requestId);
     const key = `${details.tabId}|${details.url}`;
     if (entry || retriedKeys.has(key)) {
       retriedKeys.delete(key);

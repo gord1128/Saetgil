@@ -132,8 +132,14 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
     for (let i = 0; i < 20; i++) await Promise.resolve();
   };
   const mutations = [];
-  const webRequest = { onBeforeRequest: event(), onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
-  const tabs = { onRemoved: event(), onUpdated: event(), reload: async () => { reloadCount++; } };
+  const webRequest = { onBeforeRequest: event(), onBeforeRedirect: event(), onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
+  const tabUpdates = [];
+  const tabs = {
+    onRemoved: event(),
+    onUpdated: event(),
+    reload: async () => { reloadCount++; },
+    update: async (tabId, props) => { tabUpdates.push({ tabId, ...props }); },
+  };
   const context = vm.createContext({
     crypto: nodeCrypto.webcrypto,
     Date: MockDate,
@@ -226,6 +232,15 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
       webRequest.onHeadersReceived.fire({ requestId, tabId, type, method: 'GET', statusCode: 451, url });
       await webRequest.onCompleted.fire({ requestId, tabId, type, statusCode: 451, url });
     },
+    // A main-frame GET that the site redirects (302) to `to`, then the landing page loads.
+    redirectMainFrame: async (tabId, url, to) => {
+      const requestId = `req-${Math.random()}`;
+      webRequest.onBeforeRedirect.fire({ requestId, tabId, type: 'main_frame', method: 'GET', statusCode: 302, url, redirectUrl: to });
+      await new Promise(setImmediate);
+      await webRequest.onCompleted.fire({ requestId, tabId, type: 'main_frame', statusCode: 200, url: to });
+      await new Promise(setImmediate);
+    },
+    tabUpdates,
     completeMainFrame: async (tabId, url, statusCode = 200) => {
       await webRequest.onCompleted.fire({ requestId: `req-${Math.random()}`, tabId, type: 'main_frame', statusCode, url });
     },
@@ -883,7 +898,7 @@ test('a refused 451 on a main_frame badges that tab with the 451 title', async (
 
   assert.ok(ext.badgeHistory.some((b) => b.tabId === 3 && b.text === '!'));
   const title = ext.badgeHistory.find((b) => b.tabId === 3 && b.title);
-  assert.equal(title.title, '샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)');
+  assert.equal(title.title, '샛길: 이 사이트가 한국 접속을 막고 있습니다 (서버 필요)');
 });
 
 test('saetgil_open_app forwards a settings target to the native host', { timeout: 5000 }, async () => {
@@ -941,7 +956,7 @@ test('exit unavailable on register_451 badges tab without reload and retries aft
   assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
   assert.ok(ext.badgeHistory.some((b) => b.tabId === 5 && b.text === '!'));
   const title = ext.badgeHistory.find((b) => b.tabId === 5 && b.title);
-  assert.equal(title.title, '샛길: 이 사이트가 한국 접속을 막고 있습니다 (451, 서버 필요)');
+  assert.equal(title.title, '샛길: 이 사이트가 한국 접속을 막고 있습니다 (서버 필요)');
   assert.equal((await ext.siteStatus('wgdown451.example')).geo451, true);
 
   // Within 60s cooldown -> skipped
@@ -1008,4 +1023,56 @@ test('cold start without knownStatusToken ignores HTTP /status and relies on nat
   await ext.disconnect();
   assert.ok(fetchCalls > 0);
   assert.equal(ext.value(), null);
+});
+
+test('a same-site redirect to an "unavailable in your region" page goes through the server once', async () => {
+  const ext = boot({
+    statusToken: 'test-token',
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'register_451' || m.cmd === 'unregister_451' ? { ok: true } : undefined),
+  });
+  await ext.sync();
+  const from = 'https://www.peacocktv.com/';
+  await ext.redirectMainFrame(7, from, 'https://www.peacocktv.com/unavailable');
+
+  const registers = ext.sentPayloads.filter((p) => p.cmd === 'register_451');
+  assert.deepEqual(registers.map((p) => p.host), ['www.peacocktv.com']);
+  assert.deepEqual(ext.tabUpdates, [{ tabId: 7, url: from }]);
+
+  // Still redirected through the server: give up instead of bouncing.
+  await ext.redirectMainFrame(7, from, 'https://www.peacocktv.com/unavailable');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+  assert.ok(ext.sentPayloads.some((p) => p.cmd === 'unregister_451' && p.host === 'www.peacocktv.com'));
+  assert.equal(ext.tabUpdates.length, 1);
+});
+
+test('ordinary and cross-site redirects are not treated as region blocks', async () => {
+  const ext = boot({
+    statusToken: 'test-token',
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'register_451' ? { ok: true } : undefined),
+  });
+  await ext.sync();
+  await ext.redirectMainFrame(8, 'https://example.com/', 'https://example.com/login');
+  await ext.redirectMainFrame(8, 'https://www.hulu.com/', 'https://www.disneyplus.com/');
+  await ext.redirectMainFrame(8, 'https://www.hulu.com/', 'https://help.otherbrand.com/unavailable');
+  await ext.redirectMainFrame(8, 'https://example.com/unavailable', 'https://example.com/unavailable/kr');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 0);
+  assert.deepEqual(ext.tabUpdates, []);
+});
+
+test('a region-block redirect without a server marks the tab and does not loop', async () => {
+  const ext = boot({
+    statusToken: 'test-token',
+    respond: () => on(60501),
+    nmReply: (m) => (m.cmd === 'register_451' ? { ok: false, error: 'no external proxy' } : undefined),
+  });
+  await ext.sync();
+  await ext.redirectMainFrame(9, 'https://www.peacocktv.com/', 'https://www.peacocktv.com/geo-blocked?country=KR');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
+  assert.deepEqual(ext.tabUpdates, []);
+  assert.ok(ext.badgeHistory.some((b) => b.tabId === 9 && b.text === '!'));
+  // Cooling down: the next redirect does not ask again.
+  await ext.redirectMainFrame(9, 'https://www.peacocktv.com/', 'https://www.peacocktv.com/geo-blocked?country=KR');
+  assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
 });

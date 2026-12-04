@@ -87,7 +87,7 @@
     "message": "This Site: IP Blocked"
   },
   "siteGeo451": {
-    "message": "This Site: Restricted (451)"
+    "message": "This Site: Restricted"
   },
   "siteOk": {
     "message": "This Site: OK"
@@ -96,6 +96,6 @@
     "message": "Saetgil: This site is IP-blocked (Server required)"
   },
   "badgeTitleGeo451": {
-    "message": "Saetgil: This site restricts access from Korea (451, Server required)"
+    "message": "Saetgil: This site restricts access from Korea (Server required)"
   }
 }
