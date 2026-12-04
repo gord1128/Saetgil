@@ -85,6 +85,31 @@ PY
 cp -R "$ROOT_DIR/extension/_locales" "$EXT_DIR/_locales"
 mkdir -p "$EXT_DIR/icons"
 cp "$ROOT_DIR"/extension/icons/icon-{16,32,48,128}.png "$EXT_DIR/icons/"
+# build.json: a hash of the extension's own content (manifest minus the stamped version), so the
+# app can tell a browser that still runs an older extension build without flagging every
+# app-only update.
+python3 - "$EXT_DIR" <<'PY'
+import hashlib, json, os, sys
+root = sys.argv[1]
+digest = hashlib.sha256()
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames.sort()
+    for name in sorted(filenames):
+        path = os.path.join(dirpath, name)
+        rel = os.path.relpath(path, root)
+        if rel == "build.json":
+            continue
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if rel == "manifest.json":
+            manifest = json.loads(data)
+            manifest.pop("version", None)
+            data = json.dumps(manifest, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        digest.update(rel.encode("utf-8") + b"\0" + data + b"\0")
+with open(os.path.join(root, "build.json"), "w", encoding="utf-8") as fh:
+    json.dump({"content_hash": digest.hexdigest()[:16]}, fh)
+    fh.write("\n")
+PY
 mkdir -p "$RES_DIR/MenuBar"
 cp "$ROOT_DIR"/macos/Resources/MenuBar/*.pdf "$RES_DIR/MenuBar/"
 mkdir -p "$RES_DIR/ko.lproj" "$RES_DIR/en.lproj"

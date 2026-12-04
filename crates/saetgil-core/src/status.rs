@@ -150,8 +150,7 @@ pub fn spawn_status_server(
                             "sec-fetch-site" => {
                                 fetch_site_ok = val.eq_ignore_ascii_case("none");
                             }
-                            // Keep x-freedns-challenge temporarily so an un-reloaded pre-1.0 extension keeps authenticating.
-                            "x-saetgil-challenge" | "x-freedns-challenge" if !val.is_empty() && val.len() <= 128 => {
+                            "x-saetgil-challenge" if !val.is_empty() && val.len() <= 128 => {
                                 challenge = Some(val.to_string());
                             }
                             _ => {}

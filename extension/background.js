@@ -43,7 +43,30 @@ function normalizeHost(host) {
   return String(host || "").toLowerCase().replace(/\.+$/, "");
 }
 
+// Build identity sent with ext_ping: the content hash build-app.sh writes into build.json, so the
+// app flags a browser still running an older extension build but not app-only updates. Without
+// build.json (an extension loaded straight from the repo), the manifest version stands in.
+let extensionBuild;
+let extensionBuildLoaded = false;
+const extensionBuildReady = (async () => {
+  try {
+    const url = globalThis.chrome?.runtime?.getURL?.("build.json");
+    if (!url) return;
+    const resp = await fetch(url);
+    if (!resp.ok) return;
+    const body = await resp.json();
+    if (typeof body?.content_hash === "string" && body.content_hash.length > 0) {
+      extensionBuild = body.content_hash;
+    }
+  } catch {
+    // No build.json: fall back to the manifest version.
+  }
+})().finally(() => {
+  extensionBuildLoaded = true;
+});
+
 function extensionVersion() {
+  if (extensionBuild) return extensionBuild;
   try {
     const v = globalThis.chrome?.runtime?.getManifest?.()?.version;
     return typeof v === "string" && v.length > 0 ? v : undefined;
@@ -52,9 +75,14 @@ function extensionVersion() {
   }
 }
 
-function buildExtPing() {
-  const version = extensionVersion();
-  return version ? { cmd: "ext_ping", ext_version: version } : { cmd: "ext_ping" };
+// Sends right away once build.json has been read (every ping after start-up), so callers that
+// expect the request in flight on return keep working; only the first ping waits for it.
+function sendExtPing() {
+  const send = () => {
+    const version = extensionVersion();
+    return sendNmRequest(version ? { cmd: "ext_ping", ext_version: version } : { cmd: "ext_ping" });
+  };
+  return extensionBuildLoaded ? send() : extensionBuildReady.then(send);
 }
 
 function markGeoBlocked(host) {
@@ -365,7 +393,7 @@ function ensureNmPort() {
         nativeState = msg.event === "offline" ? null : msg;
         daemonReachable = msg.event === "state";
         applyState(nativeState, lastStatusPort);
-        if (wasUnavailable && nativeState) sendNmRequest(buildExtPing());
+        if (wasUnavailable && nativeState) sendExtPing();
         return;
       }
       if (msg && msg.id != null) {
@@ -548,7 +576,7 @@ async function syncStatusImpl() {
   const hydrate = restoreSessionState();
   if (hydrate) await hydrate;
   const revision = nativeRevision;
-  const ping = sendNmRequest(buildExtPing());
+  const ping = sendExtPing();
   if (nativeState === null) {
     daemonReachable = false;
     return applyState(null, lastStatusPort);

@@ -128,6 +128,10 @@ func testExtensionStatus() {
     checkEqual(parseExtensionManifestVersion(manifest), "1.0.4", "parses manifest version")
     check(parseExtensionManifestVersion(Data("{}".utf8)) == nil, "missing version returns nil")
     check(parseExtensionManifestVersion(Data("not json".utf8)) == nil, "invalid json returns nil")
+
+    checkEqual(parseExtensionBuildHash(Data(#"{"content_hash":"3f2a9c01b7e4d561"}"#.utf8)), "3f2a9c01b7e4d561", "parses build hash")
+    check(parseExtensionBuildHash(Data(#"{"content_hash":""}"#.utf8)) == nil, "empty build hash returns nil")
+    check(parseExtensionBuildHash(Data("{}".utf8)) == nil, "missing build hash returns nil")
 }
 func testAppAppearance() {
     checkEqual(AppAppearance.allCases.map(\.rawValue), ["system", "light", "dark"], "stored values")

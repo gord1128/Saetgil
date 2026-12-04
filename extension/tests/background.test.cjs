@@ -28,7 +28,7 @@ const off = { enabled: false, proxy_port: 0, generation: 0 };
 const on = (port) => ({ enabled: true, proxy_port: port, generation: 1 });
 const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
 
-function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false, manifestVersion = '1.0.4' } = {}) {
+function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false, manifestVersion = '1.0.4', buildHash = null } = {}) {
   levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
   const event = () => ({ addListener(fn) { this.fire = fn; } });
   const messages = [];
@@ -68,6 +68,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
     onStartup: event(),
     onMessage: event(),
     ...(manifestVersion !== null ? { getManifest: () => ({ version: manifestVersion }) } : {}),
+    ...(buildHash !== null ? { getURL: (p) => `chrome-extension://test/${p}` } : {}),
   };
   const badgeHistory = [];
   const globalBadge = { text: '', color: undefined, title: '샛길' };
@@ -179,6 +180,9 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
       webRequest,
     },
     fetch: async (url, init) => {
+      if (buildHash !== null && url === 'chrome-extension://test/build.json') {
+        return { ok: true, json: async () => ({ content_hash: buildHash }) };
+      }
       const body = await respond(url, init);
       return { ok: body !== null, json: async () => body };
     },
@@ -920,4 +924,11 @@ test('exit unavailable on register_451 badges tab without reload and retries aft
   ext.advanceTime(51_000);
   await ext.trigger451(6, 'https://wgdown451.example/other');
   assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 2);
+});
+
+test('ext_ping sends the build.json content hash instead of the manifest version', async () => {
+  const ext = boot({ respond: () => on(60501), manifestVersion: '1.0.6', buildHash: '3f2a9c01b7e4d561' });
+  await ext.sync();
+  const ping = ext.sentPayloads.find((p) => p.cmd === 'ext_ping');
+  assert.equal(ping?.ext_version, '3f2a9c01b7e4d561');
 });

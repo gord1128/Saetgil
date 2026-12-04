@@ -196,11 +196,17 @@ final class DaemonClient: ObservableObject {
         )
     }
 
+    /// The bundled extension's build identity: the content hash in build.json, else the manifest
+    /// version. The extension reports the same value with ext_ping.
     private static func loadBundledExtensionVersion() -> String? {
-        guard let url = Bundle.main.resourceURL?
-            .appendingPathComponent("Extension", isDirectory: true)
-            .appendingPathComponent("manifest.json"),
-              let data = try? Data(contentsOf: url) else {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("Extension", isDirectory: true) else {
+            return nil
+        }
+        if let data = try? Data(contentsOf: dir.appendingPathComponent("build.json")),
+           let hash = parseExtensionBuildHash(data) {
+            return hash
+        }
+        guard let data = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")) else {
             return nil
         }
         return parseExtensionManifestVersion(data)

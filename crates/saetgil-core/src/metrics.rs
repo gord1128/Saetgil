@@ -24,10 +24,13 @@ pub struct SessionMetrics {
     pub exit_unreachable: AtomicU64,
     pub recovery_total_ms: AtomicU64,
     pub exit_node_active: AtomicBool,
-    pub ext_last_seen_unix: AtomicU64,
+    /// Unix ms of the last message from the extension (`ext_ping` and other nm.sock commands).
+    pub ext_last_seen_ms: AtomicU64,
     pub ext_version: Mutex<Option<String>>,
     /// Open `subscribe` streams on nm.sock, i.e. live extension native hosts.
     pub nm_subscribers: AtomicUsize,
+    /// Unix ms when the last subscribed native host went away.
+    pub nm_last_drop_ms: AtomicU64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -63,19 +66,24 @@ pub struct MetricsSnapshot {
     pub wg_exit_error: String,
 }
 
-fn now_unix_secs() -> u64 {
+fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
+
+/// How long a ping alone keeps the extension counted as connected while its host reconnects.
+const EXT_PING_GRACE_MS: u64 = 45_000;
 
 /// Counts one live nm.sock subscription for as long as it is held.
 pub struct NmSubscriberGuard(Arc<SessionMetrics>);
 
 impl Drop for NmSubscriberGuard {
     fn drop(&mut self) {
-        self.0.nm_subscribers.fetch_sub(1, Ordering::Relaxed);
+        if self.0.nm_subscribers.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.0.nm_last_drop_ms.store(now_unix_ms(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -86,8 +94,7 @@ impl SessionMetrics {
     }
 
     pub fn mark_ext_seen(&self) {
-        self.ext_last_seen_unix
-            .store(now_unix_secs(), Ordering::Relaxed);
+        self.ext_last_seen_ms.store(now_unix_ms(), Ordering::Relaxed);
     }
 
     pub fn mark_ext_seen_with_version(&self, version: Option<&str>) {
@@ -120,11 +127,13 @@ impl SessionMetrics {
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
-        // A subscribed native host is the extension itself; the ping only covers the gap
-        // while a host reconnects.
-        let last = self.ext_last_seen_unix.load(Ordering::Relaxed);
+        // A subscribed native host is the extension itself; a ping only covers the gap while a
+        // host reconnects. Pings sent before the last host left do not count: when the
+        // extension is removed or disabled its host exits, and it should read as gone at once.
+        let last = self.ext_last_seen_ms.load(Ordering::Relaxed);
+        let dropped = self.nm_last_drop_ms.load(Ordering::Relaxed);
         let ext_connected = self.nm_subscribers.load(Ordering::Relaxed) > 0
-            || (last > 0 && now_unix_secs().saturating_sub(last) <= 45);
+            || (last > 0 && last > dropped && now_unix_ms().saturating_sub(last) <= EXT_PING_GRACE_MS);
         let ext_version = if ext_connected {
             self.ext_version.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
@@ -183,5 +192,34 @@ mod tests {
         // An ext_ping without a version clears it to None (so an un-versioned older extension is caught).
         metrics.mark_ext_seen_with_version(None);
         assert_eq!(metrics.snapshot().ext_version, None);
+    }
+
+    #[test]
+    fn test_removed_extension_reads_disconnected_at_once() {
+        let metrics = Arc::new(SessionMetrics::default());
+
+        // A live host plus its regular ping.
+        let host = metrics.nm_subscriber();
+        metrics.mark_ext_seen_with_version(Some("1.0.5"));
+        assert!(metrics.snapshot().ext_connected);
+
+        // Removing the extension ends its host; the ping from a moment ago must not keep it connected.
+        drop(host);
+        let snap = metrics.snapshot();
+        assert!(!snap.ext_connected);
+        assert_eq!(snap.ext_version, None);
+
+        // A ping after the host left (service worker awake, host reconnecting) still counts.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        metrics.mark_ext_seen();
+        assert!(metrics.snapshot().ext_connected);
+
+        // Only the last host leaving marks the drop.
+        let a = metrics.nm_subscriber();
+        let b = metrics.nm_subscriber();
+        drop(a);
+        assert!(metrics.snapshot().ext_connected);
+        drop(b);
+        assert!(!metrics.snapshot().ext_connected);
     }
 }

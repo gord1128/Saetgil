@@ -357,6 +357,16 @@ func parseExtensionManifestVersion(_ data: Data) -> String? {
     return version
 }
 
+func parseExtensionBuildHash(_ data: Data) -> String? {
+    struct Build: Decodable { let content_hash: String? }
+    guard let decoded = try? JSONDecoder().decode(Build.self, from: data),
+          let hash = decoded.content_hash?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !hash.isEmpty else {
+        return nil
+    }
+    return hash
+}
+
 enum ExtensionStatus: Equatable {
     case disconnected
     case connected
