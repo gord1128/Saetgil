@@ -99,6 +99,7 @@ pub fn load_config(path: &Path) -> AppConfig {
             let _ = fs::copy(path, path.with_extension("json.corrupt"));
             AppConfig {
                 enabled_on_startup: false,
+                onboarding_done: true,
                 ..AppConfig::default()
             }
         }
@@ -262,6 +263,22 @@ mod tests {
         assert!(!cfg.enabled_on_startup);
         assert!(cfg.onboarding_done, "onboarding must not rerun and overwrite the file");
         assert!(dir.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_config_corrupt_json_starts_disabled_with_onboarding_done() {
+        let dir = std::env::temp_dir().join(format!("saetgil-cfg-corrupt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, "{not valid json").unwrap();
+
+        let cfg = load_config(&path);
+        assert!(!cfg.enabled_on_startup);
+        assert!(cfg.onboarding_done, "corrupt config must not re-run onboarding");
+        let backup = fs::read_to_string(path.with_extension("json.corrupt")).unwrap();
+        assert_eq!(backup, "{not valid json");
         let _ = fs::remove_dir_all(&dir);
     }
 }

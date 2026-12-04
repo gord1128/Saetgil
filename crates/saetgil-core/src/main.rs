@@ -701,6 +701,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         ip_blocked_hosts.clone(),
         metrics.clone(),
         state_tx.clone(),
+        wg_exit.clone(),
     );
 
     let proxy_config = Arc::new(ProxyConfig {

@@ -14,6 +14,9 @@ final class Updater: ObservableObject {
     nonisolated static var appManagementErrorMessage: String {
         String(localized: "시스템 설정 › 개인정보 보호 및 보안 › 앱 관리에서 샛길을 허용하세요")
     }
+    nonisolated static var nonAdminPermissionErrorMessage: String {
+        String(localized: "관리자 계정에서만 응용 프로그램 폴더를 업데이트할 수 있습니다")
+    }
 
     @Published private(set) var state: UpdateState = .idle
 
@@ -36,13 +39,22 @@ final class Updater: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        let hadRollbackFailure = consumeInstallFailureMarker(in: AppPaths.updatesCacheDirectory) != nil
+        if hadRollbackFailure {
+            state = .failed(String(localized: "업데이트를 설치하지 못해 이전 버전으로 되돌렸습니다"))
+        }
         let cutoff = launchDate
         Task.detached(priority: .utility) {
             pruneOldUpdateCache(in: AppPaths.updatesCacheDirectory, olderThan: cutoff)
         }
         guard currentVersion != nil else { return }
         scheduleTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(10))
+            if hadRollbackFailure {
+                // Keep the rollback notice visible until the next 24-hour cycle or a manual check.
+                try? await Task.sleep(for: .seconds(24 * 60 * 60))
+            } else {
+                try? await Task.sleep(for: .seconds(10))
+            }
             while !Task.isCancelled {
                 await self?.checkInBackground()
                 try? await Task.sleep(for: .seconds(24 * 60 * 60))
@@ -144,7 +156,7 @@ final class Updater: ObservableObject {
                                 let logText = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
                                 let message: String
                                 if logText.contains("Operation not permitted") || logText.contains("Permission denied") {
-                                    message = Self.appManagementErrorMessage
+                                    message = Self.permissionErrorMessage()
                                 } else {
                                     message = String(localized: "업데이트 설치에 실패했습니다")
                                 }
@@ -532,9 +544,36 @@ final class Updater: ObservableObject {
             try? fm.removeItem(at: probeURL)
         } catch let error as NSError {
             if isPermissionError(error) {
-                throw UpdaterFailure.message(appManagementErrorMessage)
+                throw UpdaterFailure.message(permissionErrorMessage())
             }
         }
+    }
+
+    private nonisolated static func permissionErrorMessage() -> String {
+        currentUserIsAdmin() ? appManagementErrorMessage : nonAdminPermissionErrorMessage
+    }
+
+    private nonisolated static func currentUserIsAdmin() -> Bool {
+        if geteuid() == 0 {
+            return true
+        }
+        var grp = group()
+        var result: UnsafeMutablePointer<group>? = nil
+        var buf = [CChar](repeating: 0, count: 4096)
+        let rc = getgrnam_r("admin", &grp, &buf, buf.count, &result)
+        guard rc == 0, result != nil else {
+            return true
+        }
+        let adminGID = grp.gr_gid
+        if getegid() == adminGID {
+            return true
+        }
+        let count = getgroups(0, nil)
+        guard count > 0 else { return false }
+        var groups = [gid_t](repeating: 0, count: Int(count))
+        let n = getgroups(count, &groups)
+        guard n > 0 else { return false }
+        return groups.prefix(Int(n)).contains(adminGID)
     }
 
     private nonisolated static func isPermissionError(_ error: NSError) -> Bool {

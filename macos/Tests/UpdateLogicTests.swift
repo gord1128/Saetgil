@@ -7,6 +7,7 @@ func testUpdateLogic() {
     testValidateExtractedUpdate()
     testUpdateOperationGate()
     testPruneOldUpdateCache()
+    testConsumeInstallFailureMarker()
 }
 
 private func testAppVersionParsingAndOrdering() {
@@ -382,4 +383,46 @@ func testStaleUpdateCacheEntries() {
 
     let singleOldLog = staleUpdateCacheEntries([("install-1.0.0.log", t1)], olderThan: now)
     checkEqual(singleOldLog, [], "single install log kept even when older than cutoff")
+}
+
+private func testConsumeInstallFailureMarker() {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("saetgil-marker-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: dir) }
+
+    // Missing directory returns nil.
+    check(consumeInstallFailureMarker(in: dir) == nil, "missing updates dir yields nil")
+
+    try! fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    check(consumeInstallFailureMarker(in: dir) == nil, "empty updates dir yields nil")
+
+    // Marker is read and deleted while install-*.log is preserved.
+    let logURL = dir.appendingPathComponent("install-1.1.0.log")
+    let markerURL = dir.appendingPathComponent("install-failed-1.1.0")
+    try! Data("log contents\n".utf8).write(to: logURL)
+    try! Data("saetgild did not answer\nextra line\n".utf8).write(to: markerURL)
+
+    let reason = consumeInstallFailureMarker(in: dir)
+    checkEqual(reason, "saetgild did not answer", "returns trimmed first line of marker")
+    check(!fm.fileExists(atPath: markerURL.path), "marker deleted after consumption")
+    check(fm.fileExists(atPath: logURL.path), "install log preserved")
+    check(consumeInstallFailureMarker(in: dir) == nil, "second consume yields nil")
+
+    // Multiple markers: picks newest by mtime and removes all of them.
+    let olderMarker = dir.appendingPathComponent("install-failed-1.0.9")
+    let newerMarker = dir.appendingPathComponent("install-failed-1.1.0")
+    try! Data("older failure\n".utf8).write(to: olderMarker)
+    try! Data("newer failure\n".utf8).write(to: newerMarker)
+    let now = Date()
+    try! fm.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: olderMarker.path)
+    try! fm.setAttributes([.modificationDate: now], ofItemAtPath: newerMarker.path)
+
+    checkEqual(consumeInstallFailureMarker(in: dir), "newer failure", "picks newest marker")
+    check(!fm.fileExists(atPath: olderMarker.path) && !fm.fileExists(atPath: newerMarker.path), "all markers deleted")
+
+    // Empty marker still returns non-nil empty string and deletes the file.
+    let emptyMarker = dir.appendingPathComponent("install-failed-1.1.1")
+    try! Data().write(to: emptyMarker)
+    checkEqual(consumeInstallFailureMarker(in: dir), "", "empty marker returns empty string")
+    check(!fm.fileExists(atPath: emptyMarker.path), "empty marker deleted")
 }

@@ -9,4 +9,18 @@ enum AppPaths {
 
     static let updatesCacheDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Caches/Saetgil/Updates", isDirectory: true)
+
+    static let expectedAppBundlePath = "/Applications/Saetgil.app"
+
+    static func isInstalledInApplications(
+        bundleURL: URL,
+        expectedPath: String = expectedAppBundlePath
+    ) -> Bool {
+        let resolvedBundle = bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedExpected = URL(fileURLWithPath: expectedPath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        return resolvedBundle == resolvedExpected
+    }
 }

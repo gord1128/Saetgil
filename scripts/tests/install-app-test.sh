@@ -143,10 +143,12 @@ grep -Fq "[6/6] Stopping the running Saetgil/FreeDNS and installing..." "$CASE1_
 [[ ! -e "$APPS1/FreeDNS.app" ]] || fail "case 1 legacy FreeDNS.app not removed"
 grep -Fxq "$APPS1/Saetgil.app" "$STUB_STATE_DIR/open.log" || fail "case 1 --relaunch did not call open"
 
-# ---- Case 2: Upgrade existing bundle + Extension ----
+# ---- Case 2: Upgrade existing bundle + Extension (and clear stale rollback marker) ----
 SRC2="$ROOT/src2/Saetgil.app"
 make_bundle "$SRC2" "1.1.0" "ext-v2" 0
 : > "$STUB_STATE_DIR/open.log"
+mkdir -p "$H1/Library/Caches/Saetgil/Updates"
+printf 'stale failure\n' > "$H1/Library/Caches/Saetgil/Updates/install-failed-1.0.5"
 
 CASE2_OUT="$ROOT/case2.out"
 HOME="$H1" SAETGIL_INSTALL_FULL=1 \
@@ -159,6 +161,7 @@ fi
 
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS1/Saetgil.app/Contents/Info.plist")" == "1.1.0" ]] || fail "case 2 upgrade version mismatch"
 [[ "$(cat "$H1/Library/Application Support/Saetgil/Extension/popup.js")" == "ext-v2" ]] || fail "case 2 Extension not updated"
+[[ ! -e "$H1/Library/Caches/Saetgil/Updates/install-failed-1.0.5" ]] || fail "case 2 stale rollback marker not cleared"
 
 # ---- Case 3: Failure rollback (new saetgild fails ctl status while daemon was running) ----
 H3="$ROOT/home3"
@@ -175,6 +178,9 @@ printf 'dev.hyeonm9.saetgil.daemon\n' > "$STUB_STATE_DIR/loaded.txt"
 
 cat > "$STUB_BIN/pgrep" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$STUB_STATE_DIR/case3_pgrep.log"
+[[ "\${1:-}" == "-a" && "\${2:-}" == "-u" && -n "\${3:-}" ]] || exit 1
+shift 3
 if [[ "\$*" == *"saetgild daemon"* && "\${SIMULATE_RUNNING_DAEMON:-0}" == "1" ]]; then
   if [[ ! -f "$STUB_STATE_DIR/daemon_stopped" ]]; then
     echo "99999"
@@ -184,6 +190,7 @@ fi
 exit 1
 EOF
 chmod +x "$STUB_BIN/pgrep"
+: > "$STUB_STATE_DIR/case3_pgrep.log"
 # Make old saetgild touch daemon_stopped on ctl quit
 cat > "$APPS3/Saetgil.app/Contents/MacOS/saetgild" <<EOF
 #!/usr/bin/env bash
@@ -206,6 +213,11 @@ rm -f "$STUB_BIN/pgrep"
 
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS3/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 3 bundle not rolled back"
 [[ "$(cat "$H3/Library/Application Support/Saetgil/Extension/popup.js")" == "old-ext" ]] || fail "case 3 Extension not rolled back"
+MARKER3="$H3/Library/Caches/Saetgil/Updates/install-failed-2.0.0"
+[[ -s "$MARKER3" ]] || fail "case 3 missing rollback marker"
+[[ "$(wc -l < "$MARKER3" | tr -d ' ')" == "1" ]] || fail "case 3 rollback marker must be one line"
+grep -q 'ctl status' "$MARKER3" || fail "case 3 unexpected rollback marker reason: $(cat "$MARKER3")"
+grep -q -- "-a -u $(id -u) -f" "$STUB_STATE_DIR/case3_pgrep.log" || fail "case 3 pgrep not scoped to uid"
 
 # ---- Case 4: Non-live sandbox mode does not touch HOME or launchctl ----
 H4="$ROOT/home4"
@@ -234,7 +246,9 @@ exit 0
 EOF
 cat > "$STUB_BIN_5/pgrep" <<EOF
 #!/usr/bin/env bash
-[[ "\${1:-}" == "-a" ]] && shift
+printf '%s\n' "\$*" >> "$STUB_STATE_DIR/case5_pgrep.log"
+[[ "\${1:-}" == "-a" && "\${2:-}" == "-u" && "\${3:-}" == "$(id -u)" ]] || exit 1
+shift 3
 if [[ "\${1:-}" != "-f" ]]; then
   exit 1
 fi
@@ -252,8 +266,9 @@ if [[ "\$pat" == ^*/Contents/MacOS/saetgild' daemon( |$)' ]]; then
 fi
 exit 1
 EOF
-cat > "$STUB_BIN_5/pkill" <<'EOF'
+cat > "$STUB_BIN_5/pkill" <<EOF
 #!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$STUB_STATE_DIR/case5_pkill.log"
 exit 0
 EOF
 cat > "$STUB_BIN_5/sleep" <<'EOF'
@@ -262,6 +277,8 @@ exit 0
 EOF
 chmod +x "$STUB_BIN_5"/*
 : > "$STUB_STATE_DIR/open.log"
+: > "$STUB_STATE_DIR/case5_pgrep.log"
+: > "$STUB_STATE_DIR/case5_pkill.log"
 
 if PATH="$STUB_BIN_5:$PATH" HOME="$H5" APP_PATH="$APPS5/Saetgil.app" SAETGIL_INSTALL_FULL=1 \
   bash "$SRC5/Contents/Resources/install-app.sh" "$SRC5" >/dev/null 2>&1; then
@@ -269,6 +286,10 @@ if PATH="$STUB_BIN_5:$PATH" HOME="$H5" APP_PATH="$APPS5/Saetgil.app" SAETGIL_INS
 fi
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS5/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 5 bundle lost or overwritten"
 grep -Fxq "$APPS5/Saetgil.app" "$STUB_STATE_DIR/open.log" || fail "case 5 did not relaunch stopped app"
+MARKER5="$H5/Library/Caches/Saetgil/Updates/install-failed-2.0.0"
+[[ -s "$MARKER5" ]] || fail "case 5 missing rollback marker"
+[[ "$(wc -l < "$MARKER5" | tr -d ' ')" == "1" ]] || fail "case 5 rollback marker must be one line"
+grep -q -- "-TERM -a -u $(id -u) -f" "$STUB_STATE_DIR/case5_pkill.log" || fail "case 5 pkill missing -TERM -a -u uid -f"
 
 # ---- Case 6: Failure of backup mv (nothing lost, app relaunched) ----
 H6="$ROOT/home6"
@@ -286,7 +307,8 @@ exit 0
 EOF
 cat > "$STUB_BIN_6/pgrep" <<EOF
 #!/usr/bin/env bash
-[[ "\${1:-}" == "-a" ]] && shift
+[[ "\${1:-}" == "-a" && "\${2:-}" == "-u" && "\${3:-}" == "$(id -u)" ]] || exit 1
+shift 3
 if [[ "\${1:-}" == "-f" && "\${2:-}" == ^*/Contents/MacOS/Saetgil'( |$)' ]]; then
   if [[ ! -f "$STUB_STATE_DIR/case6_app_stopped" ]]; then
     echo "33333"
@@ -308,6 +330,9 @@ if PATH="$STUB_BIN_6:$PATH" HOME="$H6" APP_PATH="$APPS6/Saetgil.app" SAETGIL_INS
 fi
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS6/Saetgil.app/Contents/Info.plist")" == "1.0.0" ]] || fail "case 6 original bundle lost"
 grep -Fxq "$APPS6/Saetgil.app" "$STUB_STATE_DIR/open.log" || fail "case 6 did not relaunch stopped app"
+MARKER6="$H6/Library/Caches/Saetgil/Updates/install-failed-2.0.0"
+[[ -s "$MARKER6" ]] || fail "case 6 missing rollback marker"
+[[ "$(wc -l < "$MARKER6" | tr -d ' ')" == "1" ]] || fail "case 6 rollback marker must be one line"
 
 # ---- Case 7: In-app update: the installer is a child of the app it must stop ----
 # BSD pgrep/pkill skip their own ancestors unless given -a; without it the running app is never

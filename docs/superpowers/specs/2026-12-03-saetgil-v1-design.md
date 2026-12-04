@@ -89,11 +89,18 @@
 - 저장소: `gord1128/Saetgil`(공개 전환 때 저장소 이름도 바꾼다. GitHub가 옛 주소를 넘겨 준다).
 - 확인: `GET https://api.github.com/repos/gord1128/Saetgil/releases/latest`(토큰 없음). `tag_name`의 버전이 지금 버전보다 크면 새 버전. 자산 `Saetgil-<버전>.zip`과 `.sha256`이 둘 다 있어야 한다.
 - 자동 확인: 앱 시작 10초 뒤, 그 뒤 24시간마다. 실패는 조용히 넘기고 다음에 다시 한다.
-- 설치("지금 업데이트"): zip을 `~/Library/Caches/Saetgil/Updates/`에 내려받음 → SHA-256 확인 → `ditto -x -k`로 풂 → 번들 ID가 `dev.hyeonm9.saetgil`이고 버전이 태그와 같으며 `codesign --verify --deep --strict` 통과 → 새 번들의 `install-app.sh`를 분리된 프로세스로 실행(이 스크립트가 지금 앱을 끄고 새 앱을 띄운다). 어느 단계든 실패하면 지금 버전을 그대로 쓰고 오류 한 줄을 보인다.
+- 앱이 `/Applications/Saetgil.app`이 아닌 위치에서 실행되면 시작 시 이동 안내 얼럿("샛길을 응용 프로그램 폴더로 옮기세요", Finder에서 보기/종료)을 띄우고 LaunchAgent·네이티브 메시징 매니페스트를 건드리지 않은 채 종료한다.
+- 손상된 `config.json` 복구 시 읽기 불가 분기와 동일하게 `onboarding_done: true`로 시작해 온보딩 닫힘으로 설정이 덮어써지지 않게 한다.
+- WireGuard `.conf` 가져오기 시 덮어쓰기 전 기존 `exit.conf`를 `exit.conf.bak`(0600)으로 보관하고 `set_config`/`wg_exit.load()` 실패 시 복원한다.
+- `~/Library/Logs/Saetgil` 디렉터리는 생성 및 접근 시 `0700` 권한을 강제한다.
+- 확장은 Native Messaging으로 `status_token`을 수신하기 전에는 `/status` HTTP 응답을 수용하지 않는다. 프록시는 제외 호스트를 포함해 모든 호스트에 `is_allowed_dest`를 적용한다(루프백·LAN·링크로컬 차단).
+- `scripts/uninstall.sh`는 `~/Library/Caches/Saetgil`과 `UserDefaults`도 제거하며 `Contents/Resources/uninstall.sh`에 번들된다. `install-app.sh`·`uninstall.sh`의 `pgrep`/`pkill`은 `-u "$uid"`로 현재 사용자 프로세스만 대상으로 한다.
+
+- 설치("지금 업데이트"): zip을 `~/Library/Caches/Saetgil/Updates/`에 내려받음 → SHA-256 확인 → `ditto -x -k`로 풂 → 번들 ID가 `dev.hyeonm9.saetgil`이고 버전이 태그와 같으며 `codesign --verify --deep --strict` 통과 → 새 번들의 `install-app.sh`를 분리된 프로세스로 실행(이 스크립트가 지금 앱을 끄고 새 앱을 띄운다). 어느 단계든 실패하면 지금 버전을 그대로 쓰고 오류 한 줄을 보인다. `install-app.sh`가 앱을 종료한 뒤 롤백이 일어나면 업데이트 캐시에 `install-failed-<버전>` 마커를 남기고, 재실행된 앱이 시작 시 이를 읽어 실패 메시지를 표시한 뒤 마커를 지운다.
 - 화면:
   - 설정 › 일반에 "업데이트" 섹션: "버전 1.0.0" 줄과 "업데이트 확인" 버튼. 확인 중이면 "확인 중…", 최신이면 "최신 상태입니다", 새 버전이면 "새 버전 1.1.0"과 "지금 업데이트" 버튼, 설치 중이면 "업데이트 중…", 실패면 주황 한 줄.
   - 메뉴 막대 메뉴: 새 버전이 있을 때만 "설정…" 위에 "업데이트 설치…"(누르면 설정 › 일반을 연다).
-- 서명: CI도 지금처럼 임시 서명(`codesign --sign -`). 앱이 직접 내려받은 파일에는 격리 속성이 붙지 않아 Gatekeeper가 막지 않는다. macOS "앱 관리" 보호가 교체를 막으면, 오류 줄에 "시스템 설정 › 개인정보 보호 및 보안 › 앱 관리에서 샛길을 허용하세요"를 보인다. 실제 동작은 끝에서 실기로 확인한다.
+- 서명: CI도 지금처럼 임시 서명(`codesign --sign -`). 앱이 직접 내려받은 파일에는 격리 속성이 붙지 않아 Gatekeeper가 막지 않는다. macOS "앱 관리" 보호가 교체를 막으면, 오류 줄에 "시스템 설정 › 개인정보 보호 및 보안 › 앱 관리에서 샛길을 허용하세요"를 보인다(비관리자 계정의 `/Applications` 쓰기 거부는 관리자 권한 안내 문구로 분리). 실제 동작은 끝에서 실기로 확인한다.
 
 ## 4. 검증
 

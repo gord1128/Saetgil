@@ -48,7 +48,7 @@ cp "$entry" "$work_dir/main.swift"
 mkdir -p "$out_dir"
 
 swiftc \
-    -target arm64-apple-macosx26.0 \
+    -target arm64-apple-macosx15.0 \
     -framework SwiftUI \
     -framework AppKit \
     "${files[@]}" \

@@ -60,7 +60,7 @@ RES_DIR="$STAGE_PATH/Contents/Resources"
 EXT_DIR="$RES_DIR/Extension"
 
 echo "[1/6] Building saetgil-core (release)..."
-cargo build --locked --release -p saetgil-core --manifest-path "$ROOT_DIR/Cargo.toml"
+MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release -p saetgil-core --manifest-path "$ROOT_DIR/Cargo.toml"
 
 echo "[2/6] Assembling staging bundle..."
 rm -rf "$STAGE_ROOT"
@@ -120,6 +120,8 @@ cp "$ROOT_DIR/macos/dev.hyeonm9.saetgil.watchdog.plist" "$RES_DIR/"
 cp "$ROOT_DIR/macos/dev.hyeonm9.saetgil.json" "$RES_DIR/"
 cp "$ROOT_DIR/scripts/install-app.sh" "$RES_DIR/install-app.sh"
 chmod +x "$RES_DIR/install-app.sh"
+cp "$ROOT_DIR/scripts/uninstall.sh" "$RES_DIR/uninstall.sh"
+chmod +x "$RES_DIR/uninstall.sh"
 mkdir -p "$RES_DIR/lib"
 cp "$ROOT_DIR/scripts/lib/migrate.sh" "$RES_DIR/lib/migrate.sh"
 
@@ -128,14 +130,14 @@ xcrun actool "$ROOT_DIR/macos/Resources/Saetgil.icon" \
   --compile "$RES_DIR" \
   --app-icon Saetgil \
   --platform macosx \
-  --minimum-deployment-target 26.0 \
+  --minimum-deployment-target 15.0 \
   --target-device mac \
   --output-partial-info-plist "$STAGE_ROOT/icon-partial.plist" \
   --enable-on-demand-resources NO
 
 swiftc -O \
   -parse-as-library \
-  -target arm64-apple-macosx26.0 \
+  -target arm64-apple-macosx15.0 \
   -framework SwiftUI \
   -framework AppKit \
   "$ROOT_DIR"/macos/SaetgilApp/*.swift \

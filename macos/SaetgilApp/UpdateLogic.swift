@@ -189,6 +189,35 @@ func pruneOldUpdateCache(in updatesDir: URL, olderThan cutoff: Date) {
     }
 }
 
+/// Reads and deletes any `install-failed-*` rollback marker in `updatesDir`.
+/// Returns the trimmed first line of the newest marker when one was present, or `nil` if none existed.
+func consumeInstallFailureMarker(in updatesDir: URL) -> String? {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: updatesDir.path) else { return nil }
+    let markers = names.filter { $0.hasPrefix("install-failed-") }
+    guard !markers.isEmpty else { return nil }
+
+    let newestMarker = markers.max { lhs, rhs in
+        let lDate = (try? fm.attributesOfItem(atPath: updatesDir.appendingPathComponent(lhs).path)[.modificationDate] as? Date) ?? .distantPast
+        let rDate = (try? fm.attributesOfItem(atPath: updatesDir.appendingPathComponent(rhs).path)[.modificationDate] as? Date) ?? .distantPast
+        return lDate != rDate ? lDate < rDate : lhs < rhs
+    }
+
+    var reason = ""
+    if let newestMarker {
+        let url = updatesDir.appendingPathComponent(newestMarker)
+        if let text = try? String(contentsOf: url, encoding: .utf8) {
+            let firstLine = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+            reason = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    for name in markers {
+        try? fm.removeItem(at: updatesDir.appendingPathComponent(name))
+    }
+    return reason
+}
+
 private struct GitHubReleaseAssetPayload: Decodable {
     let name: String
     let browser_download_url: String

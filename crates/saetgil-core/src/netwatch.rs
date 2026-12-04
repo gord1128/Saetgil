@@ -1,4 +1,5 @@
 use crate::doh::{DohClient, NegativeDnsCache};
+use crate::egress::WgSlot;
 use crate::guard::parse_scutil_dns_output;
 use crate::metrics::SessionMetrics;
 use crate::proxy::{HostMemory, ProxyState};
@@ -167,6 +168,7 @@ pub fn spawn_netwatch(
     ip_blocked_hosts: Arc<HostMemory>,
     metrics: Arc<SessionMetrics>,
     state_tx: watch::Sender<ProxyState>,
+    wg_exit: Arc<WgSlot>,
 ) {
     refresh_network_state(
         &split_suffixes,
@@ -263,6 +265,7 @@ pub fn spawn_netwatch(
             let ip_blocked_hosts = ip_blocked_hosts.clone();
             let metrics = metrics.clone();
             let state_tx = state_tx.clone();
+            let wg_exit = wg_exit.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 refresh_network_state(
                     &split_suffixes,
@@ -278,6 +281,7 @@ pub fn spawn_netwatch(
                 );
             })
             .await;
+            wg_exit.initiate_handshake();
         }
     });
 }

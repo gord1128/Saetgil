@@ -269,7 +269,7 @@ if koMode {
 }
 SWIFT
 
-swiftc -target arm64-apple-macosx26.0 \
+swiftc -target arm64-apple-macosx15.0 \
   "$ROOT_DIR/macos/SaetgilApp/Models.swift" \
   "$ROOT_DIR/macos/SaetgilApp/Presentation.swift" \
   "$TMP_DIR/main.swift" \

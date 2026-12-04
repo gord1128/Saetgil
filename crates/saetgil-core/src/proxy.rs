@@ -426,9 +426,9 @@ async fn handle_inner(
             return Ok(());
         }
     };
-    // Same verdict as CONNECT. A public hostname must not reach private space (blocks LNA
-    // bypass via e.g. *.nip.io); poisoning gets one DoH retry when recovery is on, and the
-    // user's own 0.0.0.0 blocklist answer is respected.
+    // Same destination policy for every host (blocks loopback/LAN/link-local even on excluded
+    // hosts such as localhost or *.local); poisoning gets one DoH retry when recovery is on, and
+    // the user's own 0.0.0.0 blocklist answer is respected.
     if !excluded {
         let sys_ips: Vec<IpAddr> = addrs.iter().map(|a| a.ip()).collect();
         // Sinkhole IPs only mean something to recovery; with it off, match CONNECT and use them.
@@ -461,6 +461,14 @@ async fn handle_inner(
                 addrs.retain(|a| config.is_allowed_dest(a.ip()));
             }
         }
+    } else {
+        addrs.retain(|a| config.is_allowed_dest(a.ip()));
+    }
+    if addrs.is_empty() {
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            .await;
+        return Ok(());
     }
 
     let mut upstream = match connect_happy_eyeballs_addrs_detailed(addrs).await {
@@ -683,15 +691,12 @@ async fn handle_connect(
 
     // Pure Stage-0 path for excluded hosts (Tailnet / Split DNS / LAN / IP literals)
     if excluded || verdict == DnsVerdict::TailnetExcluded {
-        // A public name that merely includes a Tailnet address must not smuggle in loopback/LAN ones.
-        let direct_addrs: Vec<SocketAddr> = if excluded {
-            sys_addrs
-        } else {
-            sys_addrs
-                .into_iter()
-                .filter(|a| config.is_allowed_dest(a.ip()))
-                .collect()
-        };
+        // Every host—including excluded ones—must satisfy is_allowed_dest so the proxy never
+        // pivots to loopback, LAN, or link-local destinations.
+        let direct_addrs: Vec<SocketAddr> = sys_addrs
+            .into_iter()
+            .filter(|a| config.is_allowed_dest(a.ip()))
+            .collect();
         if direct_addrs.is_empty() {
             let _ = client
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
@@ -1852,5 +1857,95 @@ mod tests {
         assert!(hosts.age("ip.example").is_some_and(|a| a < Duration::from_millis(50)));
         std::thread::sleep(Duration::from_millis(60));
         assert!(hosts.age("ip.example").is_none(), "expired entries must not be reported");
+    }
+
+    #[tokio::test]
+    async fn test_excluded_hosts_cannot_reach_loopback_or_private_destinations() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let _accept_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = target.accept().await {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            }
+        });
+
+        let mut test_resolve = HashMap::new();
+        test_resolve.insert("localhost".to_string(), vec![IpAddr::from([127, 0, 0, 1])]);
+        test_resolve.insert("nas.local".to_string(), vec![IpAddr::from([192, 168, 1, 10])]);
+        test_resolve.insert("link.local".to_string(), vec![IpAddr::from([169, 254, 1, 1])]);
+        test_resolve.insert("app.corp.internal".to_string(), vec![IpAddr::from([10, 0, 0, 5])]);
+
+        let make_proxy = |allow_test_loopback: bool| {
+            let (state_tx, state_rx) = watch::channel(ProxyState {
+                enabled: true,
+                proxy_port: 0,
+                generation: 1,
+                config_revision: 0,
+            });
+            let cfg_dir = std::env::temp_dir().join(format!(
+                "saetgil-proxy-sec-{}-{}",
+                std::process::id(),
+                allow_test_loopback
+            ));
+            let cfg = Arc::new(ProxyConfig {
+                doh: Arc::new(DohClient::new(allow_test_loopback, HashMap::new())),
+                negative_cache: Arc::new(NegativeDnsCache::new()),
+                session451: Session451Table::new(),
+                metrics: Arc::new(SessionMetrics::default()),
+                split_suffixes: Arc::new(RwLock::new(vec!["corp.internal".to_string()])),
+                app_config: Arc::new(RwLock::new(AppConfig::default())),
+                cli_sinkhole_ips: Vec::new(),
+                test_resolve: test_resolve.clone(),
+                allow_test_loopback,
+                known_split_hosts: Arc::new(HostMemory::known_split()),
+                ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+                recovery_log: None,
+                wg_exit: Arc::new(WgSlot::for_config(&cfg_dir.join("config.json"))),
+            });
+            (state_tx, state_rx, cfg)
+        };
+
+        let send_req = |port: u16, req: String| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 512];
+            let n = s.read(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        };
+
+        // Hardened mode: allow_test_loopback = false -> every excluded private/loopback host gets 403.
+        let (listener, proxy_port) = bind_ephemeral_listener().await.unwrap();
+        let (_tx, rx, cfg) = make_proxy(false);
+        let task = spawn_accept_loop(listener, 1, rx, cfg);
+        for req in [
+            format!("CONNECT localhost:{target_port} HTTP/1.1\r\nHost: localhost:{target_port}\r\n\r\n"),
+            format!("GET http://localhost:{target_port}/ HTTP/1.1\r\nHost: localhost:{target_port}\r\n\r\n"),
+            "CONNECT nas.local:80 HTTP/1.1\r\nHost: nas.local:80\r\n\r\n".to_string(),
+            "CONNECT link.local:80 HTTP/1.1\r\nHost: link.local:80\r\n\r\n".to_string(),
+            "CONNECT app.corp.internal:80 HTTP/1.1\r\nHost: app.corp.internal:80\r\n\r\n".to_string(),
+            "GET http://nas.local/ HTTP/1.1\r\nHost: nas.local\r\n\r\n".to_string(),
+        ] {
+            let resp = send_req(proxy_port, req.clone()).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "expected 403 for {req:?}, got {resp:?}"
+            );
+        }
+        task.abort();
+
+        // Bench/test mode: allow_test_loopback = true still permits loopback for tests.
+        let (listener_lb, proxy_port_lb) = bind_ephemeral_listener().await.unwrap();
+        let (_tx_lb, rx_lb, cfg_lb) = make_proxy(true);
+        let task_lb = spawn_accept_loop(listener_lb, 1, rx_lb, cfg_lb);
+        let resp_lb = send_req(
+            proxy_port_lb,
+            format!("CONNECT localhost:{target_port} HTTP/1.1\r\nHost: localhost:{target_port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            resp_lb.starts_with("HTTP/1.1 200"),
+            "expected 200 when allow_test_loopback=true, got {resp_lb:?}"
+        );
+        task_lb.abort();
     }
 }

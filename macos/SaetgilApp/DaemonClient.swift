@@ -570,6 +570,10 @@ final class DaemonClient: ObservableObject {
         wireGuardExitDirectory.appendingPathComponent("exit.conf")
     }
 
+    static var wireGuardExitBackupURL: URL {
+        wireGuardExitDirectory.appendingPathComponent("exit.conf.bak")
+    }
+
     static func wireGuardExitConfigExists() -> Bool {
         FileManager.default.fileExists(atPath: wireGuardExitConfigURL.path)
     }
@@ -725,25 +729,72 @@ final class DaemonClient: ObservableObject {
             showWireGuardImportFeedback(problem, isError: true)
             return
         }
+        let hadExisting = Self.wireGuardExitConfigExists()
+        if hadExisting {
+            guard let existingData = try? Data(contentsOf: Self.wireGuardExitConfigURL) else {
+                showWireGuardImportFeedback(String(localized: "설정 파일을 저장할 수 없습니다"), isError: true)
+                return
+            }
+            do {
+                try Self.writeSecureFile(existingData, to: Self.wireGuardExitBackupURL)
+            } catch let err as WireGuardImportError {
+                showWireGuardImportFeedback(err.message, isError: true)
+                return
+            } catch {
+                showWireGuardImportFeedback(String(localized: "설정 파일을 저장할 수 없습니다"), isError: true)
+                return
+            }
+        }
         do {
-            try Self.writeWireGuardExitConfig(text)
+            try Self.writeSecureFile(Data(text.utf8), to: Self.wireGuardExitConfigURL)
         } catch let err as WireGuardImportError {
+            if hadExisting {
+                try? FileManager.default.removeItem(at: Self.wireGuardExitBackupURL)
+            }
             showWireGuardImportFeedback(err.message, isError: true)
             return
         } catch {
+            if hadExisting {
+                try? FileManager.default.removeItem(at: Self.wireGuardExitBackupURL)
+            }
             showWireGuardImportFeedback(String(localized: "설정 파일을 저장할 수 없습니다"), isError: true)
             return
         }
 
-        hasWireGuardExitConfig = true
-        wireGuardServer = Self.loadWireGuardServerLabel()
-        showWireGuardImportFeedback(String(localized: "설정 파일을 가져왔습니다"), isError: false)
-        // Only now is the choice valid; write both server flags the way the picker does.
-        saveConfig(ServerChoice.wireGuard.applied(to: config))
+        // Validate and load in the daemon before committing; restore the backup on failure.
+        saveConfig(ServerChoice.wireGuard.applied(to: config)) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                try? FileManager.default.removeItem(at: Self.wireGuardExitBackupURL)
+                self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
+                self.wireGuardServer = Self.loadWireGuardServerLabel()
+                self.showWireGuardImportFeedback(String(localized: "설정 파일을 가져왔습니다"), isError: false)
+            case .failure(let error):
+                Self.restoreWireGuardExitConfig(hadExisting: hadExisting)
+                self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
+                self.wireGuardServer = Self.loadWireGuardServerLabel()
+                self.showWireGuardImportFeedback(error.message, isError: true)
+            }
+        }
     }
 
-    /// Writes 0600 bytes to a fresh temp file in the same directory, then renames over exit.conf.
-    private static func writeWireGuardExitConfig(_ text: String) throws {
+    private static func restoreWireGuardExitConfig(hadExisting: Bool) {
+        if hadExisting {
+            if rename(wireGuardExitBackupURL.path, wireGuardExitConfigURL.path) != 0 {
+                if let backupData = try? Data(contentsOf: wireGuardExitBackupURL) {
+                    try? writeSecureFile(backupData, to: wireGuardExitConfigURL)
+                }
+                try? FileManager.default.removeItem(at: wireGuardExitBackupURL)
+            }
+        } else {
+            try? FileManager.default.removeItem(at: wireGuardExitConfigURL)
+            try? FileManager.default.removeItem(at: wireGuardExitBackupURL)
+        }
+    }
+
+    /// Writes 0600 bytes to a fresh temp file in the same directory, then renames over `destination`.
+    private static func writeSecureFile(_ data: Data, to destination: URL) throws {
         let fm = FileManager.default
         let dir = wireGuardExitDirectory
         do {
@@ -758,13 +809,13 @@ final class DaemonClient: ObservableObject {
         // An older install may have left the folder world-readable.
         try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
 
-        let tmp = dir.appendingPathComponent(".exit.conf.\(UUID().uuidString).tmp").path
+        let tmp = dir.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp").path
         let fd = tmp.withCString { open($0, O_CREAT | O_EXCL | O_WRONLY, 0o600) }
         guard fd >= 0 else {
             throw WireGuardImportError(message: String(localized: "설정 파일을 쓸 수 없습니다"))
         }
 
-        let bytes = Array(text.utf8)
+        let bytes = Array(data)
         var wrote = bytes.isEmpty
         if !bytes.isEmpty {
             wrote = bytes.withUnsafeBufferPointer { buf -> Bool in
@@ -780,7 +831,7 @@ final class DaemonClient: ObservableObject {
         }
         close(fd)
 
-        guard wrote, rename(tmp, wireGuardExitConfigURL.path) == 0 else {
+        guard wrote, rename(tmp, destination.path) == 0 else {
             unlink(tmp)
             throw WireGuardImportError(message: String(localized: "설정 파일을 저장할 수 없습니다"))
         }
@@ -816,11 +867,7 @@ final class DaemonClient: ObservableObject {
             if enabled {
                 do {
                     try fm.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
-                    try fm.createDirectory(
-                        atPath: logsDir,
-                        withIntermediateDirectories: true,
-                        attributes: [.posixPermissions: 0o700]
-                    )
+                    try Self.ensureSecureLogsDirectory(create: true)
                 } catch {
                     allSucceeded = false
                 }
@@ -922,8 +969,24 @@ final class DaemonClient: ObservableObject {
     /// Failures (e.g. the app is not in /Applications) stay silent; the toggle reports them when
     /// the user asks.
     func reconcileMainAppLoginItem() {
+        try? Self.ensureSecureLogsDirectory(create: false)
         guard launchAtLogin, SMAppService.mainApp.status == .notRegistered else { return }
         try? SMAppService.mainApp.register()
+    }
+
+    private static func ensureSecureLogsDirectory(create: Bool) throws {
+        let fm = FileManager.default
+        let dir = AppPaths.logsDirectory
+        if create {
+            try fm.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } else if !fm.fileExists(atPath: dir.path) {
+            return
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
     }
 
     /// Registers/unregisters the app itself (menu bar icon at login) alongside the daemons.
@@ -1011,9 +1074,10 @@ final class DaemonClient: ObservableObject {
     func openExtensionsPage(in browser: ChromiumBrowser) -> Bool {
         let notFound = String(localized: "\(browser.name) 앱을 찾을 수 없어 주소를 복사했습니다")
         let openFailed = String(localized: "\(browser.name) 앱을 열지 못해 주소를 복사했습니다")
+        // Opening chrome://extensions can fail silently in some Chromium browsers, so always copy too.
+        copyExtensionsURL(browser.extensionsURL)
         guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID),
               let pageURL = URL(string: browser.extensionsURL) else {
-            copyExtensionsURL(browser.extensionsURL)
             lastErrorMessage = notFound
             return false
         }
@@ -1126,10 +1190,11 @@ final class DaemonClient: ObservableObject {
         let dir = AppPaths.logsDirectory
         let log = dir.appendingPathComponent("recovery.log")
         if FileManager.default.fileExists(atPath: log.path) {
+            try? Self.ensureSecureLogsDirectory(create: false)
             NSWorkspace.shared.open(log)
         } else {
             // Nothing recovered yet: show the folder (created on first recovery, so make it now).
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? Self.ensureSecureLogsDirectory(create: true)
             NSWorkspace.shared.open(dir)
         }
     }

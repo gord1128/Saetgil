@@ -57,9 +57,18 @@ cat > "$STUB_BIN/pkill" <<'EOF'
 printf '%s\n' "$*" >> "$TEST_LOG_DIR/pkill.log"
 exit 0
 EOF
+cat > "$STUB_BIN/defaults" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$TEST_LOG_DIR/defaults.log"
+exit 0
+EOF
 cat > "$STUB_BIN/pgrep" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$TEST_LOG_DIR/pgrep.log"
+if [[ "${1:-}" != "-u" || -z "${2:-}" ]]; then
+  exit 1
+fi
+shift 2
 # Both Saetgil and FreeDNS apps count as running until quit via osascript.
 if [[ "${1:-}" == "-f" && "${2:-}" == ^*/Contents/MacOS/Saetgil'( |$)' ]] \
    && ! grep -q '"dev.hyeonm9.saetgil" to quit' "$TEST_LOG_DIR/osascript.log" 2>/dev/null; then
@@ -105,11 +114,13 @@ for base in "${NM_BASES[@]}"; do
   echo legacy_manifest > "$base/NativeMessagingHosts/dev.hyeonm9.freedns.json"
 done
 mkdir -p "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run" "$SUPPORT_DIR/.Extension-staging-123" \
-  "$TEST_HOME/Library/Logs/Saetgil" "$TEST_HOME/Library/Logs/FreeDNS"
+  "$TEST_HOME/Library/Logs/Saetgil" "$TEST_HOME/Library/Logs/FreeDNS" \
+  "$TEST_HOME/Library/Caches/Saetgil/Updates"
 ln -s "Saetgil" "$LEGACY_SUPPORT_DIR"
 echo '{"password":"secret"}' > "$SUPPORT_DIR/config.json"
 echo log > "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 echo oldlog > "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
+echo updatelog > "$TEST_HOME/Library/Caches/Saetgil/Updates/install-1.0.0.log"
 
 run_uninstall() {
   # Absolute paths: a shell with its own pgrep/pkill builtins would bypass the PATH stubs.
@@ -148,11 +159,17 @@ assert_file "$SUPPORT_DIR/.Extension-staging-123"
 [[ -L "$LEGACY_SUPPORT_DIR" ]] || fail "--dry-run removed FreeDNS symlink"
 assert_file "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 assert_file "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
+assert_file "$TEST_HOME/Library/Caches/Saetgil/Updates/install-1.0.0.log"
+assert_contains "$DRY_OUT" "defaults delete dev.hyeonm9.saetgil"
+assert_contains "$DRY_OUT" "pkill -TERM -u $(id -u) -f"
+[[ ! -s "$LOG_DIR/defaults.log" ]] || fail "--dry-run invoked defaults"
 grep -q 'ctl quit' "$LOG_DIR/daemon.log" 2>/dev/null && fail "--dry-run ran ctl quit"
 
 # (b) default run removes everything except config.json and logs (symlink is removed without deleting Saetgil/config.json).
 : > "$LOG_DIR/launchctl.log"
 : > "$LOG_DIR/daemon.log"
+: > "$LOG_DIR/pgrep.log"
+: > "$LOG_DIR/defaults.log"
 DEFAULT_OUT="$LOG_DIR/default.out"
 run_uninstall > "$DEFAULT_OUT" 2>&1 || fail "default run exited non-zero"
 
@@ -165,10 +182,14 @@ done
 assert_no_file "$SUPPORT_DIR/Extension"
 assert_no_file "$SUPPORT_DIR/run"
 assert_no_file "$SUPPORT_DIR/.Extension-staging-123"
+assert_no_file "$TEST_HOME/Library/Caches/Saetgil"
 assert_no_file "$LEGACY_SUPPORT_DIR"
 assert_file "$SUPPORT_DIR/config.json"
 assert_file "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 assert_file "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
+assert_contains "$LOG_DIR/defaults.log" "delete dev.hyeonm9.saetgil"
+assert_contains "$LOG_DIR/pgrep.log" "^-u $(id -u) "
+assert_contains "$DEFAULT_OUT" "Login Items"
 
 for pairs in "$WATCHDOG_LABEL:$DAEMON_LABEL" "$LEGACY_WATCHDOG_LABEL:$LEGACY_DAEMON_LABEL"; do
   w="${pairs%%:*}"

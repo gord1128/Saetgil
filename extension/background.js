@@ -477,28 +477,27 @@ function sendNmRequest(payload) {
 async function fetchStatus() {
   const hydrate = restoreSessionState();
   if (hydrate) await hydrate;
-  const canVerify = Boolean(knownStatusToken && globalThis.crypto?.subtle);
+  if (!knownStatusToken || !globalThis.crypto?.subtle) {
+    return null;
+  }
   // Two passes: the daemon sheds connections beyond its limit, and one dropped request
   // should not cost the PAC for a whole sync interval.
   for (const port of [...STATUS_PORTS, ...STATUS_PORTS]) {
     try {
-      const challenge = canVerify ? randomChallenge() : null;
-      const headers = challenge ? { "X-Saetgil-Challenge": challenge } : undefined;
+      const challenge = randomChallenge();
       const resp = await fetch(`http://127.0.0.1:${port}/status`, {
         cache: "no-store",
         signal: AbortSignal.timeout(1500),
-        ...(headers ? { headers } : {}),
+        headers: { "X-Saetgil-Challenge": challenge },
       });
       if (!resp.ok) continue;
       const body = await resp.json();
       if (typeof body.enabled !== "boolean" || typeof body.proxy_port !== "number") {
         continue;
       }
-      if (challenge) {
-        const expected = await sha256Hex(`${knownStatusToken}:${challenge}`);
-        if (body.auth_proof !== expected) {
-          continue;
-        }
+      const expected = await sha256Hex(`${knownStatusToken}:${challenge}`);
+      if (body.auth_proof !== expected) {
+        continue;
       }
       return { statusPort: port, body };
     } catch {

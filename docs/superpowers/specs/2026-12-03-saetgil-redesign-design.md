@@ -129,7 +129,7 @@
 - 버튼 두 개, 같은 폭: "나중에"(`.bordered`) / "확장 페이지 열기"(`.borderedProminent`, 기본 동작). 둘 다 `.extraLarge`, 둥근 사각형, 12pt 간격. 연결되면 제목 "브라우저 확장 연결됨", 본문 "이제 샛길이 브라우저에서 동작합니다.", 버튼 "완료" 하나.
 - 오른쪽 위 `?` 도움말 버튼(아이콘 위쪽 높이에 맞춤)은 팝오버로 지금 온보딩의 대체 안내를 보여 준다: "끌어다 놓기가 안 되나요?" 설명 + "경로 복사"(확장 폴더 경로).
 - 감지된 브라우저가 없으면: 카드 대신 "지원하는 Chromium 브라우저를 찾지 못했습니다." + "주소 복사"(확장 관리 페이지 주소).
-- "확장 페이지 열기"는 브라우저를 여러 개 감지했을 때 기본 브라우저(없으면 첫 행)를 연다. 각 행을 누르면 그 브라우저가 선택된다.
+- "확장 페이지 열기"는 브라우저를 여러 개 감지했을 때 기본 브라우저(없으면 첫 행)를 연다. 각 행을 누르면 그 브라우저가 선택된다. 일부 브라우저가 `chrome://extensions` 열기를 조용히 무시하는 경우에 대비해 항상 확장 페이지 주소를 클립보드에도 복사한다.
 
 ### 4.5 브라우저 확장 팝업 — 레퍼런스: Mullvad Browser Extension
 
@@ -162,7 +162,7 @@
   - 그룹 "큰길"(그림자 neutral 0.3, 투명도 0.5): 큰길(잉크, 불투명도 26% / 다크 24%)
   - 바탕: Icon Composer 선형 그라데이션 크림 `#F7F3EB → #E7E1D5`, 다크 `#2C2A27 → #161513`
   - 색조(tinted) 지정: 세 층 모두 흰색. 투명·색조 스타일에서 형태가 유지된다.
-- 빌드: `xcrun actool Saetgil.icon --compile … --app-icon Saetgil --platform macosx` → `Assets.car`(리퀴드 글라스 아이콘) + `Saetgil.icns`. Info.plist에 `CFBundleIconName`, `CFBundleIconFile` = `Saetgil`.
+- 빌드: 최소 배포 타깃 macOS 15.0(`LSMinimumSystemVersion` 15.0, `MACOSX_DEPLOYMENT_TARGET=15.0`, `swiftc -target arm64-apple-macosx15.0`, `actool --minimum-deployment-target 15.0`). `xcrun actool Saetgil.icon --compile … --app-icon Saetgil --platform macosx` → `Assets.car`(리퀴드 글라스 아이콘) + `Saetgil.icns`(macOS 15 폴백). Info.plist에 `CFBundleIconName`, `CFBundleIconFile` = `Saetgil`.
 
 **메뉴 막대 아이콘.** 앱 아이콘과 같은 Y자, 18×18pt 템플릿 이미지(검정 + 투명도만). 상태는 모양으로 구분한다.
 

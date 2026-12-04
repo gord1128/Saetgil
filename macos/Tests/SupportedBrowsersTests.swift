@@ -73,4 +73,28 @@ func testAppPaths() {
         "\(home)/Library/Caches/Saetgil/Updates",
         "updates cache directory path"
     )
+
+    let fm = FileManager.default
+    let tmp = fm.temporaryDirectory.appendingPathComponent("saetgil-app-path-\(UUID().uuidString)", isDirectory: true)
+    let expectedDir = tmp.appendingPathComponent("Applications", isDirectory: true)
+    let expectedApp = expectedDir.appendingPathComponent("Saetgil.app", isDirectory: true)
+    let otherApp = tmp.appendingPathComponent("Downloads/Saetgil.app", isDirectory: true)
+    let symlinkApp = tmp.appendingPathComponent("Symlink.app", isDirectory: true)
+    try! fm.createDirectory(at: expectedApp, withIntermediateDirectories: true)
+    try! fm.createDirectory(at: otherApp, withIntermediateDirectories: true)
+    try! fm.createSymbolicLink(at: symlinkApp, withDestinationURL: expectedApp)
+    defer { try? fm.removeItem(at: tmp) }
+
+    check(
+        AppPaths.isInstalledInApplications(bundleURL: expectedApp, expectedPath: expectedApp.path),
+        "exact expected app path returns true"
+    )
+    check(
+        !AppPaths.isInstalledInApplications(bundleURL: otherApp, expectedPath: expectedApp.path),
+        "non-Applications path returns false"
+    )
+    check(
+        AppPaths.isInstalledInApplications(bundleURL: symlinkApp, expectedPath: expectedApp.path),
+        "symlink resolving to expected app path returns true"
+    )
 }

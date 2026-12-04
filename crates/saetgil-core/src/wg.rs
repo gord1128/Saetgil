@@ -309,6 +309,8 @@ enum Command {
     },
     /// The reader drained its queue; wake the pump to pull more from smoltcp.
     ReadWake,
+    /// Network changed: emit a fresh handshake initiation immediately.
+    InitiateHandshake,
 }
 
 struct Inner {
@@ -428,6 +430,13 @@ impl WgExit {
         match self.inner.status.lock() {
             Ok(status) => status.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Ask the pump to emit a fresh handshake initiation on the next service.
+    pub fn initiate_handshake(&self) {
+        if !self.inner.stopped.load(Ordering::Acquire) {
+            let _ = self.inner.ctl.send(Command::InitiateHandshake);
         }
     }
 
@@ -740,6 +749,11 @@ impl Conn {
     }
 }
 
+struct PumpError {
+    message: String,
+    from_udp_send: bool,
+}
+
 struct Pump {
     tunn: Tunn,
     private_key: StaticSecret,
@@ -763,9 +777,12 @@ struct Pump {
     udp_buf: Vec<u8>,
     scratch: Vec<u8>,
     send_buf: Vec<u8>,
-    error: Option<String>,
+    error: Option<PumpError>,
     /// A handshake initiation must be emitted on the next service.
     need_handshake: bool,
+    /// The pending initiation must be sent even if one is already in flight (network changed:
+    /// the old one went out on a path that may no longer exist).
+    force_handshake: bool,
     /// Whether the previous status refresh saw a fresh handshake.
     handshake_was_fresh: bool,
     /// Handshake age at the previous refresh, for rekey detection.
@@ -830,6 +847,7 @@ impl Pump {
             send_buf: vec![0u8; WG_BUF],
             error: None,
             need_handshake: true,
+            force_handshake: false,
             handshake_was_fresh: false,
             last_handshake_age: None,
         })
@@ -929,7 +947,26 @@ impl Pump {
     }
 
     fn record_error(&mut self, message: String) {
-        self.error = Some(message);
+        self.error = Some(PumpError {
+            message,
+            from_udp_send: false,
+        });
+    }
+
+    async fn send_udp(&mut self, packet: &[u8]) {
+        match self.udp.send_to(packet, self.endpoint).await {
+            Ok(_) => {
+                if self.error.as_ref().is_some_and(|e| e.from_udp_send) {
+                    self.error = None;
+                }
+            }
+            Err(err) => {
+                self.error = Some(PumpError {
+                    message: format!("WireGuard UDP send: {err}"),
+                    from_udp_send: true,
+                });
+            }
+        }
     }
 
     async fn service(&mut self) {
@@ -943,8 +980,9 @@ impl Pump {
     async fn pump_timers(&mut self) {
         if self.need_handshake {
             self.need_handshake = false;
+            let force = std::mem::take(&mut self.force_handshake);
             let mut scratch = std::mem::take(&mut self.scratch);
-            let result = self.tunn.format_handshake_initiation(&mut scratch, false);
+            let result = self.tunn.format_handshake_initiation(&mut scratch, force);
             self.handle_tunn_result(result).await;
             self.scratch = scratch;
         }
@@ -954,8 +992,9 @@ impl Pump {
         self.scratch = scratch;
         if self.need_handshake {
             self.need_handshake = false;
+            let force = std::mem::take(&mut self.force_handshake);
             let mut scratch = std::mem::take(&mut self.scratch);
-            let result = self.tunn.format_handshake_initiation(&mut scratch, false);
+            let result = self.tunn.format_handshake_initiation(&mut scratch, force);
             self.handle_tunn_result(result).await;
             self.scratch = scratch;
         }
@@ -972,9 +1011,7 @@ impl Pump {
         loop {
             match result {
                 TunnResult::WriteToNetwork(packet) => {
-                    if let Err(err) = self.udp.send_to(packet, self.endpoint).await {
-                        self.record_error(format!("WireGuard UDP send: {err}"));
-                    }
+                    self.send_udp(packet).await;
                     // boringtun may have queued further control packets.
                     result = self.tunn.decapsulate(None, &[], &mut scratch);
                 }
@@ -1016,9 +1053,7 @@ impl Pump {
                 self.record_error(format!("WireGuard: {err:?}"));
             }
             TunnResult::WriteToNetwork(packet) => {
-                if let Err(err) = self.udp.send_to(packet, self.endpoint).await {
-                    self.record_error(format!("WireGuard UDP send: {err}"));
-                }
+                self.send_udp(packet).await;
             }
             TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
                 // Authenticated data proves the session is healthy.
@@ -1104,6 +1139,10 @@ impl Pump {
                 }
             }
             Command::ReadWake => {}
+            Command::InitiateHandshake => {
+                self.need_handshake = true;
+                self.force_handshake = true;
+            }
         }
     }
 
@@ -1455,7 +1494,7 @@ impl Pump {
         let next = WgStatus {
             state,
             last_handshake_secs_ago: secs,
-            error: self.error.clone(),
+            error: self.error.as_ref().map(|e| e.message.clone()),
         };
         let mut status = match self.status.lock() {
             Ok(status) => status,
@@ -2195,6 +2234,96 @@ mod tests {
             "handshake gate took {:?}",
             started.elapsed()
         );
+        exit.shutdown();
+    }
+
+    #[tokio::test]
+    async fn udp_send_error_clears_on_next_send_but_protocol_error_stays() {
+        let (secret, public) = keypair(11);
+        let peer_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
+        let peer_addr = peer_udp.local_addr().expect("peer addr");
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let cfg = test_config(secret, public, Ipv4Addr::new(10, 2, 0, 1), peer_addr);
+        let status = Arc::new(Mutex::new(WgStatus::connecting()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (up_tx, _up_rx) = watch::channel(false);
+        let mut pump = Pump::new(
+            cfg,
+            client_udp,
+            ctl_rx,
+            shutdown_rx,
+            status.clone(),
+            stopped,
+            ctl_tx,
+            up_tx,
+        )
+        .expect("build pump");
+
+        // Oversized datagram triggers EMSGSIZE on send_to, setting a UDP-send error.
+        let oversized = vec![0u8; 65536];
+        pump.send_udp(&oversized).await;
+        pump.refresh_status();
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.state, "error");
+            assert!(
+                st.error.as_deref().is_some_and(|m| m.starts_with("WireGuard UDP send:")),
+                "unexpected error: {:?}",
+                st.error
+            );
+        }
+
+        // Next successful UDP send clears the send error.
+        pump.send_udp(b"ok").await;
+        pump.refresh_status();
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.state, "connecting");
+            assert!(st.error.is_none(), "send error should have cleared: {:?}", st.error);
+        }
+
+        // Non-send (protocol) errors must NOT be cleared by a subsequent UDP send.
+        pump.record_error("WireGuard: InvalidState".to_string());
+        pump.refresh_status();
+        assert_eq!(status.lock().unwrap().state, "error");
+        pump.send_udp(b"ok").await;
+        pump.refresh_status();
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.state, "error");
+            assert_eq!(st.error.as_deref(), Some("WireGuard: InvalidState"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn initiate_handshake_emits_initiation_datagram() {
+        let (secret, public) = keypair(12);
+        let peer_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
+        let peer_addr = peer_udp.local_addr().expect("peer addr");
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let cfg = test_config(secret, public, Ipv4Addr::new(10, 3, 0, 1), peer_addr);
+        let exit = start_on(cfg, client_udp, tokio::runtime::Handle::current()).expect("start exit");
+
+        let mut buf = [0u8; 256];
+        // Drain the initial handshake initiation sent on startup.
+        let (n1, _) = tokio::time::timeout(Duration::from_secs(2), peer_udp.recv_from(&mut buf))
+            .await
+            .expect("initial handshake timeout")
+            .expect("recv initial handshake");
+        assert_eq!(n1, 148);
+        assert_eq!(buf[0], 1);
+
+        // Request an immediate fresh handshake initiation (e.g., on network change).
+        exit.initiate_handshake();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(1), peer_udp.recv_from(&mut buf))
+            .await
+            .expect("re-handshake timeout")
+            .expect("recv re-handshake");
+        assert_eq!(n2, 148);
+        assert_eq!(buf[0], 1);
+
         exit.shutdown();
     }
 

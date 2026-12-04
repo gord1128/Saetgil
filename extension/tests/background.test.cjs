@@ -31,7 +31,7 @@ const pac = (data) => ({ mode: 'pac_script', pacScript: { data } });
 const CLOSED_TAB = 404;
 const noTab = () => Promise.reject(new Error(`No tab with id: ${CLOSED_TAB}.`));
 
-function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false, manifestVersion = '1.0.4', buildHash = null } = {}) {
+function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = null, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false, manifestVersion = '1.0.4', buildHash = null } = {}) {
   levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
   const event = () => ({ addListener(fn) { this.fire = fn; } });
   const messages = [];
@@ -39,6 +39,9 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
   const timers = new Map();
   const storageData = {};
   const sessionData = { ...sessionInit };
+  if (statusToken !== null && sessionData.knownStatusToken === undefined) {
+    sessionData.knownStatusToken = statusToken;
+  }
   let nowOffset = 0;
   const RealDate = Date;
   class MockDate extends RealDate {
@@ -190,6 +193,11 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
         return { ok: true, json: async () => ({ content_hash: buildHash }) };
       }
       const body = await respond(url, init);
+      if (body && statusToken && body.auth_proof === undefined) {
+        const challenge = init?.headers?.['X-Saetgil-Challenge'];
+        const auth_proof = nodeCrypto.createHash('sha256').update(`${statusToken}:${challenge}`).digest('hex');
+        return { ok: true, json: async () => ({ ...body, auth_proof }) };
+      }
       return { ok: body !== null, json: async () => body };
     },
     setTimeout(fn, delay) {
@@ -311,7 +319,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, respond = () => 
 
 test('fresh worker clears a persisted PAC when daemon is offline or disabled', async () => {
   for (const body of [null, off]) {
-    const ext = boot({ value: pac('old'), respond: () => body });
+    const ext = boot({ value: pac('old'), statusToken: 'test-token', respond: () => body });
     await ext.sync();
     assert.equal(ext.value(), null);
     await ext.sync();
@@ -320,7 +328,7 @@ test('fresh worker clears a persisted PAC when daemon is offline or disabled', a
 });
 
 test('daemon offline and recovery events clear and replace the PAC immediately', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   assert.match(ext.value().pacScript.data, /:60501;/);
   await ext.state(null);
@@ -333,7 +341,7 @@ test('daemon offline and recovery events clear and replace the PAC immediately',
 });
 
 test('PAC sends localhost and *.localhost DIRECT but public hosts through the proxy', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   const sandbox = vm.createContext({ isPlainHostName: (h) => !h.includes('.') });
   vm.runInContext(ext.value().pacScript.data, sandbox);
@@ -372,7 +380,7 @@ test('native host reconnects fast after an update and backs off while it keeps f
 
 test('an in-flight HTTP response cannot restore PAC after a newer offline event', async () => {
   let finish;
-  const ext = boot({ respond: () => new Promise((resolve) => { finish = resolve; }) });
+  const ext = boot({ statusToken: 'test-token', respond: () => new Promise((resolve) => { finish = resolve; }) });
   const pending = ext.sync();
   await ext.state(null);
   finish(on(60501));
@@ -381,7 +389,7 @@ test('an in-flight HTTP response cannot restore PAC after a newer offline event'
 });
 
 test('failed PAC installation is cleared and retried for the same daemon state', async () => {
-  const ext = boot({ value: pac('old'), respond: () => on(60501), setError: true });
+  const ext = boot({ value: pac('old'), statusToken: 'test-token', respond: () => on(60501), setError: true });
   await ext.sync();
   assert.equal(ext.value(), null);
   ext.allowSet();
@@ -390,7 +398,7 @@ test('failed PAC installation is cleared and retried for the same daemon state',
 });
 
 test('native messaging host disconnect keeps PAC when daemon /status is healthy', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   await ext.state(on(60501));
   assert.match(ext.value().pacScript.data, /:60501;/);
@@ -400,7 +408,7 @@ test('native messaging host disconnect keeps PAC when daemon /status is healthy'
 
 test('native messaging host disconnect clears PAC when daemon /status is unreachable', async () => {
   let healthy = true;
-  const ext = boot({ respond: () => (healthy ? on(60501) : null) });
+  const ext = boot({ statusToken: 'test-token', respond: () => (healthy ? on(60501) : null) });
   await ext.sync();
   await ext.state(on(60501));
   assert.match(ext.value().pacScript.data, /:60501;/);
@@ -418,7 +426,7 @@ test('HTTP fallback cannot clear a working PAC after native state is available',
 });
 
 test('daemon recovery refreshes the app heartbeat without waiting for an alarm', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   await ext.state(on(60501));
   await ext.state(null);
@@ -430,7 +438,7 @@ test('daemon recovery refreshes the app heartbeat without waiting for an alarm',
 test('native host startup failure triggers a fresh HTTP probe without reconnecting first', async () => {
   let resolveFirstProbe;
   let probes = 0;
-  const ext = boot({ respond: () => {
+  const ext = boot({ statusToken: 'test-token', respond: () => {
     if (++probes === 1) return new Promise((resolve) => { resolveFirstProbe = resolve; });
     return on(60502);
   } });
@@ -479,7 +487,7 @@ test('timed-out NM request late response does not resolve a subsequent request',
 });
 
 test('stateApplyChain recovers after a proxy API exception', async () => {
-  const ext = boot({ respond: () => on(60501), throwOnSetOnce: true });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501), throwOnSetOnce: true });
   await assert.rejects(ext.sync(), /proxy settings API threw/);
   assert.equal(ext.value(), null);
   await ext.sync();
@@ -526,7 +534,7 @@ test('status_token rejects spoofed /status response and accepts valid SHA-256 pr
 
 test('existing user proxy settings are backed up and restored when Saetgil turns off', async () => {
   const userProxy = { mode: 'fixed_servers', rules: { singleProxy: { host: '10.0.0.2', port: 8888 } } };
-  const ext = boot({ value: userProxy, respond: () => on(60501) });
+  const ext = boot({ value: userProxy, statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   assert.match(ext.value().pacScript.data, /:60501;/);
   await ext.state(off);
@@ -534,7 +542,7 @@ test('existing user proxy settings are backed up and restored when Saetgil turns
 });
 
 test('repeated 451 failures trigger host cooldown and stop re-registering', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
 
   const p1 = ext.trigger451(1, 'https://blocked451.example/page');
@@ -558,7 +566,7 @@ test('repeated 451 failures trigger host cooldown and stop re-registering', asyn
 });
 
 test('xmlhttprequest 451 registers host without reloading tab', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   const p = ext.trigger451(1, 'https://api.blocked451.example/data', 'xmlhttprequest');
   await new Promise(setImmediate);
@@ -585,7 +593,7 @@ test('fresh worker restores status_token and boot_id from chrome.storage.session
 });
 
 test('proxy conflict and daemon reachability are reported in status and badge', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   let st = ext.getStatus();
   assert.equal(st.active, true);
@@ -606,7 +614,7 @@ test('proxy conflict and daemon reachability are reported in status and badge', 
 
 test('first status reply after a worker restart waits for the initial sync', async () => {
   // The worker boots with daemonReachable=false; the popup may ask before its first sync settles.
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   const st = await ext.getStatusAsync();
   assert.equal(st.daemonReachable, true);
   assert.equal(st.active, true);
@@ -618,6 +626,7 @@ test('first status reply after a worker restart waits for the initial sync', asy
 
 test('refused 451 registration cools the host and skips further registration IPC', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'register_451' ? { ok: false, error: 'no external proxy' } : undefined),
   });
@@ -633,6 +642,7 @@ test('refused 451 registration cools the host and skips further registration IPC
 
 test('saetgil_site_status reports geo-blocked 451 hosts only', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => {
       if (m.cmd === 'host_failure') return { ok: true };
@@ -656,6 +666,7 @@ test('saetgil_site_status reports geo-blocked 451 hosts only', async () => {
 
 test('saetgil_site_status reports ip_block only from host_failure', async () => {
   const blocked = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
   });
@@ -664,6 +675,7 @@ test('saetgil_site_status reports ip_block only from host_failure', async () => 
   assert.equal(st.ipBlock, true);
 
   const healthy = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true } : undefined),
   });
@@ -671,7 +683,7 @@ test('saetgil_site_status reports ip_block only from host_failure', async () => 
   st = await healthy.siteStatus('healthy.example');
   assert.equal(st.ipBlock, false);
 
-  const failing = boot({ respond: () => on(60501) });
+  const failing = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await failing.sync();
   const pending = failing.siteStatus('error.example');
   failing.expireNativeRequests();
@@ -682,6 +694,7 @@ test('saetgil_site_status reports ip_block only from host_failure', async () => 
 
 test('refused 451 cooldown is shared across trailing-dot and case variants', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => {
       if (m.cmd === 'host_failure') return { ok: true };
@@ -702,6 +715,7 @@ test('refused 451 cooldown is shared across trailing-dot and case variants', asy
 
 test('a timed-out 451 registration sets neither cooldown nor geo state', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true } : undefined),
   });
@@ -724,6 +738,7 @@ test('a timed-out 451 registration sets neither cooldown nor geo state', async (
 
 test('a later 200 main_frame clears the geo 451 mark', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => {
       if (m.cmd === 'host_failure') return { ok: true };
@@ -741,6 +756,7 @@ test('a later 200 main_frame clears the geo 451 mark', async () => {
 
 test('an ip_block main_frame failure badges that tab and the next navigation clears it', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
   });
@@ -763,7 +779,7 @@ test('an ip_block main_frame failure badges that tab and the next navigation cle
 });
 
 test('a main_frame navigation on a never-marked tab makes no tab-specific badge call', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   await ext.startMainFrame(42, 'https://unmarked.example/page');
   assert.equal(ext.badgeHistory.some((b) => b.tabId === 42), false);
@@ -771,6 +787,7 @@ test('a main_frame navigation on a never-marked tab makes no tab-specific badge 
 
 test('the mark is re-applied when the page commits and forgets the badge text', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
   });
@@ -788,6 +805,7 @@ test('the mark is re-applied when the page commits and forgets the badge text', 
 
 test('a second complete does not re-apply a consumed mark', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
   });
@@ -813,6 +831,7 @@ test('a second complete does not re-apply a consumed mark', async () => {
 
 test('a main_frame navigation clears a mark after the browser reset the badge text', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true, failure: { reason: 'ip_block' } } : undefined),
   });
@@ -831,7 +850,7 @@ test('a main_frame navigation clears a mark after the browser reset the badge te
 });
 
 test('a tab whose title is the global title is not touched', async () => {
-  const ext = boot({ respond: () => on(60501) });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501) });
   await ext.sync();
   assert.equal(await ext.badgeTitle(13), '샛길');
   await ext.startMainFrame(13, 'https://plain.example/page');
@@ -840,6 +859,7 @@ test('a tab whose title is the global title is not touched', async () => {
 
 test('a main_frame failure without ip_block leaves no tab badge', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'host_failure' ? { ok: true } : undefined),
   });
@@ -850,6 +870,7 @@ test('a main_frame failure without ip_block leaves no tab badge', async () => {
 
 test('a refused 451 on a main_frame badges that tab with the 451 title', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => {
       if (m.cmd === 'host_failure') return { ok: true };
@@ -867,6 +888,7 @@ test('a refused 451 on a main_frame badges that tab with the 451 title', async (
 
 test('saetgil_open_app forwards a settings target to the native host', { timeout: 5000 }, async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => (m.cmd === 'open_app' ? { ok: true } : undefined),
   });
@@ -881,7 +903,7 @@ test('saetgil_open_app forwards a settings target to the native host', { timeout
 });
 
 test('ext_ping includes manifest version on startup and native recovery, and register_451 omits ttl_secs', async () => {
-  const ext = boot({ respond: () => on(60501), manifestVersion: '1.0.4' });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501), manifestVersion: '1.0.4' });
   await ext.sync();
   const firstPing = ext.sentPayloads.find((p) => p.cmd === 'ext_ping');
   assert.equal(firstPing?.ext_version, '1.0.4');
@@ -904,6 +926,7 @@ test('ext_ping includes manifest version on startup and native recovery, and reg
 
 test('exit unavailable on register_451 badges tab without reload and retries after 60s cooldown', async () => {
   const ext = boot({
+    statusToken: 'test-token',
     respond: () => on(60501),
     nmReply: (m) => {
       if (m.cmd === 'host_failure') return { ok: true };
@@ -933,7 +956,7 @@ test('exit unavailable on register_451 badges tab without reload and retries aft
 });
 
 test('ext_ping sends the build.json content hash instead of the manifest version', async () => {
-  const ext = boot({ respond: () => on(60501), manifestVersion: '1.0.6', buildHash: '3f2a9c01b7e4d561' });
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501), manifestVersion: '1.0.6', buildHash: '3f2a9c01b7e4d561' });
   await ext.sync();
   const ping = ext.sentPayloads.find((p) => p.cmd === 'ext_ping');
   assert.equal(ping?.ext_version, '3f2a9c01b7e4d561');
@@ -945,6 +968,7 @@ test('marking a tab that was closed meanwhile leaves no unhandled rejection', as
   process.on('unhandledRejection', onRejection);
   try {
     const ext = boot({
+      statusToken: 'test-token',
       respond: () => on(60501),
       nmReply: (m) => {
         if (m.cmd === 'host_failure') return { ok: true };
@@ -961,4 +985,27 @@ test('marking a tab that was closed meanwhile leaves no unhandled rejection', as
   } finally {
     process.off('unhandledRejection', onRejection);
   }
+});
+
+test('cold start without knownStatusToken ignores HTTP /status and relies on native messaging', async () => {
+  let fetchCalls = 0;
+  const ext = boot({
+    respond: () => {
+      fetchCalls++;
+      return { enabled: true, proxy_port: 61999, generation: 1, boot_id: 'evil' };
+    },
+  });
+  await ext.sync();
+  assert.equal(ext.value(), null);
+  assert.equal(ext.getStatus().daemonReachable, false);
+  assert.equal(fetchCalls, 0);
+
+  // Receiving native state provides status_token and applies PAC.
+  await ext.state({ enabled: true, proxy_port: 60501, generation: 1, boot_id: 'real', status_token: 'tok-1' });
+  assert.match(ext.value()?.pacScript.data ?? '', /:60501;/);
+
+  // Subsequent disconnect queries /status with challenge and rejects unsigned response.
+  await ext.disconnect();
+  assert.ok(fetchCalls > 0);
+  assert.equal(ext.value(), null);
 });

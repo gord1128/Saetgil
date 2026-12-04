@@ -14,6 +14,7 @@ SUPPORT_DIR="$HOME/Library/Application Support/Saetgil"
 LEGACY_SUPPORT_DIR="$HOME/Library/Application Support/FreeDNS"
 LOG_DIR="$HOME/Library/Logs/Saetgil"
 LEGACY_LOG_DIR="$HOME/Library/Logs/FreeDNS"
+CACHE_DIR="$HOME/Library/Caches/Saetgil"
 uid="$(id -u)"
 
 DRY_RUN=0
@@ -23,8 +24,9 @@ usage() {
   cat <<EOF
 Usage: $0 [--dry-run] [--purge]
 
-Removes the Saetgil app (formerly FreeDNS), daemon, watchdog, LaunchAgents, and
-native-messaging manifests for the current user (app: $APP_PATH; a leftover
+Removes the Saetgil app (formerly FreeDNS), daemon, watchdog, LaunchAgents,
+native-messaging manifests, cache directory ($CACHE_DIR), and app preferences
+(UserDefaults) for the current user (app: $APP_PATH; a leftover
 $LEGACY_APP_PATH is removed too).
 
   --dry-run   Print each mutating command as "+ cmd" and change nothing.
@@ -32,6 +34,10 @@ $LEGACY_APP_PATH is removed too).
               plaintext external-proxy password, wireguard/exit.conf the
               WireGuard private key) and "$LOG_DIR" (plus legacy FreeDNS dirs).
   -h, --help  Show this help.
+
+Note: macOS does not let a shell script unregister an SMAppService main-app
+login item. If "Open at Login" was enabled, turn it off before uninstalling
+or remove Saetgil in System Settings > General > Login Items & Extensions.
 EOF
 }
 
@@ -69,7 +75,7 @@ proc_prefix_pattern() {
 # Waits up to 5s for no process to match `pgrep <args>`; returns 1 if one is still running.
 wait_gone() {
   for _ in $(seq 1 50); do
-    pgrep "$@" >/dev/null || return 0
+    pgrep -u "$uid" "$@" >/dev/null || return 0
     sleep 0.1
   done
   return 1
@@ -106,9 +112,9 @@ done
 # telling a stopped app to quit can launch it first. Legacy FreeDNS processes are stopped too.
 NEW_APP_RUNNING=0
 OLD_APP_RUNNING=0
-pgrep -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null && NEW_APP_RUNNING=1
-pgrep -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null && OLD_APP_RUNNING=1
-if [[ "$LEGACY_APP_PATH" != "$APP_PATH" ]] && pgrep -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
+pgrep -u "$uid" -f "$(proc_prefix_pattern "$APP_BIN")" >/dev/null && NEW_APP_RUNNING=1
+pgrep -u "$uid" -f "$(proc_prefix_pattern "$PRE_V1_APP_BIN")" >/dev/null && OLD_APP_RUNNING=1
+if [[ "$LEGACY_APP_PATH" != "$APP_PATH" ]] && pgrep -u "$uid" -f "$(proc_prefix_pattern "$LEGACY_APP_BIN")" >/dev/null; then
   OLD_APP_RUNNING=1
 fi
 if (( NEW_APP_RUNNING || OLD_APP_RUNNING )); then
@@ -122,7 +128,7 @@ if (( NEW_APP_RUNNING || OLD_APP_RUNNING )); then
     for bin in "${APP_BINS[@]}"; do
       app_pat="$(proc_prefix_pattern "$bin")"
       if ! wait_gone -f "$app_pat"; then
-        pkill -TERM -f "$app_pat" || true
+        pkill -TERM -u "$uid" -f "$app_pat" || true
         wait_gone -f "$app_pat" || true
       fi
     done
@@ -166,11 +172,11 @@ for bin in "${DAEMON_BINS[@]}"; do
   daemon_pat="$(proc_prefix_pattern "$bin")"
   if (( DRY_RUN )); then
     printf '+ %s\n' "\"$bin\" ctl quit"
-    printf '+ %s\n' "pkill -TERM -f '$daemon_pat'"
+    printf '+ %s\n' "pkill -TERM -u $uid -f '$daemon_pat'"
   else
     "$bin" ctl quit >/dev/null 2>&1 || true
-    if pgrep -f "$daemon_pat" >/dev/null; then
-      pkill -TERM -f "$daemon_pat" || true
+    if pgrep -u "$uid" -f "$daemon_pat" >/dev/null; then
+      pkill -TERM -u "$uid" -f "$daemon_pat" || true
       wait_gone -f "$daemon_pat" || true
     fi
   fi
@@ -186,12 +192,18 @@ for plist in "$HOME/Library/LaunchAgents/$DAEMON_LABEL.plist" \
   run rm -f "$plist"
 done
 
-# 7. Remove the extension copy and runtime state; config and logs survive unless --purge.
-echo "Removing extension copy and runtime state..."
-run rm -rf "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run"
+# 7. Remove the extension copy, runtime state, caches, and UserDefaults; config and logs survive unless --purge.
+echo "Removing extension copy, runtime state, and caches..."
+run rm -rf "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run" "$CACHE_DIR"
 for staging in "$SUPPORT_DIR"/.Extension-staging-*; do
   run rm -rf "$staging"
 done
+echo "Removing app preferences..."
+if (( DRY_RUN )); then
+  printf '+ %s\n' "defaults delete dev.hyeonm9.saetgil"
+else
+  defaults delete dev.hyeonm9.saetgil >/dev/null 2>&1 || true
+fi
 if [[ -L "$LEGACY_SUPPORT_DIR" ]]; then
   run rm -f "$LEGACY_SUPPORT_DIR"
 elif [[ -d "$LEGACY_SUPPORT_DIR" ]]; then
@@ -231,5 +243,6 @@ for path in "${BUNDLE_PATHS[@]}"; do
 done
 (( REMOVED_ANY )) || echo "App bundle not present."
 
-# 9. The extension itself lives in the browser profile; only the user can remove it.
+# 9. The extension and SMAppService main-app login item cannot be removed by a shell script.
 echo "Done. Remove the Saetgil extension manually at each browser's extensions page (for example chrome://extensions); this script cannot."
+echo "If Open at Login was enabled, also check System Settings > General > Login Items & Extensions (this script cannot unregister SMAppService login items)."

@@ -166,6 +166,13 @@ impl WgSlot {
         self.state().running.as_ref().map(|(wg, _)| wg.clone())
     }
 
+    /// Requests an immediate handshake initiation if the WireGuard tunnel is running.
+    pub fn initiate_handshake(&self) {
+        if let Some(wg) = self.current() {
+            wg.initiate_handshake();
+        }
+    }
+
     /// (state, seconds since the last handshake, error) for the app's status line.
     pub fn status(&self) -> (String, Option<u64>, String) {
         let st = self.state();

@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,6 +64,7 @@ impl RecoveryLog {
     fn open(&self) -> Option<File> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).ok()?;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
         OpenOptions::new()
             .create(true)
@@ -89,7 +90,14 @@ mod tests {
         log.record("blocked.example", "rst", "split", Duration::from_millis(12));
         let first = fs::read_to_string(&path).unwrap();
         assert!(first.contains("host=blocked.example trigger=rst result=split ms=12\n"));
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Existing 0755 directory is tightened to 0700 on next open/write.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let log2 = RecoveryLog::new(path.clone());
+        log2.record("tighten.example", "rst", "split", Duration::from_millis(1));
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
 
         let host = "h".repeat(200);
         while fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES - 300 {

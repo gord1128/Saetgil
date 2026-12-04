@@ -23,8 +23,24 @@ struct SaetgilApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenu: StatusMenu?
+    private var isInvalidLocation = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !AppPaths.isInstalledInApplications(bundleURL: Bundle.main.bundleURL) {
+            isInvalidLocation = true
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = String(localized: "샛길을 응용 프로그램 폴더로 옮기세요")
+            alert.informativeText = String(localized: "응용 프로그램 폴더에서 열어야 브라우저 확장과 자동 실행이 동작합니다.")
+            alert.addButton(withTitle: String(localized: "Finder에서 보기"))
+            alert.addButton(withTitle: String(localized: "종료"))
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+            }
+            NSApp.terminate(nil)
+            return
+        }
         AppAppearance.stored.apply()
         statusMenu = StatusMenu(client: DaemonClient.shared, updater: Updater.shared)
         DaemonClient.shared.reconcileMainAppLoginItem()
@@ -33,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if isInvalidLocation { return false }
         if !flag {
             WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
         }
@@ -41,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// `saetgil://main` / `saetgil://settings` from the native messaging host or a browser.
     func application(_ application: NSApplication, open urls: [URL]) {
+        guard !isInvalidLocation else { return }
         for url in urls {
             guard let route = AppRoute(url: url) else { continue }
             switch route {
