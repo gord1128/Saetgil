@@ -279,19 +279,30 @@ func updateSignatureMessage(version: AppVersion, zipSHA256Hex: String) -> Data {
     Data("saetgil-update-v1\n\(version.string)\n\(zipSHA256Hex.lowercased())\n".utf8)
 }
 
+/// The update keys an app trusts, from its Info.plist `SaetgilUpdatePublicKeys`: the release key
+/// CI signs with, then the offline recovery key that can sign a release moving to a new
+/// release key if that one is lost or leaked.
+func updatePublicKeys(fromInfoDictionary info: [String: Any]) -> [String] {
+    (info["SaetgilUpdatePublicKeys"] as? [String]) ?? []
+}
+
 /// Whether `signatureText` (a base64 Ed25519 signature; surrounding whitespace ignored) signs
-/// `updateSignatureMessage` for the archive at `zipURL` under the raw 32-byte public key.
+/// `updateSignatureMessage` for the archive at `zipURL` under any of the raw 32-byte public keys.
 func updateSignatureIsValid(
     zipAt zipURL: URL,
     version: AppVersion,
     signatureText: String,
-    publicKeyBase64: String
+    publicKeysBase64: [String]
 ) -> Bool {
-    guard let keyData = Data(base64Encoded: publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)),
-          let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
+    let publicKeys = publicKeysBase64.compactMap { key -> Curve25519.Signing.PublicKey? in
+        guard let data = Data(base64Encoded: key.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return try? Curve25519.Signing.PublicKey(rawRepresentation: data)
+    }
+    guard !publicKeys.isEmpty,
           let signature = Data(base64Encoded: signatureText.trimmingCharacters(in: .whitespacesAndNewlines)),
           let digest = sha256Hex(fileAt: zipURL) else {
         return false
     }
-    return publicKey.isValidSignature(signature, for: updateSignatureMessage(version: version, zipSHA256Hex: digest))
+    let message = updateSignatureMessage(version: version, zipSHA256Hex: digest)
+    return publicKeys.contains { $0.isValidSignature(signature, for: message) }
 }

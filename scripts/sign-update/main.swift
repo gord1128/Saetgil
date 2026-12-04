@@ -12,7 +12,7 @@ let usage = """
     usage:
       sign-update keygen
       sign-update sign <version> <zip>                 (private key: SAETGIL_UPDATE_SIGNING_KEY)
-      sign-update verify <version> <zip> <sig-file> <public-key-base64>
+      sign-update verify <version> <zip> <sig-file> <Info.plist>   (keys: SaetgilUpdatePublicKeys)
     """
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -38,11 +38,15 @@ case "sign" where args.count == 3:
 case "verify" where args.count == 5:
     guard let version = AppVersion(args[1]) else { fail("invalid version \(args[1])") }
     guard let signatureText = try? String(contentsOfFile: args[3], encoding: .utf8) else { fail("cannot read \(args[3])") }
+    guard let plistData = FileManager.default.contents(atPath: args[4]),
+          let info = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] else {
+        fail("cannot read \(args[4])")
+    }
     guard updateSignatureIsValid(
         zipAt: URL(fileURLWithPath: args[2]),
         version: version,
         signatureText: signatureText,
-        publicKeyBase64: args[4]
+        publicKeysBase64: updatePublicKeys(fromInfoDictionary: info)
     ) else {
         fail("signature does not verify")
     }

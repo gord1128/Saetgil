@@ -10,9 +10,23 @@ macOS에서 시스템 DNS 설정을 바꾸지 않고 DNS 오염·SNI 차단·HTT
 
 ## 설치
 
+### 터미널로 설치 (권장)
+
+터미널에 아래 명령을 붙여 넣으면 최신 릴리스를 응용 프로그램 폴더에 설치하고 엽니다. 터미널로 내려받은 파일에는 macOS의 격리 속성이 붙지 않아서, 미공증 앱이어도 “확인 없이 열기” 단계 없이 바로 열립니다.
+
+```bash
+v=$(curl -fsSL https://api.github.com/repos/gord1128/Saetgil/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p') \
+  && curl -fL -o /tmp/Saetgil.zip "https://github.com/gord1128/Saetgil/releases/download/v$v/Saetgil-$v.zip" \
+  && ditto -x -k /tmp/Saetgil.zip /Applications && rm /tmp/Saetgil.zip && open /Applications/Saetgil.app
+```
+
+처음 설치할 때만 쓰면 됩니다. 이후 업데이트는 앱이 알아서 확인합니다(설정 › 일반 › 업데이트).
+
+### 브라우저로 내려받아 설치
+
 1. [GitHub Releases](https://github.com/gord1128/Saetgil/releases/latest)에서 `Saetgil-<버전>.zip`을 내려받아 압축을 풉니다.
 2. `Saetgil.app`을 **응용 프로그램(`/Applications`)** 폴더로 옮깁니다. *(다른 위치에서 실행하면 브라우저 확장과 로그인 시 열기가 동작하지 않습니다.)*
-3. 미공증 앱이므로 처음 열 때 macOS가 실행을 막을 수 있습니다. **시스템 설정 › 개인정보 보호 및 보안 › “확인 없이 열기”**를 누르거나, 터미널에서 아래 명령으로 격리 속성을 제거한 뒤 여세요.
+3. 미공증 앱이므로 처음 열 때 macOS가 실행을 막습니다. **시스템 설정 › 개인정보 보호 및 보안 › “확인 없이 열기”**를 누르거나, 터미널에서 아래 명령으로 격리 속성을 제거한 뒤 여세요.
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Saetgil.app
@@ -86,7 +100,10 @@ bash /Applications/Saetgil.app/Contents/Resources/uninstall.sh --purge  # 설정
 - **상태 서버 (`/status`)**: `127.0.0.1:43127~43129`, `Host` 검증 + 확장 Origin 고정 + `X-Saetgil-Challenge`에 대한 `SHA-256(status_token:challenge)` 증명으로 로컬 포트 선점 스푸핑을 차단합니다. 확장은 Native Messaging으로 `status_token`을 받기 전에는 HTTP `/status` 응답을 수용하지 않습니다. 동시 연결 32개, 요청 수신 0.5초 제한이며 확장은 포트를 두 바퀴 시도합니다. 워치독은 이 포트가 아니라 소유자 전용 `ui.sock`으로 생존을 확인하므로, 다른 로컬 사용자가 연결 슬롯을 점유해도 정상 데몬이 강제 종료되지 않습니다.
 - **에폭(`boot_id`) + `generation` + `config_revision`**: Split DNS 변화는 `config_revision`만 올려 리스너를 유지하고, `boot_id`로 데몬 재시작과 낡은 응답 역행을 구분합니다.
 - **설정·비밀번호**: `config.json`은 `0600` atomic rename으로 저장하며(디렉터리 `0700`), 외부 프록시 비밀번호도 이 파일에 함께 보관합니다. WireGuard 개인 키는 `wireguard/exit.conf`(`0600`)에만 있고 로그·상태·오류 메시지에 나오지 않습니다. Keychain은 사용하지 않습니다. 손상된 설정은 `.json.corrupt`로 백업한 뒤 비활성(`enabled_on_startup: false`) 상태로 기동합니다.
-- **업데이트**: 앱은 GitHub 최신 릴리스의 `Saetgil-<버전>.zip.sig`(Ed25519 서명, `saetgil-update-v1\n<버전>\n<zip SHA-256>\n`)를 `Info.plist`의 `SaetgilUpdatePublicKey`로 검증한 뒤에만 설치 스크립트를 실행합니다. 서명 없는 릴리스는 업데이트로 제안하지 않습니다. 서명 키는 GitHub에 두지 않고 개발자 Mac의 로그인 키체인(“Saetgil update signing key”)에만 있으므로, 릴리스 워크플로가 올린 뒤 개발자가 `bash scripts/sign-release.sh <버전>`으로 `.sig`를 올려야 1.2.0 이상 앱에 보입니다(1.1.x는 기존대로 `.sha256`만 확인).
+- **업데이트**: 앱은 GitHub 최신 릴리스의 `Saetgil-<버전>.zip.sig`(Ed25519 서명, `saetgil-update-v1\n<버전>\n<zip SHA-256>\n`)가 `Info.plist`의 `SaetgilUpdatePublicKeys` 중 하나로 검증될 때만 설치 스크립트를 실행합니다. 서명 없는 릴리스는 업데이트로 제안하지 않습니다(1.1.x는 `.sha256`만 확인). 키는 두 개입니다.
+  - **릴리스 키**(목록 첫 번째): `v*` 태그 실행만 쓸 수 있는 GitHub `release` 환경의 `SAETGIL_UPDATE_SIGNING_KEY` 비밀값. 릴리스 워크플로가 태그마다 자동 서명하고, 패키지 안 키 목록으로 다시 검증한 뒤 올립니다.
+  - **복구 키**(두 번째): GitHub에 두지 않고 개발자만 오프라인으로 보관합니다. 릴리스 키를 잃거나 유출되면 새 키를 만들어 목록 첫 번째와 환경 비밀값을 바꾸고, 그 릴리스를 `bash scripts/sign-release.sh <버전>`으로 복구 키 서명으로 바꿔 올립니다. 이미 설치된 앱은 복구 키로 그 릴리스를 받고, 그다음부터는 새 릴리스 키를 씁니다.
+  - 1.2.0·1.2.1은 첫 번째 키 하나만 압니다. GitHub 계정 전체를 빼앗기면 릴리스 키로 서명할 수 있으므로 계정 2단계 인증이 전제입니다.
 
 ## 개발·테스트·staging 빌드
 

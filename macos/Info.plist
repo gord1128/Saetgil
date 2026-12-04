@@ -46,7 +46,10 @@
     <string>15.0</string>
     <key>LSUIElement</key>
     <true/>
-    <key>SaetgilUpdatePublicKey</key>
-    <string>QsZghceJodtU3PFyo77uaYHzXi3M29xs5SWx8vI176c=</string>
+    <key>SaetgilUpdatePublicKeys</key>
+    <array>
+        <string>QsZghceJodtU3PFyo77uaYHzXi3M29xs5SWx8vI176c=</string>
+        <string>l9o8CI68UUNjRXDBvfThUek4AQVSsq7350Jc8GzfdCk=</string>
+    </array>
 </dict>
 </plist>

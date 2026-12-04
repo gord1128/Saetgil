@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Signs a published release for the in-app updater, on the developer's Mac:
+# Re-signs a published release with the offline recovery key, on the developer's Mac:
 #
 #   bash scripts/sign-release.sh <version>
 #
-# The private key never leaves this Mac's login keychain ("Saetgil update signing key"), so a
-# release that someone else uploads (a taken-over account or CI) has no valid signature, and
-# apps from 1.2.0 on never offer it. Run this right after the Release workflow publishes your
-# own tag; until the .sig is uploaded, 1.2.0+ apps do not see the release.
+# The Release workflow signs every release with the release key (the `release` environment's
+# SAETGIL_UPDATE_SIGNING_KEY). Use this only to move to a new release key after the old one was
+# lost or leaked: put the new public key first in SaetgilUpdatePublicKeys and the new private key
+# in the environment secret, publish the release, then run this so installed apps (which do not
+# trust the new key yet) accept it through the recovery key they already trust. The recovery key
+# comes from the login keychain item "Saetgil update recovery key", or is asked for when absent.
 set -euo pipefail
 
 [[ $# -eq 1 ]] || { echo "usage: sign-release.sh <version>" >&2; exit 2; }
@@ -24,12 +26,15 @@ ditto -x -k "$TMP_DIR/$ZIP" "$TMP_DIR/extracted"
 PLIST="$TMP_DIR/extracted/Saetgil.app/Contents/Info.plist"
 shipped_version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")"
 [[ "$shipped_version" == "$VERSION" ]] || { echo "archive holds $shipped_version, not $VERSION" >&2; exit 1; }
-public_key="$(/usr/libexec/PlistBuddy -c "Print :SaetgilUpdatePublicKey" "$PLIST")"
 
-SAETGIL_UPDATE_SIGNING_KEY="$(security find-generic-password -s "Saetgil update signing key" -w)" \
+key="$(security find-generic-password -s "Saetgil update recovery key" -w 2>/dev/null || true)"
+if [[ -z "$key" ]]; then
+  read -r -s -p "Recovery private key (base64): " key
+  echo
+fi
+SAETGIL_UPDATE_SIGNING_KEY="$key" \
   bash "$ROOT_DIR/scripts/sign-update.sh" sign "$VERSION" "$TMP_DIR/$ZIP" > "$TMP_DIR/$ZIP.sig"
-# The key in the released app checks the next update, so this release must verify under it too.
-bash "$ROOT_DIR/scripts/sign-update.sh" verify "$VERSION" "$TMP_DIR/$ZIP" "$TMP_DIR/$ZIP.sig" "$public_key"
+bash "$ROOT_DIR/scripts/sign-update.sh" verify "$VERSION" "$TMP_DIR/$ZIP" "$TMP_DIR/$ZIP.sig" "$PLIST"
 
-gh release upload "v${VERSION}" -R "$REPO" "$TMP_DIR/$ZIP.sig"
-echo "Uploaded $ZIP.sig"
+gh release upload "v${VERSION}" -R "$REPO" --clobber "$TMP_DIR/$ZIP.sig"
+echo "Uploaded $ZIP.sig signed with the recovery key"

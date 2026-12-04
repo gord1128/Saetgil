@@ -409,14 +409,13 @@ final class Updater: ObservableObject {
             }
         }
 
-        // The release key's public half ships in this app; a release that someone other than the
-        // key holder uploaded (a taken-over account or CI) fails here, before anything runs.
-        guard let publicKey = Bundle.main.object(forInfoDictionaryKey: "SaetgilUpdatePublicKey") as? String,
-              updateSignatureIsValid(
+        // The trusted public keys ship in this app; an archive that is not signed by the release
+        // key (or the offline recovery key) fails here, before anything runs.
+        guard updateSignatureIsValid(
                 zipAt: zipURL,
                 version: candidate.version,
                 signatureText: signatureText,
-                publicKeyBase64: publicKey
+                publicKeysBase64: updatePublicKeys(fromInfoDictionary: Bundle.main.infoDictionary ?? [:])
               ) else {
             try? fm.removeItem(at: zipURL)
             throw UpdaterFailure.message(String(localized: "업데이트 서명 확인에 실패했습니다"))

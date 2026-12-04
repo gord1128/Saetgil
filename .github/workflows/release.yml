@@ -11,6 +11,8 @@ permissions:
 jobs:
   release:
     runs-on: macos-latest
+    # The update signing key lives in this environment, which only `v*` tag runs may use.
+    environment: release
     steps:
       - name: Select newest Xcode
         run: |
@@ -80,6 +82,16 @@ jobs:
           ditto -c -k --keepParent "$bundle_path" "dist/Saetgil-${VERSION}.zip"
           (cd dist && shasum -a 256 "Saetgil-${VERSION}.zip" > "Saetgil-${VERSION}.zip.sha256")
 
+      - name: Sign the release archive for the in-app updater
+        env:
+          SAETGIL_UPDATE_SIGNING_KEY: ${{ secrets.SAETGIL_UPDATE_SIGNING_KEY }}
+        run: |
+          if [[ -z "${SAETGIL_UPDATE_SIGNING_KEY}" ]]; then
+            echo "The release environment has no SAETGIL_UPDATE_SIGNING_KEY secret" >&2
+            exit 1
+          fi
+          bash scripts/sign-update.sh sign "${VERSION}" "dist/Saetgil-${VERSION}.zip" > "dist/Saetgil-${VERSION}.zip.sig"
+
       - name: Verify packaged release archive
         run: |
           (cd dist && shasum -a 256 -c "Saetgil-${VERSION}.zip.sha256")
@@ -102,13 +114,10 @@ jobs:
             echo "Missing Contents/Resources/install-app.sh" >&2
             exit 1
           }
-          # Releases are signed offline (scripts/sign-release.sh) with the key whose public half
-          # the app ships; an app without it could never verify the next update.
-          public_key="$(/usr/libexec/PlistBuddy -c "Print :SaetgilUpdatePublicKey" "$extracted/Contents/Info.plist")"
-          [[ -n "$public_key" ]] || {
-            echo "Missing SaetgilUpdatePublicKey in Info.plist" >&2
-            exit 1
-          }
+          # The app checks the next update with the keys this release ships, so the archive must
+          # verify under them too.
+          bash scripts/sign-update.sh verify "${VERSION}" "dist/Saetgil-${VERSION}.zip" \
+            "dist/Saetgil-${VERSION}.zip.sig" "$extracted/Contents/Info.plist"
 
       - name: Create GitHub Release
         env:
@@ -117,5 +126,6 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             "dist/Saetgil-${VERSION}.zip" \
             "dist/Saetgil-${VERSION}.zip.sha256" \
+            "dist/Saetgil-${VERSION}.zip.sig" \
             --title "Saetgil ${VERSION}" \
             --generate-notes

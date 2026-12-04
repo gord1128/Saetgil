@@ -195,31 +195,40 @@ private func testUpdateSignature() {
     let zipURL = dir.appendingPathComponent("Saetgil-1.1.0.zip")
     try! Data("release archive\n".utf8).write(to: zipURL)
     let version = AppVersion("1.1.0")!
-    let key = Curve25519.Signing.PrivateKey()
-    let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
-    let digest = sha256Hex(fileAt: zipURL)!
-    let signature = try! key.signature(for: updateSignatureMessage(version: version, zipSHA256Hex: digest))
-        .base64EncodedString()
+    let releaseKey = Curve25519.Signing.PrivateKey()
+    let recoveryKey = Curve25519.Signing.PrivateKey()
+    let trusted = updatePublicKeys(fromInfoDictionary: [
+        "SaetgilUpdatePublicKeys": [
+            releaseKey.publicKey.rawRepresentation.base64EncodedString(),
+            recoveryKey.publicKey.rawRepresentation.base64EncodedString(),
+        ],
+    ])
+    let message = updateSignatureMessage(version: version, zipSHA256Hex: sha256Hex(fileAt: zipURL)!)
+    let signature = try! releaseKey.signature(for: message).base64EncodedString()
+    let recoverySignature = try! recoveryKey.signature(for: message).base64EncodedString()
 
-    check(updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature + "\n", publicKeyBase64: publicKey),
+    check(updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature + "\n", publicKeysBase64: trusted),
           "release key signature verifies")
+    check(updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: recoverySignature, publicKeysBase64: trusted),
+          "recovery key signature verifies")
 
-    let otherKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
-    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature, publicKeyBase64: otherKey),
-          "signature from another key fails")
-    check(!updateSignatureIsValid(zipAt: zipURL, version: AppVersion("1.1.1")!, signatureText: signature, publicKeyBase64: publicKey),
+    let strangerSignature = try! Curve25519.Signing.PrivateKey().signature(for: message).base64EncodedString()
+    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: strangerSignature, publicKeysBase64: trusted),
+          "signature from an untrusted key fails")
+    check(!updateSignatureIsValid(zipAt: zipURL, version: AppVersion("1.1.1")!, signatureText: signature, publicKeysBase64: trusted),
           "signature moved to another version fails")
 
     let tamperedURL = dir.appendingPathComponent("tampered.zip")
     try! Data("release archive!\n".utf8).write(to: tamperedURL)
-    check(!updateSignatureIsValid(zipAt: tamperedURL, version: version, signatureText: signature, publicKeyBase64: publicKey),
+    check(!updateSignatureIsValid(zipAt: tamperedURL, version: version, signatureText: signature, publicKeysBase64: trusted),
           "changed archive fails")
-    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: "not base64", publicKeyBase64: publicKey),
+    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: "not base64", publicKeysBase64: trusted),
           "garbage signature fails")
-    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature, publicKeyBase64: ""),
-          "missing public key fails")
+    check(!updateSignatureIsValid(zipAt: zipURL, version: version, signatureText: signature,
+                                  publicKeysBase64: updatePublicKeys(fromInfoDictionary: [:])),
+          "app without trusted keys fails")
     check(!updateSignatureIsValid(zipAt: dir.appendingPathComponent("missing.zip"), version: version,
-                                  signatureText: signature, publicKeyBase64: publicKey),
+                                  signatureText: signature, publicKeysBase64: trusted),
           "missing archive fails")
 }
 
