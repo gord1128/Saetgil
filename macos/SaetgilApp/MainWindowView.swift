@@ -48,14 +48,8 @@ struct MainWindowView: View {
     // MARK: - Title row
 
     private var header: some View {
-        HStack(spacing: 8) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 18, height: 18)
-            Text("샛길")
-                .font(.system(size: 13, weight: .semibold))
-            Spacer(minLength: 8)
+        HStack {
+            Spacer(minLength: 0)
             Button(action: onOpenSettings) {
                 Image(systemName: "gearshape")
                     .font(.system(size: 15))
@@ -65,7 +59,6 @@ struct MainWindowView: View {
             .help("설정")
             .accessibilityLabel("설정")
         }
-        .padding(.leading, 78)
         .padding(.trailing, 14)
         .frame(height: 38)
     }

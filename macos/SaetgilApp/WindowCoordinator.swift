@@ -32,9 +32,12 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         host.safeAreaRegions = []
         let win = NSWindow(contentViewController: host)
         win.title = String(localized: "샛길")
-        win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        win.styleMask = [.titled, .closable, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
+        // A fixed-size utility window: only the close button, like About This Mac.
+        win.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        win.standardWindowButton(.zoomButton)?.isHidden = true
         win.isMovableByWindowBackground = true
         win.setContentSize(MainWindowView.windowSize)
         win.center()

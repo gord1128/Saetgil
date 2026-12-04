@@ -127,7 +127,7 @@
 "기본 브라우저" = "Default Browser";
 "지원하는 Chromium 브라우저를 찾지 못했습니다." = "No supported Chromium browser was found.";
 "주소 복사" = "Copy URL";
-"확장 관리 페이지에서 개발자 모드를 켜고, 샛길 확장 폴더를 페이지로 끌어다 놓으세요." = "Turn on Developer mode on the Extensions page, then drag the Saetgil extension folder onto the page.";
+"확장 관리 페이지에서 개발자 모드를 켜고, 아래 폴더를 페이지로 끌어다 놓으세요." = "Turn on Developer mode on the Extensions page, then drag the folder below onto the page.";
 "Finder에서 확장 폴더 보기" = "Show Extension Folder in Finder";
 "완료" = "Done";
 "나중에" = "Later";

@@ -64,7 +64,7 @@
 
 ![메인 창 라이트](2026-12-03-saetgil-redesign/v4-on-light.png) ![다크](2026-12-03-saetgil-redesign/v4-on-dark.png) ![꺼짐](2026-12-03-saetgil-redesign/v4-off-light.png)
 
-- 330×296pt 고정 크기 창. 제목 막대는 투명(`fullSizeContentView`), 같은 줄에 신호등 버튼 + 앱 아이콘(18pt) + "샛길" + 오른쪽 톱니(`gearshape`, 설정 창 열기).
+- 330×296pt 고정 크기 창. 제목 막대는 투명(`fullSizeContentView`), 같은 줄에 닫기 버튼(최소화·확대 버튼은 숨김, "이 Mac에 관하여"처럼) + 오른쪽 톱니(`gearshape`, 설정 창 열기). 앱 아이콘·이름은 두지 않는다(창 제목 "샛길"은 VoiceOver·윈도우 메뉴용으로만).
 - 가운데: `.large` 크기 시스템 스위치. 아래 두 줄 상태.
   - 켜짐: "연결됨" / "직접 우회"
   - 연결 중: "연결 중…" / 비움

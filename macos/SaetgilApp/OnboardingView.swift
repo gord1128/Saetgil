@@ -132,7 +132,8 @@ struct OnboardingView: View {
         }
     }
 
-    /// The unpacked extension folder as a card row, like the browser row above it.
+    /// The unpacked extension folder as a card row, like the browser row above it. Dragging the
+    /// card drags the folder itself, so it can be dropped straight onto the extensions page.
     private func folderRow(_ path: String) -> some View {
         let url = URL(fileURLWithPath: path)
         return HStack(spacing: 12) {
@@ -147,7 +148,6 @@ struct OnboardingView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
             }
             Spacer(minLength: 8)
             Button { actions.revealFolder() } label: {
@@ -178,6 +178,11 @@ struct OnboardingView: View {
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color.primary.opacity(0.05))
         )
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .onDrag { NSItemProvider(object: url as NSURL) }
+        .onHover { inside in
+            if inside { NSCursor.openHand.push() } else { NSCursor.pop() }
+        }
     }
 
     // MARK: - Help
@@ -333,20 +338,24 @@ struct OnboardingView: View {
     // MARK: - Hint
 
     private var hint: some View {
-        VStack(spacing: 2) {
-            Text("확장 관리 페이지에서 개발자 모드를 켜고, 샛길 확장 폴더를 페이지로 끌어다 놓으세요.")
+        VStack(spacing: 12) {
+            Text("확장 관리 페이지에서 개발자 모드를 켜고, 아래 폴더를 페이지로 끌어다 놓으세요.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Finder에서 확장 폴더 보기") {
-                actions.revealFolder()
+                .frame(maxWidth: .infinity)
+            if let path = model.extensionFolderPath {
+                folderRow(path)
+            } else {
+                Button("Finder에서 확장 폴더 보기") {
+                    actions.revealFolder()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 13))
+                .foregroundStyle(Color.accentColor)
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 13))
-            .foregroundStyle(Color.accentColor)
         }
-        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Footer
