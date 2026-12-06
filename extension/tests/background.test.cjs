@@ -54,6 +54,9 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
     }
   }
   let reloadCount = 0;
+  let selfReloads = 0;
+  // build.json as the folder on disk has it; an app update changes it under the running build.
+  let diskBuild = buildHash;
   let nextTimer = 0;
   const native = {
     onMessage: event(), onDisconnect: event(),
@@ -75,6 +78,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
     onMessage: event(),
     ...(manifestVersion !== null ? { getManifest: () => ({ version: manifestVersion }) } : {}),
     ...(buildHash !== null ? { getURL: (p) => `chrome-extension://test/${p}` } : {}),
+    reload: () => { selfReloads++; },
   };
   const badgeHistory = [];
   const globalBadge = { text: '', color: undefined, title: '샛길' };
@@ -196,7 +200,8 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
     },
     fetch: async (url, init) => {
       if (buildHash !== null && url === 'chrome-extension://test/build.json') {
-        return { ok: true, json: async () => ({ content_hash: buildHash }) };
+        if (diskBuild === null) return { ok: false, json: async () => null };
+        return { ok: true, json: async () => ({ content_hash: diskBuild }) };
       }
       const body = await respond(url, init);
       if (body && statusToken && body.auth_proof === undefined) {
@@ -271,6 +276,11 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
     badgeTitle: (tabId) => action.getTitle({ tabId }),
     badgeColor: (tabId) => action.getBadgeBackgroundColor({ tabId }),
     reloadCount: () => reloadCount,
+    selfReloads: () => selfReloads,
+    setDiskBuild: (hash) => { diskBuild = hash; },
+    checkBuild: () => vm.runInContext('reloadIfNewBuild()', context),
+    buildCheckSettled: () => vm.runInContext('buildCheckInFlight ?? Promise.resolve()', context),
+    storageData,
     value: () => value,
     mutations,
     messages,
@@ -1023,6 +1033,52 @@ test('ext_ping sends the build.json content hash instead of the manifest version
   await ext.sync();
   const ping = ext.sentPayloads.find((p) => p.cmd === 'ext_ping');
   assert.equal(ping?.ext_version, '3f2a9c01b7e4d561');
+});
+
+test('a newer build on disk reloads the extension, once per build per 10 minutes', async () => {
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501), buildHash: 'build-a' });
+  await ext.sync();
+  assert.equal(await ext.checkBuild(), false, 'the running build is the one on disk');
+  assert.equal(ext.selfReloads(), 0);
+
+  ext.setDiskBuild('build-b');
+  await ext.sync();
+  assert.equal(await ext.checkBuild(), false, 'the 30 s sync already reloaded');
+  assert.equal(ext.selfReloads(), 1);
+  assert.equal(ext.storageData.selfReload?.to, 'build-b');
+
+  // The browser kept serving build-a: no reload loop, the app's notice takes over.
+  await ext.sync();
+  assert.equal(ext.selfReloads(), 1);
+  ext.advanceTime(10 * 60 * 1000 + 1);
+  assert.equal(await ext.checkBuild(), true, 'tried again after the window');
+  assert.equal(ext.selfReloads(), 2);
+
+  // Another update to a third build is not held back by the earlier attempt.
+  ext.setDiskBuild('build-c');
+  assert.equal(await ext.checkBuild(), true);
+  assert.equal(ext.selfReloads(), 3);
+});
+
+test('an unreadable build.json or an extension without one never reloads', async () => {
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501), buildHash: 'build-a' });
+  await ext.sync();
+  ext.setDiskBuild(null);
+  assert.equal(await ext.checkBuild(), false);
+  const repo = boot({ statusToken: 'test-token', respond: () => on(60501) });
+  await repo.sync();
+  assert.equal(await repo.checkBuild(), false);
+  assert.equal(ext.selfReloads() + repo.selfReloads(), 0);
+});
+
+test('the native host coming back after an update checks for a new build', async () => {
+  const ext = boot({ statusToken: 'test-token', respond: () => on(60501), buildHash: 'build-a' });
+  await ext.sync();
+  await ext.state(null);
+  ext.setDiskBuild('build-b');
+  await ext.state(on(60502));
+  await ext.buildCheckSettled();
+  assert.equal(ext.selfReloads(), 1, 'reloaded without waiting for the next sync');
 });
 
 test('marking a tab that was closed meanwhile leaves no unhandled rejection', async () => {

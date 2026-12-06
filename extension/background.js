@@ -93,6 +93,48 @@ function sendExtPing() {
   return extensionBuildLoaded ? send() : extensionBuildReady.then(send);
 }
 
+// An app update rewrites the extension folder, but the browser keeps running the build it loaded.
+// Unpacked extensions read their files from disk, so build.json there shows the new build: reload
+// into it. Each new build is tried at most once per SELF_RELOAD_WINDOW_MS, so a browser that keeps
+// serving the old files falls back to the app's "reload needed" notice instead of looping.
+const SELF_RELOAD_WINDOW_MS = 10 * 60 * 1000;
+let buildCheckInFlight = null;
+
+async function buildOnDisk() {
+  const url = globalThis.chrome?.runtime?.getURL?.("build.json");
+  if (!url) return undefined;
+  const resp = await fetch(url, { cache: "no-store" });
+  if (!resp.ok) return undefined;
+  const body = await resp.json();
+  return typeof body?.content_hash === "string" && body.content_hash.length > 0 ? body.content_hash : undefined;
+}
+
+function reloadIfNewBuild() {
+  if (buildCheckInFlight) return buildCheckInFlight;
+  buildCheckInFlight = (async () => {
+    await extensionBuildReady;
+    if (!extensionBuild || typeof globalThis.chrome?.runtime?.reload !== "function") return false;
+    let onDisk;
+    try {
+      onDisk = await buildOnDisk();
+    } catch {
+      return false;
+    }
+    if (!onDisk || onDisk === extensionBuild) return false;
+    const store = getStorageArea();
+    if (!store) return false;
+    const last = await new Promise((resolve) => store.get(["selfReload"], (res) => resolve(res?.selfReload)));
+    if (last?.to === onDisk && Date.now() - last.at < SELF_RELOAD_WINDOW_MS) return false;
+    // Written before reloading: the guard has to survive the reload it guards.
+    await store.set({ selfReload: { to: onDisk, at: Date.now() } });
+    chrome.runtime.reload();
+    return true;
+  })().finally(() => {
+    buildCheckInFlight = null;
+  });
+  return buildCheckInFlight;
+}
+
 function markGeoBlocked(host) {
   const h = normalizeHost(host);
   if (!h) return;
@@ -407,7 +449,11 @@ function ensureNmPort() {
         nativeState = msg.event === "offline" ? null : msg;
         daemonReachable = msg.event === "state";
         applyState(nativeState, lastStatusPort);
-        if (wasUnavailable && nativeState) sendExtPing();
+        if (wasUnavailable && nativeState) {
+          sendExtPing();
+          // The native host restarts with every app update: the first moment a new build can be on disk.
+          void reloadIfNewBuild();
+        }
         return;
       }
       if (msg && msg.id != null) {
@@ -589,6 +635,7 @@ async function syncStatusImpl() {
   const hydrate = restoreSessionState();
   if (hydrate) await hydrate;
   const revision = nativeRevision;
+  void reloadIfNewBuild();
   const ping = sendExtPing();
   if (nativeState === null) {
     daemonReachable = false;
