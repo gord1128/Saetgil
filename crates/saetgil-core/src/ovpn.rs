@@ -666,6 +666,13 @@ pub struct OvpnTunnel {
     keys: Arc<DataKeys>,
 }
 
+/// Start of the [`connect`] error when the server refused the login.
+const AUTH_REFUSED: &str = "server refused the login";
+
+pub(crate) fn is_auth_failure(err: &str) -> bool {
+    err.starts_with(AUTH_REFUSED)
+}
+
 pub async fn connect(cfg: &OvpnConfig, timeout: Duration) -> Result<OvpnTunnel, String> {
     tokio::time::timeout(timeout, connect_inner(cfg))
         .await
@@ -802,7 +809,7 @@ async fn connect_inner(cfg: &OvpnConfig) -> Result<OvpnTunnel, String> {
                         return Ok(OvpnTunnel { push, reader, writer, keys });
                     }
                 } else if msg.starts_with("AUTH_FAILED") {
-                    return Err(format!("server refused the login: {msg}"));
+                    return Err(format!("{AUTH_REFUSED}: {msg}"));
                 }
             }
         }
@@ -999,23 +1006,6 @@ impl TunnelExit {
 // Probe
 // ---------------------------------------------------------------------------
 
-fn web_tls_config() -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_trust_anchors(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {
-        rustls::OwnedTrustAnchor::from_subject_spki_name_constraints(
-            ta.subject,
-            ta.spki,
-            ta.name_constraints,
-        )
-    }));
-    Arc::new(
-        rustls::ClientConfig::builder()
-            .with_safe_defaults()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
-}
-
 /// GET `url` (https only) through `exit` and read until the server closes; returns the
 /// response head, up to 600 bytes of body and the transfer rate.
 pub(crate) async fn fetch(exit: &TunnelExit, url: &str) -> Result<String, String> {
@@ -1037,7 +1027,7 @@ pub(crate) async fn fetch(exit: &TunnelExit, url: &str) -> Result<String, String
         .await
         .map_err(|e| format!("connect {host}: {e}"))?;
     let server_name = rustls::ServerName::try_from(host).map_err(|_| format!("bad host {host}"))?;
-    let mut tls = tokio_rustls::TlsConnector::from(web_tls_config())
+    let mut tls = crate::egress::tls_connector()
         .connect(server_name, stream)
         .await
         .map_err(|e| format!("TLS: {e}"))?;

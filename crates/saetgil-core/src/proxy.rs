@@ -9,6 +9,7 @@ use crate::metrics::SessionMetrics;
 use crate::recovery_log::RecoveryLog;
 use crate::session451::Session451Table;
 use crate::tls::{parse_client_hello, split_client_hello_records, MAX_CLIENT_HELLO_TEE};
+use crate::vpngate::VpnGateSlot;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -42,6 +43,7 @@ pub struct ProxyConfig {
     pub ip_blocked_hosts: Arc<HostMemory>,
     pub recovery_log: Option<RecoveryLog>,
     pub wg_exit: Arc<WgSlot>,
+    pub vpngate: Arc<VpnGateSlot>,
 }
 
 impl ProxyConfig {
@@ -68,10 +70,18 @@ impl ProxyConfig {
         out
     }
 
-    /// The Stage-2 exit, if any: the WireGuard tunnel while it runs, else the external proxy.
+    /// The Stage-2 exit, if any: the WireGuard tunnel while it runs, else the VPN Gate
+    /// server while one is connected, else the external proxy. While VPN Gate is chosen but
+    /// still connecting there is none: the proxy is not a silent substitute.
     pub fn exit(&self) -> Option<Exit> {
         if let Some(wg) = self.wg_exit.current() {
             return Some(Exit::Tunnel(wg));
+        }
+        if let Some(tunnel) = self.vpngate.current() {
+            return Some(Exit::Tunnel(tunnel));
+        }
+        if self.vpngate.is_on() {
+            return None;
         }
         self.app_config
             .read()
@@ -1904,6 +1914,7 @@ mod tests {
                 ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
                 recovery_log: None,
                 wg_exit: Arc::new(WgSlot::for_config(&cfg_dir.join("config.json"))),
+                vpngate: Arc::new(VpnGateSlot::for_config(&cfg_dir.join("config.json"))),
             });
             (state_tx, state_rx, cfg)
         };
@@ -1974,6 +1985,7 @@ mod tests {
             ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
             recovery_log: Some(RecoveryLog::new(path.clone())),
             wg_exit: Arc::new(WgSlot::for_config(&dir.join("config.json"))),
+            vpngate: Arc::new(VpnGateSlot::for_config(&dir.join("config.json"))),
         };
 
         cfg.record_recovery("off.example", "rst", "split", Instant::now());
@@ -1983,6 +1995,61 @@ mod tests {
         cfg.record_recovery("on.example", "rst", "split", Instant::now());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("host=on.example") && !text.contains("off.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exit_prefers_wireguard_then_vpngate_then_proxy() {
+        let dir = std::env::temp_dir().join(format!("saetgil-proxy-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("wireguard")).unwrap();
+        std::fs::write(
+            dir.join("wireguard/exit.conf"),
+            "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nEndpoint = 127.0.0.1:1\n",
+        )
+        .unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let list_url = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+        let cfg = ProxyConfig {
+            doh: Arc::new(DohClient::new(true, HashMap::new())),
+            negative_cache: Arc::new(NegativeDnsCache::new()),
+            session451: Session451Table::new(),
+            metrics: Arc::new(SessionMetrics::default()),
+            split_suffixes: Arc::new(RwLock::new(Vec::new())),
+            app_config: Arc::new(RwLock::new(AppConfig {
+                external_proxy_enabled: true,
+                external_proxy_url: "http://127.0.0.1:8080".into(),
+                ..AppConfig::default()
+            })),
+            cli_sinkhole_ips: Vec::new(),
+            test_resolve: HashMap::new(),
+            allow_test_loopback: true,
+            known_split_hosts: Arc::new(HostMemory::known_split()),
+            ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            recovery_log: None,
+            wg_exit: Arc::new(WgSlot::for_config(&dir.join("config.json"))),
+            vpngate: Arc::new(VpnGateSlot::with_list_url(&dir.join("config.json"), &list_url)),
+        };
+        let tunnel = |exit: Option<Exit>| match exit {
+            Some(Exit::Tunnel(tunnel)) => Some(tunnel),
+            _ => None,
+        };
+        let vpngate_tunnel = crate::vpngate::tests::idle_tunnel();
+        cfg.vpngate.sync(true);
+        crate::vpngate::tests::connect_for_test(&cfg.vpngate, vpngate_tunnel.clone());
+        cfg.wg_exit.sync(true).unwrap();
+        let wg = cfg.wg_exit.current().unwrap();
+        assert!(tunnel(cfg.exit()).is_some_and(|t| t.same_as(&wg)), "WireGuard first");
+
+        cfg.wg_exit.sync(false).unwrap();
+        assert!(tunnel(cfg.exit()).is_some_and(|t| t.same_as(&vpngate_tunnel)), "then VPN Gate");
+
+        assert!(cfg.vpngate.rotate(crate::vpngate::FailureKind::Blocked).is_some());
+        assert!(cfg.exit().is_none(), "VPN Gate connecting: no fallback to the proxy");
+
+        cfg.vpngate.sync(false);
+        assert!(matches!(cfg.exit(), Some(Exit::Proxy(_))), "proxy last");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

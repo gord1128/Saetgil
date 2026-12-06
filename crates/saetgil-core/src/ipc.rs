@@ -143,6 +143,9 @@ pub struct IpcResponse {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `exit_blocked` only: whether the daemon switched to another VPN Gate server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotated: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -8,6 +8,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+/// Most requests are answered by the daemon at once.
+const RPC_TIMEOUT: Duration = Duration::from_secs(3);
+/// `exit_blocked` waits up to 15 s in the daemon for the next VPN Gate server.
+const EXIT_BLOCKED_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[derive(Debug, Deserialize)]
 struct NmIncoming {
     #[serde(default)]
@@ -191,38 +196,18 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
             });
 
             exit_if_replaced(started_exe);
-            let reply = handle.block_on(forward_to_nm_sock(&rpc_sock, &fwd.to_string()));
-            let write_res = match reply {
-                Ok(resp_bytes) => {
-                    let out_bytes = if let Some(id) = req_id {
-                        match serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
-                            Ok(serde_json::Value::Object(mut obj)) => {
-                                obj.insert("id".to_string(), id);
-                                serde_json::to_vec(&obj).unwrap_or(resp_bytes)
-                            }
-                            _ => resp_bytes,
-                        }
-                    } else {
-                        resp_bytes
-                    };
-                    write_framed_locked(&rpc_out, &out_bytes)
-                }
-                Err(e) => {
-                    let msg = if e.kind() == io::ErrorKind::TimedOut {
-                        "daemon timeout"
-                    } else {
-                        "daemon offline"
-                    };
-                    let err = serde_json::to_vec(&NmReply {
-                        id: req_id,
-                        ok: false,
-                        enabled: false,
-                        error: Some(msg),
-                    })?;
-                    write_framed_locked(&rpc_out, &err)
-                }
-            };
-            if let Err(e) = write_res {
+            if req.cmd == "exit_blocked" {
+                // A server switch takes seconds: answer it off this loop so the extension's
+                // other requests keep flowing in order meanwhile.
+                let (sock, out, line) = (rpc_sock.clone(), rpc_out.clone(), fwd.to_string());
+                handle.spawn(async move {
+                    let reply = forward_to_nm_sock(&sock, &line, EXIT_BLOCKED_TIMEOUT).await;
+                    let _ = write_reply(&out, req_id, reply);
+                });
+                continue;
+            }
+            let reply = handle.block_on(forward_to_nm_sock(&rpc_sock, &fwd.to_string(), RPC_TIMEOUT));
+            if let Err(e) = write_reply(&rpc_out, req_id, reply) {
                 if e.kind() == io::ErrorKind::BrokenPipe {
                     return Ok(());
                 }
@@ -236,6 +221,44 @@ pub async fn run_nm_host(run_dir: &Path) -> io::Result<()> {
 
     sub_task.abort();
     res
+}
+
+/// Relays the daemon's answer (or why there is none) to the extension, tagged with `id`.
+fn write_reply(
+    out: &Arc<Mutex<io::Stdout>>,
+    id: Option<serde_json::Value>,
+    reply: io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    match reply {
+        Ok(resp_bytes) => {
+            let out_bytes = if let Some(id) = id {
+                match serde_json::from_slice::<serde_json::Value>(&resp_bytes) {
+                    Ok(serde_json::Value::Object(mut obj)) => {
+                        obj.insert("id".to_string(), id);
+                        serde_json::to_vec(&obj).unwrap_or(resp_bytes)
+                    }
+                    _ => resp_bytes,
+                }
+            } else {
+                resp_bytes
+            };
+            write_framed_locked(out, &out_bytes)
+        }
+        Err(e) => {
+            let msg = if e.kind() == io::ErrorKind::TimedOut {
+                "daemon timeout"
+            } else {
+                "daemon offline"
+            };
+            let err = serde_json::to_vec(&NmReply {
+                id,
+                ok: false,
+                enabled: false,
+                error: Some(msg),
+            })?;
+            write_framed_locked(out, &err)
+        }
+    }
 }
 
 type ExeIdentity = (u64, u64, u64, i64, i64);
@@ -263,7 +286,7 @@ fn exit_if_replaced(started: Option<ExeIdentity>) {
     }
 }
 
-async fn forward_to_nm_sock(sock_path: &Path, line: &str) -> io::Result<Vec<u8>> {
+async fn forward_to_nm_sock(sock_path: &Path, line: &str, timeout: Duration) -> io::Result<Vec<u8>> {
     let fut = async move {
         let mut stream = UnixStream::connect(sock_path).await?;
         stream.write_all(line.as_bytes()).await?;
@@ -281,7 +304,7 @@ async fn forward_to_nm_sock(sock_path: &Path, line: &str) -> io::Result<Vec<u8>>
         }
         Ok(reply.trim().as_bytes().to_vec())
     };
-    tokio::time::timeout(Duration::from_secs(3), fut)
+    tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon timeout"))?
 }

@@ -181,6 +181,11 @@ impl TunnelExit {
         self.inner.name
     }
 
+    #[cfg(test)]
+    pub(crate) fn same_as(&self, other: &TunnelExit) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Whether the configured tunnel has an Address of `ip`'s family.
     pub fn supports_ip(&self, ip: IpAddr) -> bool {
         match ip {

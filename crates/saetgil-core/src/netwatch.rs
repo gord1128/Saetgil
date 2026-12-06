@@ -4,6 +4,7 @@ use crate::guard::parse_scutil_dns_output;
 use crate::metrics::SessionMetrics;
 use crate::proxy::{HostMemory, ProxyState};
 use crate::session451::Session451Table;
+use crate::vpngate::VpnGateSlot;
 use std::ffi::{c_char, c_void, CString};
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -169,6 +170,7 @@ pub fn spawn_netwatch(
     metrics: Arc<SessionMetrics>,
     state_tx: watch::Sender<ProxyState>,
     wg_exit: Arc<WgSlot>,
+    vpngate: Arc<VpnGateSlot>,
 ) {
     refresh_network_state(
         &split_suffixes,
@@ -282,6 +284,7 @@ pub fn spawn_netwatch(
             })
             .await;
             wg_exit.initiate_handshake();
+            vpngate.network_changed();
         }
     });
 }

@@ -33,6 +33,7 @@ use crate::proxy::{
 use crate::recovery_log::RecoveryLog;
 use crate::session451::Session451Table;
 use crate::status::{bind_status_listener, spawn_status_server, PROTOCOL_VERSION};
+use crate::vpngate::{FailureKind, VpnGateSlot};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -48,6 +49,9 @@ const USAGE: &str = "usage: saetgild <daemon|watchdog|ctl|nm> [options]\n       
 
 /// Serializes read-modify-write of config.json between set_config and enable/disable.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Longest `exit_blocked` wait for the next VPN Gate server.
+const EXIT_BLOCKED_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn default_run_dir() -> PathBuf {
     let home = std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into());
@@ -297,6 +301,7 @@ fn simple_resp(st: ProxyState, ok: bool, error: Option<String>) -> IpcResponse {
         config: None,
         message: None,
         error,
+        rotated: None,
     }
 }
 
@@ -314,7 +319,13 @@ async fn handle_ipc_line(
     if role == SocketRole::Nm {
         let allowed = matches!(
             req.cmd.as_str(),
-            "status" | "ext_ping" | "register_451" | "unregister_451" | "subscribe" | "host_failure"
+            "status"
+                | "ext_ping"
+                | "register_451"
+                | "unregister_451"
+                | "subscribe"
+                | "host_failure"
+                | "exit_blocked"
         );
         if !allowed {
             let st = ctrl.lock().await.status();
@@ -342,10 +353,14 @@ async fn handle_ipc_line(
             let Some(host) = req.host.as_deref() else {
                 return (simple_resp(st, false, Some("missing host".into())), false);
             };
-            // Without a Stage-2 exit (or with a WireGuard tunnel that is not up) there is
-            // nothing to retry through: refuse, so no direct tunnel is killed and the extension
-            // does not reload the tab for nothing.
+            // Without a Stage-2 exit (or with a tunnel that is not up) there is nothing to
+            // retry through: refuse, so no direct tunnel is killed and the extension does not
+            // reload the tab for nothing. VPN Gate still looking for a server is "unavailable"
+            // (retry soon), not "no external proxy".
             match guard.proxy_config.exit() {
+                None if guard.proxy_config.vpngate.is_on() => {
+                    return (simple_resp(st, false, Some("exit unavailable".into())), false);
+                }
                 None => {
                     return (simple_resp(st, false, Some("no external proxy".into())), false);
                 }
@@ -367,11 +382,28 @@ async fn handle_ipc_line(
             guard.proxy_config.session451.unregister(host);
             (simple_resp(st, true, None), false)
         }
+        "exit_blocked" => {
+            // The site still answered 451 through the server: try the next VPN Gate server
+            // and answer once it is up, so the extension reloads through it. Only the slot is
+            // held while waiting, never the controller.
+            metrics.mark_ext_seen();
+            let (st, vpngate) = {
+                let guard = ctrl.lock().await;
+                (guard.status(), guard.proxy_config.vpngate.clone())
+            };
+            let rotated = match vpngate.rotate(FailureKind::Blocked) {
+                Some(ups) => vpngate.wait_until_up_after(ups, EXIT_BLOCKED_WAIT).await,
+                None => false,
+            };
+            let mut r = simple_resp(st, true, None);
+            r.rotated = Some(rotated);
+            (r, false)
+        }
         "host_failure" => {
             let guard = ctrl.lock().await;
             let mut r = simple_resp(guard.status(), true, None);
             // An IP-blocked host goes through a working exit, so there is nothing to tell the
-            // user about; a WireGuard tunnel that is not up does not count.
+            // user about; a tunnel that is not up does not count.
             let no_exit = match guard.proxy_config.exit() {
                 None => true,
                 Some(Exit::Tunnel(wg)) => wg.status().state != "up",
@@ -388,6 +420,11 @@ async fn handle_ipc_line(
             let mut snap = metrics.snapshot();
             (snap.wg_exit_state, snap.wg_last_handshake_secs_ago, snap.wg_exit_error) =
                 guard.proxy_config.wg_exit.status();
+            let vpngate = guard.proxy_config.vpngate.status();
+            snap.vpngate_state = vpngate.state.into();
+            snap.vpngate_server = vpngate.server;
+            snap.vpngate_academic = vpngate.academic;
+            snap.vpngate_error = vpngate.error;
             r.metrics = Some(snap);
             (r, false)
         }
@@ -414,6 +451,7 @@ async fn handle_ipc_line(
                 known_split_hosts,
                 ip_blocked_hosts,
                 wg_exit,
+                vpngate,
                 state_tx,
                 allow_lb,
             ) = {
@@ -436,6 +474,7 @@ async fn handle_ipc_line(
                     guard.proxy_config.known_split_hosts.clone(),
                     guard.proxy_config.ip_blocked_hosts.clone(),
                     guard.proxy_config.wg_exit.clone(),
+                    guard.proxy_config.vpngate.clone(),
                     guard.state_tx.clone(),
                     guard.proxy_config.allow_test_loopback,
                 )
@@ -481,11 +520,15 @@ async fn handle_ipc_line(
                 Ok(Ok(saved_cfg)) => {
                     // The latest saved value, not this request's: concurrent saves may have
                     // landed in between.
-                    let wg_enabled = app_config_now.read().unwrap().wireguard_exit_enabled;
+                    let (wg_enabled, vpngate_enabled) = {
+                        let cfg = app_config_now.read().unwrap();
+                        (cfg.wireguard_exit_enabled, cfg.vpngate_exit_enabled)
+                    };
                     let mut r = simple_resp(cur_st, true, None);
                     if let Err(err) = wg_exit.sync(wg_enabled) {
                         r.message = Some(format!("settings saved, but failed to start WireGuard exit: {err}"));
                     }
+                    vpngate.sync(vpngate_enabled && !wg_enabled);
                     r.config = Some(saved_cfg);
                     r
                 }
@@ -672,6 +715,8 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     if let Err(err) = wg_exit.sync(cfg.wireguard_exit_enabled) {
         eprintln!("saetgild: WireGuard exit not started: {err}");
     }
+    let vpngate = Arc::new(VpnGateSlot::for_config(&opts.config_path));
+    vpngate.sync(cfg.vpngate_exit_enabled && !cfg.wireguard_exit_enabled);
     let cli_split_suffixes = Arc::new(opts.extra_split_suffixes);
     let extra_split_suffixes = Arc::new(RwLock::new(cfg.extra_split_suffixes.clone()));
     let app_config = Arc::new(RwLock::new(cfg));
@@ -717,6 +762,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         metrics.clone(),
         state_tx.clone(),
         wg_exit.clone(),
+        vpngate.clone(),
     );
 
     let proxy_config = Arc::new(ProxyConfig {
@@ -735,6 +781,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         recovery_log: (opts.run_dir == default_run_dir())
             .then(|| RecoveryLog::new(RecoveryLog::default_path())),
         wg_exit,
+        vpngate,
     });
 
     let mut controller = DaemonController {
@@ -1025,6 +1072,8 @@ mod tests {
     fn make_test_controller(dir: &Path, cfg: AppConfig) -> (Arc<Mutex<DaemonController>>, Arc<SessionMetrics>) {
         let cfg_path = dir.join("config.json");
         let wg_exit = Arc::new(WgSlot::for_config(&cfg_path));
+        // Port 1 is closed: a slot switched on never reaches the real list.
+        let vpngate = Arc::new(VpnGateSlot::with_list_url(&cfg_path, "http://127.0.0.1:1/"));
         let metrics = Arc::new(SessionMetrics::default());
         let (state_tx, _state_rx) = watch::channel(ProxyState {
             enabled: true,
@@ -1046,6 +1095,7 @@ mod tests {
             ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
             recovery_log: None,
             wg_exit,
+            vpngate,
         });
         let ctrl = Arc::new(Mutex::new(DaemonController {
             state_tx,
@@ -1145,6 +1195,36 @@ mod tests {
         assert!(resp_ok.ok);
         assert!(ctrl_proxy.lock().await.proxy_config.session451.is_active("blocked451.example"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exit_blocked_rotates_only_for_vpngate() {
+        let dir = std::env::temp_dir().join(format!("saetgil-exit-blocked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (ctrl, metrics) = make_test_controller(&dir, AppConfig::default());
+        let blocked = r#"{"cmd":"exit_blocked","host":"blocked451.example"}"#;
+
+        // No VPN Gate server in use: nothing to switch.
+        let (resp, _) = handle_ipc_line(blocked, SocketRole::Nm, &ctrl, &metrics).await;
+        assert!(resp.ok, "nm.sock may send exit_blocked");
+        assert_eq!(resp.rotated, Some(false));
+
+        // VPN Gate chosen but still looking for a server: a 451 is "exit unavailable".
+        let vpngate = ctrl.lock().await.proxy_config.vpngate.clone();
+        vpngate.sync(true);
+        let (resp, _) = handle_ipc_line(
+            r#"{"cmd":"register_451","host":"blocked451.example"}"#,
+            SocketRole::Nm,
+            &ctrl,
+            &metrics,
+        )
+        .await;
+        assert_eq!(resp.error.as_deref(), Some("exit unavailable"));
+        let (resp, _) = handle_ipc_line(blocked, SocketRole::Nm, &ctrl, &metrics).await;
+        assert_eq!(resp.rotated, Some(false));
+        vpngate.sync(false);
         let _ = fs::remove_dir_all(&dir);
     }
 }

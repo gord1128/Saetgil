@@ -238,7 +238,7 @@ impl AsyncWrite for ExitStream {
     }
 }
 
-fn tls_connector() -> &'static TlsConnector {
+pub(crate) fn tls_connector() -> &'static TlsConnector {
     TLS_CONNECTOR.get_or_init(|| {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add_trust_anchors(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {

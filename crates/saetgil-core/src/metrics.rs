@@ -64,6 +64,16 @@ pub struct MetricsSnapshot {
     pub wg_last_handshake_secs_ago: Option<u64>,
     #[serde(default)]
     pub wg_exit_error: String,
+    /// VPN Gate: "off" | "connecting" | "up" | "error", the server's host name, whether it is
+    /// a university server, and the last error; filled in by the daemon.
+    #[serde(default)]
+    pub vpngate_state: String,
+    #[serde(default)]
+    pub vpngate_server: String,
+    #[serde(default)]
+    pub vpngate_academic: bool,
+    #[serde(default)]
+    pub vpngate_error: String,
 }
 
 fn now_unix_ms() -> u64 {
@@ -163,6 +173,10 @@ impl SessionMetrics {
             wg_exit_state: "off".into(),
             wg_last_handshake_secs_ago: None,
             wg_exit_error: String::new(),
+            vpngate_state: "off".into(),
+            vpngate_server: String::new(),
+            vpngate_academic: false,
+            vpngate_error: String::new(),
         }
     }
 }
