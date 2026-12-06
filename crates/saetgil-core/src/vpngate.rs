@@ -28,6 +28,11 @@ const ACADEMIC_NET: u32 = u32::from_be_bytes([219, 100, 36, 0]);
 const ACADEMIC_MASK: u32 = !0 << (32 - 22);
 
 const SHORT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// AUTH_FAILED from VPN Gate is the server's hub refusing a new session (the login is not
+/// checked), typically right after an earlier session from this address. Measured: it clears
+/// within a minute on some servers and lasts 15+ minutes on others; a retry costs one quick
+/// handshake, so the rest is short.
+const BUSY_COOLDOWN: Duration = Duration::from_secs(2 * 60);
 const BLOCKED_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
 /// A cached list younger than this is used without asking VPN Gate again.
 const LIST_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
@@ -136,6 +141,7 @@ fn decode_server(host_name: &str, score: u64, config_b64: &str) -> Option<VpnGat
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
+    /// The server refused the login; with VPN Gate usually a session it still holds.
     AuthFailed,
     Unreachable,
     NoTraffic,
@@ -156,9 +162,8 @@ impl FailureBook {
     pub fn note_failure(&mut self, ip: Ipv4Addr, kind: FailureKind, now: Instant) {
         let rest = match kind {
             FailureKind::Blocked => BLOCKED_COOLDOWN,
-            FailureKind::AuthFailed | FailureKind::Unreachable | FailureKind::NoTraffic => {
-                SHORT_COOLDOWN
-            }
+            FailureKind::AuthFailed => BUSY_COOLDOWN,
+            FailureKind::Unreachable | FailureKind::NoTraffic => SHORT_COOLDOWN,
         };
         let until = now + rest;
         // A short failure never cuts a longer rest short.
@@ -746,10 +751,18 @@ async fn manage(
                     return;
                 }
                 Wake::Timeout => {
-                    if tunnel.status().state == "up" {
+                    let status = tunnel.status();
+                    if status.state == "up" {
                         continue;
                     }
-                    if connected_at.elapsed() < STABLE_SESSION {
+                    let lasted = connected_at.elapsed();
+                    eprintln!(
+                        "saetgild: VPN Gate {} lost after {} s: {}",
+                        server.host_name,
+                        lasted.as_secs(),
+                        status.error.unwrap_or_default()
+                    );
+                    if lasted < STABLE_SESSION {
                         book.note_failure(server.ip, FailureKind::NoTraffic, Instant::now());
                     }
                 }

@@ -515,6 +515,8 @@ struct Control {
     remote_sid: [u8; 8],
     next_packet_id: u32,
     expect_packet_id: u32,
+    /// The frame read so far; kept across a cancelled [`Self::next_frame`].
+    inbox: Vec<u8>,
 }
 
 impl Control {
@@ -543,13 +545,54 @@ impl Control {
             .map_err(|e| format!("OpenVPN send: {e}"))
     }
 
-    /// The next in-order control message from the server (acked), skipping acks and
-    /// retransmissions.
-    async fn recv(&mut self) -> Result<ControlPacket, String> {
+    /// The next whole frame. Cancel-safe: a partly read frame stays in `inbox`, and nothing
+    /// past the frame is read, so the data channel can take the stream over afterwards.
+    async fn next_frame(&mut self) -> io::Result<Vec<u8>> {
         loop {
-            let raw = read_frame(&mut self.stream)
-                .await
-                .map_err(|e| format!("OpenVPN receive: {e}"))?;
+            let want = if self.inbox.len() < 2 {
+                2
+            } else {
+                match usize::from(u16::from_be_bytes([self.inbox[0], self.inbox[1]])) {
+                    0 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "empty OpenVPN frame",
+                        ))
+                    }
+                    len => 2 + len,
+                }
+            };
+            if want > 2 && self.inbox.len() == want {
+                let frame = self.inbox.split_off(2);
+                self.inbox.clear();
+                return Ok(frame);
+            }
+            let mut buf = [0u8; 4096];
+            let room = (want - self.inbox.len()).min(buf.len());
+            let n = self.stream.read(&mut buf[..room]).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.inbox.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// The next in-order control message from the server (acked), skipping acks and
+    /// retransmissions; `None` when nothing arrived by `deadline`. Only the wait for bytes
+    /// is cut short, never an ack being written.
+    async fn recv(&mut self, deadline: Option<Instant>) -> Result<Option<ControlPacket>, String> {
+        loop {
+            let raw = match deadline {
+                Some(at) => {
+                    let at = tokio::time::Instant::from_std(at);
+                    match tokio::time::timeout_at(at, self.next_frame()).await {
+                        Ok(raw) => raw,
+                        Err(_) => return Ok(None),
+                    }
+                }
+                None => self.next_frame().await,
+            }
+            .map_err(|e| format!("OpenVPN receive: {e}"))?;
             let packet = parse_control(&raw)?;
             let Some(packet_id) = packet.packet_id else { continue };
             if packet.opcode == P_CONTROL_HARD_RESET_SERVER_V2 {
@@ -562,7 +605,7 @@ impl Control {
             self.expect_packet_id = packet_id
                 .checked_add(1)
                 .ok_or("OpenVPN control packet id overflow")?;
-            return Ok(packet);
+            return Ok(Some(packet));
         }
     }
 
@@ -703,10 +746,11 @@ async fn connect_inner(cfg: &OvpnConfig) -> Result<OvpnTunnel, String> {
         remote_sid: [0; 8],
         next_packet_id: 0,
         expect_packet_id: 0,
+        inbox: Vec::new(),
     };
     ctl.send(P_CONTROL_HARD_RESET_CLIENT_V2, &[]).await?;
     loop {
-        if ctl.recv().await?.opcode == P_CONTROL_HARD_RESET_SERVER_V2 {
+        if ctl.recv(None).await?.is_some_and(|p| p.opcode == P_CONTROL_HARD_RESET_SERVER_V2) {
             break;
         }
     }
@@ -761,13 +805,9 @@ async fn connect_inner(cfg: &OvpnConfig) -> Result<OvpnTunnel, String> {
         }
         ctl.flush_tls(&mut tls).await?;
 
-        let packet = if push_requested_at.is_some() {
-            match tokio::time::timeout(Duration::from_secs(3), ctl.recv()).await {
-                Ok(packet) => packet?,
-                Err(_) => continue, // re-send PUSH_REQUEST
-            }
-        } else {
-            ctl.recv().await?
+        let deadline = push_requested_at.map(|at| at + Duration::from_secs(3));
+        let Some(packet) = ctl.recv(deadline).await? else {
+            continue; // re-send PUSH_REQUEST
         };
         if packet.opcode != P_CONTROL_V1 {
             continue;
@@ -811,8 +851,11 @@ async fn connect_inner(cfg: &OvpnConfig) -> Result<OvpnTunnel, String> {
                         rest.split(',').filter(|o| !o.is_empty()).map(str::to_string).collect();
                     let more = options.iter().any(|o| o == "push-continuation 2");
                     push_options.extend(options.into_iter().filter(|o| !o.starts_with("push-continuation")));
-                    if push_options.len() > MAX_PUSH_OPTIONS {
-                        return Err("PUSH_REPLY has too many options".to_string());
+                    if push_options.len() > MAX_PUSH_OPTIONS
+                        || push_options.iter().map(String::len).sum::<usize>()
+                            > MAX_CONTROL_PLAINTEXT
+                    {
+                        return Err("PUSH_REPLY too large".to_string());
                     }
                     if !more {
                         let push = parse_push_reply(&push_options, cfg.cipher)?;
@@ -988,6 +1031,7 @@ impl OvpnLink {
 }
 
 async fn read_data_channel(mut reader: OwnedReadHalf, opener: Opener, tx: mpsc::Sender<OvpnInput>) {
+    let mut control_logged = 0u32; // opcodes already logged
     let reason = loop {
         let packet = match read_frame(&mut reader).await {
             Ok(packet) => packet,
@@ -996,8 +1040,15 @@ async fn read_data_channel(mut reader: OwnedReadHalf, opener: Opener, tx: mpsc::
             }
             Err(err) => break format!("OpenVPN receive: {err}"),
         };
-        if !matches!(packet.first().map(|b| b >> 3), Some(P_DATA_V1 | P_DATA_V2)) {
-            continue; // control traffic after the handshake (acks, keepalives)
+        let opcode = packet[0] >> 3;
+        if !matches!(opcode, P_DATA_V1 | P_DATA_V2) {
+            // Nothing is sent on the control channel after the handshake, so anything here
+            // (a key renegotiation, say) is worth a line in the log, once per opcode.
+            if control_logged & (1 << opcode) == 0 {
+                control_logged |= 1 << opcode;
+                eprintln!("saetgild: OpenVPN control packet {opcode} after the handshake ignored");
+            }
+            continue;
         }
         let input = match opener.open(&packet) {
             Ok(Opened::Ip(ip)) => OvpnInput::Ip(ip),
@@ -1183,6 +1234,44 @@ mod tests {
         let mut input: &[u8] = &[0, 0, 0, 1, 0xab];
         let err = read_frame(&mut input).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn a_receive_timeout_mid_frame_keeps_the_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let mut ctl = Control {
+            stream: client,
+            local_sid: [1; 8],
+            remote_sid: [2; 8],
+            next_packet_id: 0,
+            expect_packet_id: 0,
+            inbox: Vec::new(),
+        };
+        let mut packet = vec![P_CONTROL_V1 << 3];
+        packet.extend_from_slice(&[2; 8]);
+        packet.push(0);
+        packet.extend_from_slice(&0u32.to_be_bytes());
+        packet.extend_from_slice(b"hello");
+        let mut framed = (packet.len() as u16).to_be_bytes().to_vec();
+        framed.extend_from_slice(&packet);
+
+        // A cut inside the length header, then inside the body.
+        let wait = || Some(Instant::now() + Duration::from_millis(100));
+        server.write_all(&framed[..1]).await.unwrap();
+        assert!(ctl.recv(wait()).await.unwrap().is_none(), "no whole frame yet");
+        server.write_all(&framed[1..7]).await.unwrap();
+        assert!(ctl.recv(wait()).await.unwrap().is_none(), "half a frame is not a packet");
+        // The rest arrives together with the next frame, which must stay in the stream.
+        let next = [0u8, 3, 9, 9, 9];
+        server.write_all(&[&framed[7..], &next[..]].concat()).await.unwrap();
+        let got = ctl.recv(wait()).await.unwrap().expect("the rest completes the frame");
+        assert_eq!((got.opcode, got.payload.as_slice()), (P_CONTROL_V1, &b"hello"[..]));
+        assert!(ctl.inbox.is_empty());
+        let mut rest = [0u8; 5];
+        ctl.stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!(rest, next);
     }
 
     #[test]
