@@ -981,26 +981,33 @@ async fn start_mock_dpi_server(
     Ok((port, split_accepted, handle))
 }
 
+/// Reads one whole TLS record (header and body). The DPI verdict depends on records, not on
+/// how TCP happened to batch them: on a loaded machine both split records can arrive in one
+/// read, which a read-based check took for an unsplit hello.
+async fn read_tls_record(s: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut record = vec![0u8; 5];
+    s.read_exact(&mut record).await.ok()?;
+    let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+    record.resize(5 + len, 0);
+    s.read_exact(&mut record[5..]).await.ok()?;
+    Some(record)
+}
+
 async fn serve_mock_dpi_conn(mut s: TcpStream, needle: &'static [u8], mode: DpiMode, split_c: Arc<AtomicU64>) {
-    let mut first_chunk = vec![0u8; 4096];
-    let read = if mode == DpiMode::RstIdleClose {
-        match tokio::time::timeout(Duration::from_millis(300), s.read(&mut first_chunk)).await {
+    let first = if mode == DpiMode::RstIdleClose {
+        match tokio::time::timeout(Duration::from_millis(300), read_tls_record(&mut s)).await {
             Ok(r) => r,
             Err(_) => return, // idle: close the socket
         }
     } else {
-        s.read(&mut first_chunk).await
+        read_tls_record(&mut s).await
     };
-    let Ok(n1) = read else {
+    let Some(first) = first else {
         return;
     };
-    if n1 == 0 {
-        return;
-    }
-    first_chunk.truncate(n1);
 
-    // Unsplit ClientHello -> full SNI visible in first read -> DPI injects TCP RST!
-    if first_chunk.windows(needle.len()).any(|w| w == needle) {
+    // Unsplit ClientHello -> full SNI visible in the first record -> DPI injects TCP RST!
+    if first.windows(needle.len()).any(|w| w == needle) {
         if mode == DpiMode::Blackhole {
             // Swallow the handshake and never answer, holding the socket open.
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1011,19 +1018,13 @@ async fn serve_mock_dpi_conn(mut s: TcpStream, needle: &'static [u8], mode: DpiM
         return;
     }
 
-    // Split ClientHello -> verify second TLS 0x16 record arrives separately
-    let mut second_chunk = vec![0u8; 4096];
-    let Ok(Ok(n2)) = tokio::time::timeout(Duration::from_secs(2), s.read(&mut second_chunk)).await else {
+    // Split ClientHello -> the SNI completes only in the second TLS record.
+    let Ok(Some(second)) = tokio::time::timeout(Duration::from_secs(2), read_tls_record(&mut s)).await else {
         return;
     };
-    if n2 == 0 {
-        return;
-    }
-    second_chunk.truncate(n2);
-
-    if first_chunk.len() > 5 && second_chunk.len() > 5 && first_chunk[0] == 0x16 && second_chunk[0] == 0x16 {
-        let mut reassembled = first_chunk[5..].to_vec();
-        reassembled.extend_from_slice(&second_chunk[5..]);
+    if first[0] == 0x16 && second[0] == 0x16 {
+        let mut reassembled = first[5..].to_vec();
+        reassembled.extend_from_slice(&second[5..]);
         if reassembled.windows(needle.len()).any(|w| w == needle) {
             split_c.fetch_add(1, Ordering::Relaxed);
             let mut reply = vec![0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];

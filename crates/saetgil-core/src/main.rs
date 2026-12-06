@@ -49,6 +49,9 @@ const USAGE: &str = "usage: saetgild <daemon|watchdog|ctl|nm> [options]\n       
 
 /// Serializes read-modify-write of config.json between set_config and enable/disable.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes "read the saved exit settings, then start/stop the exits" between concurrent
+/// set_config requests, so the last one to sync acts on the latest saved settings.
+static EXIT_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Longest `exit_blocked` wait for the next VPN Gate server.
 const EXIT_BLOCKED_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -519,7 +522,9 @@ async fn handle_ipc_line(
             let resp = match blocking {
                 Ok(Ok(saved_cfg)) => {
                     // The latest saved value, not this request's: concurrent saves may have
-                    // landed in between.
+                    // landed in between. Read and apply it under one lock so an older read
+                    // can never be applied after a newer one.
+                    let _sync = EXIT_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     let (wg_enabled, vpngate_enabled) = {
                         let cfg = app_config_now.read().unwrap();
                         (cfg.wireguard_exit_enabled, cfg.vpngate_exit_enabled)
