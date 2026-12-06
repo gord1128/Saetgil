@@ -919,10 +919,10 @@ async fn handle_connect(
                     None => config.ip_blocked_hosts.insert(&block_key),
                 }
                 config.record_recovery(&host, "connect_fail", "fail", connect_started);
-            } else {
-                // Offline or unroutable: says nothing about blocking.
-                config.record_recovery(&host, "connect_fail", "fail", connect_started);
             }
+            // Anything else (offline, or no route: e.g. an IPv6-only probe host such as
+            // brunhild.challenges.cloudflare.com on a network without IPv6) says nothing about
+            // blocking and nothing was recovered, so it is not a line in the recovery log.
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 .await;
