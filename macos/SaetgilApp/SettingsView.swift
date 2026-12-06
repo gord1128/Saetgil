@@ -362,13 +362,17 @@ struct SettingsView: View {
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         SettingsRow("VPN Gate 서버") {
-                            Picker("VPN Gate 서버", selection: Binding(
+                            Picker(selection: Binding(
                                 get: { model.vpnGateSelectedServer },
                                 set: { actions.chooseVpnGateServer($0) }
                             )) {
                                 ForEach(vpnGateServerOptions) { option in
                                     Text(option.label).tag(option.value)
                                 }
+                            } label: {
+                                Text("VPN Gate 서버")
+                            } currentValueLabel: {
+                                Text(vpnGateServerOptions.first { $0.value == model.vpnGateSelectedServer }?.shortLabel ?? "")
                             }
                             .pickerStyle(.menu)
                             .labelsHidden()

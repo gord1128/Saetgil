@@ -162,8 +162,18 @@ struct VpnGateLabel: Equatable {
 enum VpnGateServerPicker {
     struct Option: Equatable, Identifiable {
         let value: String
+        /// Menu item text.
         let label: String
+        /// What the closed menu shows once this option is chosen: the server and its tier
+        /// only, so a long item is not cut mid-number.
+        let shortLabel: String
         var id: String { value }
+
+        init(value: String, label: String, shortLabel: String? = nil) {
+            self.value = value
+            self.label = label
+            self.shortLabel = shortLabel ?? label
+        }
     }
 
     static var automaticTitle: String {
@@ -181,9 +191,7 @@ enum VpnGateServerPicker {
         connectedHost: String,
         state: String
     ) -> String {
-        let tier = server.academic
-            ? String(localized: "대학")
-            : String(localized: "개인 회선")
+        let tier = tierText(server)
         let speed = speedText(bps: server.speed_bps)
         // Keep Int(...) in the interpolation so l10n-test.sh maps it to %lld.
         let users = String(localized: "접속 \(Int(clamping: server.sessions))명")
@@ -192,6 +200,10 @@ enum VpnGateServerPicker {
             text += " · " + String(localized: "사용 중")
         }
         return text
+    }
+
+    static func tierText(_ server: VpnGateServerInfo) -> String {
+        server.academic ? String(localized: "대학") : String(localized: "개인 회선")
     }
 
     static func unlistedLabel(host: String) -> String {
@@ -209,7 +221,8 @@ enum VpnGateServerPicker {
         for server in servers where seenHosts.insert(server.host).inserted {
             result.append(Option(
                 value: server.host,
-                label: serverLabel(server, connectedHost: connectedHost, state: state)
+                label: serverLabel(server, connectedHost: connectedHost, state: state),
+                shortLabel: "\(server.host) · \(tierText(server))"
             ))
         }
         if !selectedHost.isEmpty, !seenHosts.contains(selectedHost) {

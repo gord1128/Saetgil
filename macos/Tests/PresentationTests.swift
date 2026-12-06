@@ -316,8 +316,16 @@ func testVpnGateServerPicker() {
     )
     checkEqual(populatedWithUnlisted, [
         VpnGateServerPicker.Option(value: "", label: "자동 (대학 우선)"),
-        VpnGateServerPicker.Option(value: "public-vpn-65", label: "public-vpn-65 · 대학 · 12 Mbps · 접속 40명 · 사용 중"),
-        VpnGateServerPicker.Option(value: "public-vpn-102", label: "public-vpn-102 · 개인 회선 · <1 Mbps · 접속 3명"),
+        VpnGateServerPicker.Option(
+            value: "public-vpn-65",
+            label: "public-vpn-65 · 대학 · 12 Mbps · 접속 40명 · 사용 중",
+            shortLabel: "public-vpn-65 · 대학"
+        ),
+        VpnGateServerPicker.Option(
+            value: "public-vpn-102",
+            label: "public-vpn-102 · 개인 회선 · <1 Mbps · 접속 3명",
+            shortLabel: "public-vpn-102 · 개인 회선"
+        ),
         VpnGateServerPicker.Option(value: "vpn123", label: "vpn123 (목록에 없음)"),
     ], "populated list order + in-use + unlisted")
 
