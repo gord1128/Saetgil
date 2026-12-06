@@ -29,16 +29,18 @@ func actions() -> SettingsActions {
 }
 
 func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil,
-           updateState: UpdateState = .idle) -> SettingsModel {
+           updateState: UpdateState = .idle, hasWireGuardConfig: Bool = true,
+           vpnGateState: String = "off", vpnGateServer: String = "",
+           vpnGateAcademic: Bool = false, vpnGateError: String = "") -> SettingsModel {
     SettingsModel(
         launchAtLogin: true,
         launchAtLoginBusy: false,
         extensionStatus: .connected,
         autoRecover: true,
         server: server,
-        wireGuard: WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP"),
-        hasWireGuardConfig: true,
-        wireGuardState: "up",
+        wireGuard: hasWireGuardConfig ? WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP") : nil,
+        hasWireGuardConfig: hasWireGuardConfig,
+        wireGuardState: hasWireGuardConfig ? "up" : "off",
         wireGuardError: "",
         wireGuardFeedback: nil,
         wireGuardFeedbackIsError: false,
@@ -55,15 +57,31 @@ func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil,
         counts: RecoveryCounts(metrics()),
         errorMessage: errorMessage,
         currentVersion: "1.0.0",
-        updateState: updateState
+        updateState: updateState,
+        vpnGateState: vpnGateState,
+        vpnGateServer: vpnGateServer,
+        vpnGateAcademic: vpnGateAcademic,
+        vpnGateError: vpnGateError
     )
 }
 
 func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
-                  errorMessage: String? = nil, updateState: UpdateState = .idle) -> SettingsView {
+                  errorMessage: String? = nil, updateState: UpdateState = .idle,
+                  hasWireGuardConfig: Bool = true, vpnGateState: String = "off",
+                  vpnGateServer: String = "", vpnGateAcademic: Bool = false,
+                  vpnGateError: String = "") -> SettingsView {
     SettingsView(
         tab: tab,
-        model: model(server: server, errorMessage: errorMessage, updateState: updateState),
+        model: model(
+            server: server,
+            errorMessage: errorMessage,
+            updateState: updateState,
+            hasWireGuardConfig: hasWireGuardConfig,
+            vpnGateState: vpnGateState,
+            vpnGateServer: vpnGateServer,
+            vpnGateAcademic: vpnGateAcademic,
+            vpnGateError: vpnGateError
+        ),
         actions: actions()
     )
 }
@@ -82,6 +100,18 @@ let variants: [(name: String, view: SettingsView, appearance: NSAppearance.Name)
     ("settings-connection-light.png", settingsView(.connection), .aqua),
     ("settings-connection-dark.png", settingsView(.connection), .darkAqua),
     ("settings-connection-proxy-light.png", settingsView(.connection, server: .proxy), .aqua),
+    ("settings-connection-vpngate-light.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true),
+     .aqua),
+    ("settings-connection-vpngate-dark.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "up", vpnGateServer: "public-vpn-102", vpnGateAcademic: false),
+     .darkAqua),
+    ("settings-connection-vpngate-error-light.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "error", vpnGateError: "사용할 수 있는 서버가 없습니다"),
+     .aqua),
     ("settings-advanced-light.png", settingsView(.advanced), .aqua),
     ("settings-history-light.png", settingsView(.history), .aqua),
     ("settings-general-error-light.png", settingsView(.general, errorMessage: "로그인 항목 설정에 실패했습니다"), .aqua),

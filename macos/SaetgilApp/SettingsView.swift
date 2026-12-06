@@ -66,6 +66,11 @@ struct SettingsModel: Equatable {
     var recoveryLogFeedback: String? = nil
     var recoveryLogFeedbackIsError: Bool = false
     var diagnosticsFeedback: String? = nil
+
+    var vpnGateState: String = "off"
+    var vpnGateServer: String = ""
+    var vpnGateAcademic: Bool = false
+    var vpnGateError: String = ""
 }
 
 struct SettingsActions {
@@ -321,7 +326,7 @@ struct SettingsView: View {
                     .fixedSize()
                 }
 
-                if model.server == .wireGuard || !model.hasWireGuardConfig {
+                if model.server == .wireGuard || (model.server == .off && !model.hasWireGuardConfig) {
                     HStack(spacing: 8) {
                         Text("WireGuard 구성")
                         Spacer(minLength: 12)
@@ -332,6 +337,22 @@ struct SettingsView: View {
                     }
                     if !model.wireGuardError.isEmpty {
                         Text(model.wireGuardError)
+                            .font(.caption)
+                            .foregroundStyle(Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if model.server == .vpnGate {
+                    HStack(spacing: 8) {
+                        Text("VPN Gate")
+                        Spacer(minLength: 12)
+                        Text(vpnGateRowText)
+                            .foregroundStyle(model.vpnGateState == "error" ? Color.orange : Color.primary)
+                            .lineLimit(1)
+                    }
+                    if !model.vpnGateError.isEmpty {
+                        Text(model.vpnGateError)
                             .font(.caption)
                             .foregroundStyle(Color.orange)
                             .fixedSize(horizontal: false, vertical: true)
@@ -381,7 +402,7 @@ struct SettingsView: View {
                     }
                 }
             } footer: {
-                if model.server == .wireGuard || !model.hasWireGuardConfig,
+                if model.server == .wireGuard || (model.server == .off && !model.hasWireGuardConfig),
                    let feedback = model.wireGuardFeedback {
                     Text(feedback)
                         .foregroundStyle(model.wireGuardFeedbackIsError ? Color.orange : Color.green)
@@ -405,6 +426,20 @@ struct SettingsView: View {
         case "connecting": return String(localized: "연결 중…")
         case "error": return String(localized: "오류")
         default: return String(localized: "끔")
+        }
+    }
+
+    private var vpnGateRowText: String {
+        switch model.vpnGateState {
+        case "up":
+            let location = VpnGateLabel(academic: model.vpnGateAcademic).locationLabel
+            return model.vpnGateServer.isEmpty ? location : "\(location) · \(model.vpnGateServer)"
+        case "connecting":
+            return String(localized: "연결 중…")
+        case "error":
+            return String(localized: "오류")
+        default:
+            return String(localized: "끔")
         }
     }
 

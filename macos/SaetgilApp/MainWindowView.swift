@@ -8,6 +8,7 @@ struct MainWindowState {
     var server: ServerCardText
     var serverChoice: ServerChoice
     var wireGuardServer: WireGuardServerLabel? = nil
+    var vpnGateServer: VpnGateLabel? = nil
     var extensionStatus: ExtensionStatus
 }
 
@@ -88,7 +89,7 @@ struct MainWindowView: View {
                     get: { choice == model.serverChoice },
                     set: { isOn in if isOn { onChooseServer(choice) } }
                 )) {
-                    Text(choice.menuTitle(wireGuard: model.wireGuardServer))
+                    Text(choice.menuTitle(wireGuard: model.wireGuardServer, vpnGate: model.vpnGateServer))
                 }
             }
         } label: {

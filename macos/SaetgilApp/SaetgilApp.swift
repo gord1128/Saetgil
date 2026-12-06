@@ -175,7 +175,7 @@ final class StatusMenu: NSObject {
         extensionItem.title = String(localized: "브라우저 확장: \(client.extensionStatus.label)")
         let current = ServerChoice(config: client.config)
         for entry in serverItems {
-            entry.item.title = entry.choice.menuTitle(wireGuard: client.wireGuardServer)
+            entry.item.title = entry.choice.menuTitle(wireGuard: client.wireGuardServer, vpnGate: client.vpnGateLabel)
             entry.item.state = entry.choice == current ? .on : .off
         }
         if case .available = updater.state {

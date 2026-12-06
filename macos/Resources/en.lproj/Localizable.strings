@@ -32,6 +32,8 @@
 "IP 차단 사이트는 열리지 않음" = "IP-blocked sites won’t open";
 "서버: %@, %@" = "Server: %@, %@";
 "연결…" = "Connect…";
+"일본 (대학)" = "Japan (university)";
+"일본 (개인 회선)" = "Japan (home line)";
 
 /* Countries */
 "일본" = "Japan";
@@ -139,6 +141,11 @@
 "종료" = "Quit";
 "취소" = "Cancel";
 
+/* VPN Gate Notice */
+"VPN Gate를 쓸까요?" = "Use VPN Gate?";
+"쓰쿠바대 연구용 무료 서버를 씁니다. 서버 운영자는 접속 기록을 남기고, 개인 회선 서버의 운영자는 접속한 사이트 주소를 볼 수 있습니다." = "Saetgil will use free research servers run by the University of Tsukuba. Server operators keep connection logs, and home-line server operators can see which sites you visit.";
+"사용" = "Use";
+
 /* Updater Errors */
 "시스템 설정 › 개인정보 보호 및 보안 › 앱 관리에서 샛길을 허용하세요" = "Allow Saetgil in System Settings › Privacy & Security › App Management";
 "관리자 계정에서만 응용 프로그램 폴더를 업데이트할 수 있습니다" = "Only an administrator can update apps in the Applications folder";
@@ -224,6 +231,8 @@
 "Extension 폴더를 찾을 수 없습니다" = "Extension folder not found";
 "WireGuard 설정 파일을 읽을 수 없습니다" = "Unable to read WireGuard configuration file";
 "설정은 저장했지만 WireGuard 서버를 시작하지 못했습니다" = "Settings saved, but failed to start WireGuard server";
+"서버 목록을 받지 못했습니다" = "Couldn't get the server list";
+"사용할 수 있는 서버가 없습니다" = "No server is available";
 "프록시는 켜졌지만 설정 저장에 실패했습니다 (재시작 후 꺼질 수 있음)" = "Proxy enabled, but failed to save settings (may turn off after restart)";
 "프록시는 꺼졌지만 설정 저장에 실패했습니다 (재시작 후 다시 켜질 수 있음)" = "Proxy disabled, but failed to save settings (may turn back on after restart)";
 "화면 모드" = "Appearance";

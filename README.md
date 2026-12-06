@@ -33,7 +33,9 @@ xattr -dr com.apple.quarantine /Applications/Saetgil.app
 
 ## 서버 설정 (선택)
 
-DNS 오염, SNI 분할, 경고 페이지 우회는 서버 없이 이 Mac 안에서 처리합니다. 서버가 필요한 건 IP가 막혔거나 HTTP 451(한국 접속 제한)을 돌려주는 사이트뿐입니다. 그런 사이트를 쓰려면 설정 › 연결에서 본인의 WireGuard `.conf` 파일을 가져오거나 HTTPS/Tailnet 프록시를 등록하세요.
+DNS 오염, SNI 분할, 경고 페이지 우회는 서버 없이 이 Mac 안에서 처리합니다. 서버가 필요한 건 IP가 막혔거나 HTTP 451(한국 접속 제한)을 돌려주는 사이트뿐입니다. 그런 사이트를 쓰려면 메뉴 막대나 설정 › 연결에서 VPN Gate를 고르거나, 본인의 WireGuard `.conf` 파일을 가져오거나 HTTPS/Tailnet 프록시를 등록하세요.
+
+VPN Gate는 쓰쿠바대 연구용 무료 서버로, 가입이나 별도 설정 파일 없이 쓸 수 있습니다. 일본 대학 서버를 먼저 쓰고 모두 실패하면 일본 개인 회선 서버로 넘어가며, 지금 어느 쪽에 연결됐는지 앱 화면과 메뉴에 표시됩니다. 다만 VPN Gate 서버 운영자는 접속 기록을 남기고, 개인 회선 서버의 운영자는 접속한 사이트 주소를 볼 수 있습니다.
 
 ## 제거
 
@@ -56,7 +58,7 @@ bash /Applications/Saetgil.app/Contents/Resources/uninstall.sh --purge  # 설정
 
 ## 주의
 
-샛길은 VPN이나 익명화 도구가 아닙니다. 기본 우회(DoH, SNI 분할)를 쓸 때는 방문한 사이트에 실제 IP 주소가 그대로 보입니다. 공용 서버도 제공하지 않으니 IP 차단이나 451 우회에 쓸 WireGuard나 프록시 서버는 직접 준비해야 합니다. 관련 법령을 지키는 범위에서 본인 책임으로 사용하세요.
+샛길은 VPN이나 익명화 도구가 아닙니다. 기본 우회(DoH, SNI 분할)를 쓸 때는 방문한 사이트에 실제 IP 주소가 그대로 보입니다. 샛길이 운영하는 서버는 없으니 IP 차단이나 451 우회에는 VPN Gate를 고르거나 본인의 WireGuard·프록시 서버를 쓰세요. VPN Gate 서버 운영자는 접속 기록을 남깁니다. 관련 법령을 지키는 범위에서 본인 책임으로 사용하세요.
 
 ---
 
@@ -108,7 +110,7 @@ ISP 필터는 차단 호스트의 평문 HTTP 응답에 경고 페이지 리다�
 
 #### 6. 외부 서버 (Stage-2)
 
-내장 WireGuard 서버나 HTTP(S) 프록시를 씁니다. WireGuard는 별도 프로세스나 시스템 VPN 없이 데몬 안에서 돌고(boringtun과 smoltcp 사용자 공간 TCP), 위 복구 경로가 고른 연결만 터널로 보내며 나머지는 계속 직통합니다. 앱의 "WireGuard 서버"에서 `.conf`(예: Proton VPN 무료 일본 서버)를 가져오면 `Application Support/Saetgil/wireguard/exit.conf`(`0600`, 디렉터리 `0700`)에 저장하고 `wireguard_exit_enabled`를 켭니다. 둘 다 설정돼 있으면 WireGuard를 먼저 씁니다. 핸드셰이크가 5초 안에 맺어지지 않으면 서버 연결은 바로 실패합니다.
+내장 WireGuard, VPN Gate(OpenVPN TCP), HTTP(S) 프록시 중 하나를 씁니다. WireGuard와 VPN Gate는 별도 프로세스나 시스템 VPN 없이 데몬 안에서 같은 smoltcp 사용자 공간 TCP 펌프로 돌며, 위 복구 경로가 고른 연결만 터널로 보내고 나머지는 계속 직통합니다. 앱의 "WireGuard 서버"에서 `.conf`(예: Proton VPN 무료 일본 서버)를 가져오면 `Application Support/Saetgil/wireguard/exit.conf`(`0600`, 디렉터리 `0700`)에 저장하고 `wireguard_exit_enabled`를 켭니다. VPN Gate를 고르면 `vpngate_exit_enabled`를 켜고, 서버 목록(`/usr/bin/curl`로 받아 `Application Support/Saetgil/vpngate/servers.csv`, `0600`에 6시간 캐시)에서 대학 서버를 먼저, 실패하면 개인 회선 서버를 씁니다. 서버를 거쳐도 451이면 확장이 `exit_blocked`로 다른 서버를 요청합니다(호스트당 10분에 두 번까지). 둘 이상 설정돼 있으면 데몬은 WireGuard, VPN Gate, 프록시 순서로 우선합니다. WireGuard 핸드셰이크가 5초 안에 맺어지지 않으면 서버 연결은 바로 실패합니다.
 
 ### 보안과 상태 처리
 
@@ -154,4 +156,4 @@ codesign --verify --deep --strict "$PWD/target/staging-qa/Saetgil.app"
 
 강제로 정리하려면 LaunchAgent를 내리고(`launchctl bootout gui/$(id -u)/dev.hyeonm9.saetgil.watchdog`, `dev.hyeonm9.saetgil.daemon`) `saetgild ctl quit`으로 데몬을 끄면 됩니다.
 
-설정 › 일반 › 샛길 제거…는 `SMAppService` 로그인 항목을 해제한 다음, 번들의 `uninstall.sh`를 별도 세션으로 실행합니다(확인 창에서 고르면 `--purge`). `bash scripts/uninstall.sh`(앱 번들의 `Contents/Resources/uninstall.sh`와 같음)는 LaunchAgent, 앱(`Saetgil.app`, 남아 있으면 예전 `FreeDNS.app`도), 데몬, 네이티브 메시징 매니페스트(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium), 확장 사본, 런타임 파일, 캐시(`~/Library/Caches/Saetgil`), `UserDefaults`(`dev.hyeonm9.saetgil`)를 지웁니다. `config.json`(외부 프록시 비밀번호 포함)과 로그는 남기고, `--purge`를 주면 함께 지웁니다. `--dry-run`으로 무엇을 지울지 먼저 볼 수 있습니다. 브라우저 확장은 사용자가 직접 지워야 하고, 스크립트만 실행했다면 `SMAppService` 로그인 항목도 직접 정리해야 합니다.
+설정 › 일반 › 샛길 제거…는 `SMAppService` 로그인 항목을 해제한 다음, 번들의 `uninstall.sh`를 별도 세션으로 실행합니다(확인 창에서 고르면 `--purge`). `bash scripts/uninstall.sh`(앱 번들의 `Contents/Resources/uninstall.sh`와 같음)는 LaunchAgent, 앱(`Saetgil.app`, 남아 있으면 예전 `FreeDNS.app`도), 데몬, 네이티브 메시징 매니페스트(Aside, Chrome, Brave, Arc, Edge, Vivaldi, Chromium), 확장 사본, 런타임 파일, `vpngate` 캐시, 캐시(`~/Library/Caches/Saetgil`), `UserDefaults`(`dev.hyeonm9.saetgil`)를 지웁니다. `config.json`(외부 프록시 비밀번호 포함)과 로그는 남기고, `--purge`를 주면 함께 지웁니다. `--dry-run`으로 무엇을 지울지 먼저 볼 수 있습니다. 브라우저 확장은 사용자가 직접 지워야 하고, 스크립트만 실행했다면 `SMAppService` 로그인 항목도 직접 정리해야 합니다.

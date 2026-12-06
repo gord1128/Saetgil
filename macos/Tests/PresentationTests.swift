@@ -25,19 +25,74 @@ func testServerChoice() {
     checkEqual(ServerChoice(config: both), .wireGuard, "WireGuard wins")
     let fixed = ServerChoice.normalized(both)
     checkEqual(fixed?.wireguard_exit_enabled, true, "normalize keeps wg")
+    checkEqual(fixed?.vpngate_exit_enabled, false, "normalize keeps wg over vpngate")
     checkEqual(fixed?.external_proxy_enabled, false, "normalize drops proxy")
     checkEqual(ServerChoice.normalized(AppConfig()) == nil, true, "nothing to fix")
     let proxy = ServerChoice.proxy.applied(to: both)
-    checkEqual([proxy.external_proxy_enabled, proxy.wireguard_exit_enabled], [true, false], "proxy")
+    checkEqual([proxy.external_proxy_enabled, proxy.wireguard_exit_enabled, proxy.vpngate_exit_enabled], [true, false, false], "proxy")
     let off = ServerChoice.off.applied(to: both)
-    checkEqual([off.external_proxy_enabled, off.wireguard_exit_enabled], [false, false], "off")
-    checkEqual(ServerChoice.allCases.map(\.title), ["끔", "WireGuard", "프록시"], "titles")
+    checkEqual([off.external_proxy_enabled, off.wireguard_exit_enabled, off.vpngate_exit_enabled], [false, false, false], "off")
+    checkEqual(ServerChoice.allCases.map(\.title), ["끔", "WireGuard", "VPN Gate", "프록시"], "titles")
     let jp = WireGuardServerLabel(name: "JP-FREE#32", countryCode: "JP")
     let bare = WireGuardServerLabel(name: "vpn.example.com", countryCode: nil)
     checkEqual(ServerChoice.wireGuard.menuTitle(wireGuard: jp), "WireGuard · 일본", "menu title country")
     checkEqual(ServerChoice.wireGuard.menuTitle(wireGuard: bare), "WireGuard · vpn.example.com", "menu title name")
     checkEqual(ServerChoice.wireGuard.menuTitle(wireGuard: nil), "WireGuard", "menu title no config")
     checkEqual(ServerChoice.proxy.menuTitle(wireGuard: jp), "프록시", "menu title proxy")
+}
+
+func vpnGateChoiceTurnsOffOtherServers() {
+    var both = AppConfig()
+    both.wireguard_exit_enabled = true
+    both.external_proxy_enabled = true
+    let vg = ServerChoice.vpnGate.applied(to: both)
+    checkEqual([vg.vpngate_exit_enabled, vg.wireguard_exit_enabled, vg.external_proxy_enabled],
+               [true, false, false], "vpnGate turns off wg and proxy")
+    checkEqual(ServerChoice(config: vg), .vpnGate, "config reads back as vpnGate")
+}
+
+func normalizedKeepsWireGuardOverVpnGate() {
+    var both = AppConfig()
+    both.wireguard_exit_enabled = true
+    both.vpngate_exit_enabled = true
+    let fixed = ServerChoice.normalized(both)
+    checkEqual(fixed?.wireguard_exit_enabled, true, "wg wins over vpngate")
+    checkEqual(fixed?.vpngate_exit_enabled, false, "vpngate cleared when wg set")
+    checkEqual(fixed?.external_proxy_enabled, false, "proxy stays false")
+
+    var allThree = AppConfig()
+    allThree.wireguard_exit_enabled = true
+    allThree.vpngate_exit_enabled = true
+    allThree.external_proxy_enabled = true
+    let fixedThree = ServerChoice.normalized(allThree)
+    checkEqual([fixedThree?.wireguard_exit_enabled, fixedThree?.vpngate_exit_enabled, fixedThree?.external_proxy_enabled],
+               [true, false, false], "all three keeps only wg")
+
+    var vgAndProxy = AppConfig()
+    vgAndProxy.vpngate_exit_enabled = true
+    vgAndProxy.external_proxy_enabled = true
+    checkEqual(ServerChoice(config: vgAndProxy), .vpnGate, "vpngate wins over proxy")
+    let fixedVgProxy = ServerChoice.normalized(vgAndProxy)
+    checkEqual([fixedVgProxy?.wireguard_exit_enabled, fixedVgProxy?.vpngate_exit_enabled, fixedVgProxy?.external_proxy_enabled],
+               [false, true, false], "normalize keeps vpngate over proxy")
+
+    var onlyVg = AppConfig()
+    onlyVg.vpngate_exit_enabled = true
+    checkEqual(ServerChoice.normalized(onlyVg) == nil, true, "single vpngate flag needs no normalization")
+}
+
+func menuTitleShowsUniversityOrHomeLine() {
+    checkEqual(ServerChoice.vpnGate.menuTitle(wireGuard: nil, vpnGate: VpnGateLabel(academic: true)),
+               "VPN Gate · 일본 (대학)", "academic menu title")
+    checkEqual(ServerChoice.vpnGate.menuTitle(wireGuard: nil, vpnGate: VpnGateLabel(academic: false)),
+               "VPN Gate · 일본 (개인 회선)", "home line menu title")
+    checkEqual(ServerChoice.vpnGate.menuTitle(wireGuard: nil, vpnGate: nil),
+               "VPN Gate", "non-up menu title")
+    checkEqual(VpnGateLabel(state: "up", academic: true), VpnGateLabel(academic: true), "label when up academic")
+    checkEqual(VpnGateLabel(state: "up", academic: false), VpnGateLabel(academic: false), "label when up home line")
+    checkEqual(VpnGateLabel(state: "off", academic: false) == nil, true, "no label when off")
+    checkEqual(VpnGateLabel(state: "connecting", academic: false) == nil, true, "no label when connecting")
+    checkEqual(VpnGateLabel(state: "error", academic: false) == nil, true, "no label when error")
 }
 
 func testWireGuardServerLabel() {
@@ -88,6 +143,42 @@ func testServerCardText() {
                "proxy error")
     checkEqual(ServerCardText(choice: .off, wireGuard: jp, hasWireGuardConfig: true, wireGuardError: "", proxyURL: ""),
                ServerCardText(title: "서버 끔", subtitle: "IP 차단 사이트는 열리지 않음", isWarning: false), "off")
+    checkEqual(ServerCardText(choice: .vpnGate, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "",
+                              vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true, vpnGateError: ""),
+               ServerCardText(title: "VPN Gate", subtitle: "일본 (대학)", isWarning: false), "vpngate up academic")
+    checkEqual(ServerCardText(choice: .vpnGate, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "",
+                              vpnGateState: "up", vpnGateServer: "public-vpn-102", vpnGateAcademic: false, vpnGateError: ""),
+               ServerCardText(title: "VPN Gate", subtitle: "일본 (개인 회선)", isWarning: false), "vpngate up home line")
+    checkEqual(ServerCardText(choice: .vpnGate, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "",
+                              vpnGateState: "connecting", vpnGateServer: "", vpnGateAcademic: false, vpnGateError: ""),
+               ServerCardText(title: "VPN Gate", subtitle: "연결 중…", isWarning: false), "vpngate connecting")
+    checkEqual(ServerCardText(choice: .vpnGate, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "",
+                              vpnGateState: "off", vpnGateServer: "", vpnGateAcademic: false, vpnGateError: ""),
+               ServerCardText(title: "VPN Gate", subtitle: "연결 안 됨", isWarning: true), "vpngate off")
+    checkEqual(ServerCardText(choice: .vpnGate, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "",
+                              vpnGateState: "error", vpnGateServer: "", vpnGateAcademic: false, vpnGateError: ""),
+               ServerCardText(title: "VPN Gate", subtitle: "오류", isWarning: true), "vpngate error state without message")
+    checkEqual(ServerCardText(choice: .vpnGate, wireGuard: nil, hasWireGuardConfig: false, wireGuardError: "", proxyURL: "",
+                              vpnGateState: "error", vpnGateServer: "", vpnGateAcademic: false, vpnGateError: "서버 목록을 받지 못했습니다"),
+               ServerCardText(title: "VPN Gate", subtitle: "서버 목록을 받지 못했습니다", isWarning: true), "vpngate error text wins")
+}
+
+func testVpnGateModelDecoding() {
+    let emptyCfg = try! JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+    checkEqual(emptyCfg.vpngate_exit_enabled, false, "default vpngate_exit_enabled")
+    let enabledCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(#"{"vpngate_exit_enabled":true}"#.utf8))
+    checkEqual(enabledCfg.vpngate_exit_enabled, true, "decodes vpngate_exit_enabled")
+
+    let emptyMetrics = try! JSONDecoder().decode(MetricsSnapshot.self, from: Data("{}".utf8))
+    checkEqual([emptyMetrics.vpngate_state, emptyMetrics.vpngate_server, emptyMetrics.vpngate_error],
+               ["off", "", ""], "default vpngate metrics strings")
+    checkEqual(emptyMetrics.vpngate_academic, false, "default vpngate_academic")
+
+    let json = #"{"vpngate_state":"up","vpngate_server":"public-vpn-65","vpngate_academic":true,"vpngate_error":"no VPN Gate server available"}"#
+    let decoded = try! JSONDecoder().decode(MetricsSnapshot.self, from: Data(json.utf8))
+    checkEqual([decoded.vpngate_state, decoded.vpngate_server, decoded.vpngate_error],
+               ["up", "public-vpn-65", "no VPN Gate server available"], "decodes vpngate metrics strings")
+    checkEqual(decoded.vpngate_academic, true, "decodes vpngate_academic")
 }
 
 func testAppRoute() {

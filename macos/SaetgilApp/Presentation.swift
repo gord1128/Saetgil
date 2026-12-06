@@ -75,11 +75,14 @@ struct StatusLines: Equatable {
 enum ServerChoice: String, CaseIterable, Equatable {
     case off
     case wireGuard
+    case vpnGate
     case proxy
 
     init(config: AppConfig) {
         if config.wireguard_exit_enabled {
             self = .wireGuard
+        } else if config.vpngate_exit_enabled {
+            self = .vpnGate
         } else if config.external_proxy_enabled {
             self = .proxy
         } else {
@@ -87,20 +90,12 @@ enum ServerChoice: String, CaseIterable, Equatable {
         }
     }
 
-    /// Expresses the choice through the config flags, turning off the other server kind.
+    /// Expresses the choice through the config flags, turning off the other server kinds.
     func applied(to config: AppConfig) -> AppConfig {
         var config = config
-        switch self {
-        case .off:
-            config.external_proxy_enabled = false
-            config.wireguard_exit_enabled = false
-        case .wireGuard:
-            config.external_proxy_enabled = false
-            config.wireguard_exit_enabled = true
-        case .proxy:
-            config.external_proxy_enabled = true
-            config.wireguard_exit_enabled = false
-        }
+        config.wireguard_exit_enabled = (self == .wireGuard)
+        config.vpngate_exit_enabled = (self == .vpnGate)
+        config.external_proxy_enabled = (self == .proxy)
         return config
     }
 
@@ -108,23 +103,57 @@ enum ServerChoice: String, CaseIterable, Equatable {
         switch self {
         case .off: return String(localized: "끔")
         case .wireGuard: return "WireGuard"
+        case .vpnGate: return "VPN Gate"
         case .proxy: return String(localized: "프록시")
         }
     }
 
     /// Server menu item title (menu bar and main window): WireGuard names the imported server's
-    /// country, or the server itself when the country is unknown.
-    func menuTitle(wireGuard: WireGuardServerLabel?) -> String {
-        guard self == .wireGuard, let wireGuard else { return title }
-        return "WireGuard · \(wireGuard.countryName ?? wireGuard.name)"
+    /// country, and VPN Gate shows university vs. home line while connected.
+    func menuTitle(wireGuard: WireGuardServerLabel?, vpnGate: VpnGateLabel? = nil) -> String {
+        switch self {
+        case .wireGuard:
+            guard let wireGuard else { return title }
+            return "WireGuard · \(wireGuard.countryName ?? wireGuard.name)"
+        case .vpnGate:
+            guard let vpnGate else { return title }
+            return "VPN Gate · \(vpnGate.locationLabel)"
+        case .off, .proxy:
+            return title
+        }
     }
 
-    /// WireGuard wins when both flags are set; returns nil when there is nothing to fix.
+    /// Priority is WireGuard > VPN Gate > Proxy; returns nil when at most one flag is set.
     static func normalized(_ config: AppConfig) -> AppConfig? {
-        guard config.external_proxy_enabled && config.wireguard_exit_enabled else { return nil }
-        var config = config
-        config.external_proxy_enabled = false
-        return config
+        let enabledCount = [
+            config.wireguard_exit_enabled,
+            config.vpngate_exit_enabled,
+            config.external_proxy_enabled,
+        ].filter { $0 }.count
+        guard enabledCount > 1 else { return nil }
+        return ServerChoice(config: config).applied(to: config)
+    }
+}
+
+// MARK: - VPN Gate label
+
+struct VpnGateLabel: Equatable {
+    let academic: Bool
+
+    init(academic: Bool) {
+        self.academic = academic
+    }
+
+    /// Only yields a label when state == "up" so non-up states don't display a default "home line" tag.
+    init?(state: String, academic: Bool) {
+        guard state == "up" else { return nil }
+        self.academic = academic
+    }
+
+    var locationLabel: String {
+        academic
+            ? String(localized: "일본 (대학)")
+            : String(localized: "일본 (개인 회선)")
     }
 }
 
@@ -238,7 +267,8 @@ struct ServerCardText: Equatable {
     }
 
     init(choice: ServerChoice, wireGuard: WireGuardServerLabel?, hasWireGuardConfig: Bool,
-         wireGuardState: String = "off", wireGuardError: String, proxyURL: String, proxyError: String? = nil) {
+         wireGuardState: String = "off", wireGuardError: String, proxyURL: String, proxyError: String? = nil,
+         vpnGateState: String = "off", vpnGateServer: String = "", vpnGateAcademic: Bool = false, vpnGateError: String = "") {
         switch choice {
         case .wireGuard:
             if let wireGuard {
@@ -269,6 +299,27 @@ struct ServerCardText: Equatable {
                 title = "WireGuard"
                 subtitle = String(localized: "구성 파일 필요")
                 isWarning = true
+            }
+        case .vpnGate:
+            title = "VPN Gate"
+            if !vpnGateError.isEmpty {
+                subtitle = vpnGateError
+                isWarning = true
+            } else {
+                switch vpnGateState {
+                case "up":
+                    subtitle = VpnGateLabel(academic: vpnGateAcademic).locationLabel
+                    isWarning = false
+                case "connecting":
+                    subtitle = String(localized: "연결 중…")
+                    isWarning = false
+                case "error":
+                    subtitle = String(localized: "오류")
+                    isWarning = true
+                default:
+                    subtitle = String(localized: "연결 안 됨")
+                    isWarning = true
+                }
             }
         case .proxy:
             let host = URL(string: proxyURL)?.host ?? proxyURL

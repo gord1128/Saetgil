@@ -29,10 +29,15 @@ struct MainScreen: View {
                 wireGuardState: client.metrics.wg_exit_state,
                 wireGuardError: client.localizedWireGuardError,
                 proxyURL: client.config.external_proxy_url,
-                proxyError: client.proxyTestSucceeded == false ? client.proxyTestResult : nil
+                proxyError: client.proxyTestSucceeded == false ? client.proxyTestResult : nil,
+                vpnGateState: client.metrics.vpngate_state,
+                vpnGateServer: client.metrics.vpngate_server,
+                vpnGateAcademic: client.metrics.vpngate_academic,
+                vpnGateError: client.localizedVpnGateError
             ),
             serverChoice: choice,
             wireGuardServer: client.wireGuardServer,
+            vpnGateServer: client.vpnGateLabel,
             extensionStatus: client.extensionStatus
         )
     }
@@ -88,7 +93,11 @@ struct SettingsScreen: View {
             recoveryLogEnabled: client.config.recovery_log_enabled,
             recoveryLogFeedback: recoveryLogFeedback,
             recoveryLogFeedbackIsError: recoveryLogFeedbackIsError,
-            diagnosticsFeedback: diagnosticsFeedback
+            diagnosticsFeedback: diagnosticsFeedback,
+            vpnGateState: client.metrics.vpngate_state,
+            vpnGateServer: client.metrics.vpngate_server,
+            vpnGateAcademic: client.metrics.vpngate_academic,
+            vpnGateError: client.localizedVpnGateError
         )
     }
 

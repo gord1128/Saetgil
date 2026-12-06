@@ -11,6 +11,7 @@ struct AppConfig: Codable, Equatable {
     var extra_split_suffixes: [String] = []
     var onboarding_done: Bool = false
     var wireguard_exit_enabled: Bool = false
+    var vpngate_exit_enabled: Bool = false
     var recovery_log_enabled: Bool = true
 
     init() {}
@@ -27,6 +28,7 @@ struct AppConfig: Codable, Equatable {
         extra_split_suffixes = try c.decodeIfPresent([String].self, forKey: .extra_split_suffixes) ?? []
         onboarding_done = try c.decodeIfPresent(Bool.self, forKey: .onboarding_done) ?? false
         wireguard_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .wireguard_exit_enabled) ?? false
+        vpngate_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .vpngate_exit_enabled) ?? false
         recovery_log_enabled = try c.decodeIfPresent(Bool.self, forKey: .recovery_log_enabled) ?? true
     }
 }
@@ -54,6 +56,10 @@ struct MetricsSnapshot: Codable, Equatable {
     var wg_exit_state: String = "off"
     var wg_last_handshake_secs_ago: UInt64? = nil
     var wg_exit_error: String = ""
+    var vpngate_state: String = "off"
+    var vpngate_server: String = ""
+    var vpngate_academic: Bool = false
+    var vpngate_error: String = ""
 
     init() {}
 
@@ -81,5 +87,9 @@ struct MetricsSnapshot: Codable, Equatable {
         wg_exit_state = try c.decodeIfPresent(String.self, forKey: .wg_exit_state) ?? "off"
         wg_last_handshake_secs_ago = try c.decodeIfPresent(UInt64.self, forKey: .wg_last_handshake_secs_ago)
         wg_exit_error = try c.decodeIfPresent(String.self, forKey: .wg_exit_error) ?? ""
+        vpngate_state = try c.decodeIfPresent(String.self, forKey: .vpngate_state) ?? "off"
+        vpngate_server = try c.decodeIfPresent(String.self, forKey: .vpngate_server) ?? ""
+        vpngate_academic = try c.decodeIfPresent(Bool.self, forKey: .vpngate_academic) ?? false
+        vpngate_error = try c.decodeIfPresent(String.self, forKey: .vpngate_error) ?? ""
     }
 }

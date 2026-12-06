@@ -196,7 +196,7 @@ done
 
 # 7. Remove the extension copy, runtime state, caches, and UserDefaults; config and logs survive unless --purge.
 echo "Removing extension copy, runtime state, and caches..."
-run rm -rf "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run" "$CACHE_DIR"
+run rm -rf "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run" "$SUPPORT_DIR/vpngate" "$CACHE_DIR"
 for staging in "$SUPPORT_DIR"/.Extension-staging-*; do
   run rm -rf "$staging"
 done

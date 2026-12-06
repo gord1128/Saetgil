@@ -117,11 +117,12 @@ for base in "${NM_BASES[@]}"; do
   echo manifest > "$base/NativeMessagingHosts/dev.hyeonm9.saetgil.json"
   echo legacy_manifest > "$base/NativeMessagingHosts/dev.hyeonm9.freedns.json"
 done
-mkdir -p "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run" "$SUPPORT_DIR/.Extension-staging-123" \
+mkdir -p "$SUPPORT_DIR/Extension" "$SUPPORT_DIR/run" "$SUPPORT_DIR/vpngate" "$SUPPORT_DIR/.Extension-staging-123" \
   "$TEST_HOME/Library/Logs/Saetgil" "$TEST_HOME/Library/Logs/FreeDNS" \
   "$TEST_HOME/Library/Caches/Saetgil/Updates"
 ln -s "Saetgil" "$LEGACY_SUPPORT_DIR"
 echo '{"password":"secret"}' > "$SUPPORT_DIR/config.json"
+echo 'csv' > "$SUPPORT_DIR/vpngate/servers.csv"
 echo log > "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
 echo oldlog > "$TEST_HOME/Library/Logs/FreeDNS/freednsd.log"
 echo updatelog > "$TEST_HOME/Library/Caches/Saetgil/Updates/install-1.0.0.log"
@@ -159,6 +160,7 @@ done
 assert_file "$SUPPORT_DIR/config.json"
 assert_file "$SUPPORT_DIR/Extension"
 assert_file "$SUPPORT_DIR/run"
+assert_file "$SUPPORT_DIR/vpngate/servers.csv"
 assert_file "$SUPPORT_DIR/.Extension-staging-123"
 [[ -L "$LEGACY_SUPPORT_DIR" ]] || fail "--dry-run removed FreeDNS symlink"
 assert_file "$TEST_HOME/Library/Logs/Saetgil/saetgild.log"
@@ -185,6 +187,7 @@ done
 [[ "$(count_nm_manifests)" == "0" ]] || fail "default run left native-messaging manifests"
 assert_no_file "$SUPPORT_DIR/Extension"
 assert_no_file "$SUPPORT_DIR/run"
+assert_no_file "$SUPPORT_DIR/vpngate"
 assert_no_file "$SUPPORT_DIR/.Extension-staging-123"
 assert_no_file "$TEST_HOME/Library/Caches/Saetgil"
 assert_no_file "$LEGACY_SUPPORT_DIR"

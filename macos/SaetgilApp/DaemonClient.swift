@@ -89,6 +89,7 @@ final class DaemonClient: ObservableObject {
 
     private static let daemonLabel = "dev.hyeonm9.saetgil.daemon"
     private static let watchdogLabel = "dev.hyeonm9.saetgil.watchdog"
+    private static let vpnGateNoticeShownKey = "vpngateNoticeShown"
     private static let visiblePollInterval: TimeInterval = 2
     private static let hiddenPollInterval: TimeInterval = 15
 
@@ -221,6 +222,15 @@ final class DaemonClient: ObservableObject {
         return raw.isEmpty ? "" : Self.localizeDaemonError(raw)
     }
 
+    var vpnGateLabel: VpnGateLabel? {
+        VpnGateLabel(state: metrics.vpngate_state, academic: metrics.vpngate_academic)
+    }
+
+    var localizedVpnGateError: String {
+        let raw = metrics.vpngate_error.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? "" : Self.localizeDaemonError(raw)
+    }
+
     static func localizeDaemonError(_ raw: String) -> String {
         let msg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if msg.isEmpty {
@@ -293,6 +303,12 @@ final class DaemonClient: ObservableObject {
         }
         if msg.contains("settings saved, but failed to start WireGuard exit") {
             return String(localized: "설정은 저장했지만 WireGuard 서버를 시작하지 못했습니다")
+        }
+        if msg.contains("VPN Gate server list unavailable") {
+            return String(localized: "서버 목록을 받지 못했습니다")
+        }
+        if msg.contains("no VPN Gate server available") {
+            return String(localized: "사용할 수 있는 서버가 없습니다")
         }
         if msg.contains("proxy enabled, but failed to save settings") {
             return String(localized: "프록시는 켜졌지만 설정 저장에 실패했습니다 (재시작 후 꺼질 수 있음)")
@@ -463,7 +479,29 @@ final class DaemonClient: ObservableObject {
             importWireGuardExitConfig(presentedFrom: settingsWindow)
             return
         }
+        if choice == .vpnGate && ServerChoice(config: config) != .vpnGate && !confirmVpnGateFirstUse() {
+            objectWillChange.send()
+            return
+        }
         saveConfig(choice.applied(to: config))
+    }
+
+    private func confirmVpnGateFirstUse() -> Bool {
+        if UserDefaults.standard.bool(forKey: Self.vpnGateNoticeShownKey) {
+            return true
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = String(localized: "VPN Gate를 쓸까요?")
+        alert.informativeText = String(localized: "쓰쿠바대 연구용 무료 서버를 씁니다. 서버 운영자는 접속 기록을 남기고, 개인 회선 서버의 운영자는 접속한 사이트 주소를 볼 수 있습니다.")
+        alert.addButton(withTitle: String(localized: "사용"))
+        alert.addButton(withTitle: String(localized: "취소"))
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            return false
+        }
+        UserDefaults.standard.set(true, forKey: Self.vpnGateNoticeShownKey)
+        return true
     }
 
     func toggle(_ on: Bool) {
@@ -1255,6 +1293,8 @@ final class DaemonClient: ObservableObject {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         // Daemon errors may name files under the home folder; the user name stays out.
         let wgError = m.wg_exit_error.isEmpty ? "-" : m.wg_exit_error.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        let vgError = m.vpngate_error.isEmpty ? "-" : m.vpngate_error.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        let vgTier = m.vpngate_state == "up" ? (m.vpngate_academic ? "university" : "home line") : "-"
         let session: String = "session (ok/fail): connections \(m.proxy_total_conns)"
             + ", doh \(m.doh_recover_ok)/\(m.doh_recover_fail)"
             + ", local split \(m.local_split_ok)/\(m.local_split_fail)"
@@ -1269,6 +1309,7 @@ final class DaemonClient: ObservableObject {
             "extension: \(ext), build \(m.ext_version ?? "-"), bundled \(bundledExtensionVersion ?? "-")",
             "server: \(ServerChoice(config: config).rawValue)",
             "wireguard: \(m.wg_exit_state), handshake \(handshake), error \(wgError)",
+            "vpngate: \(m.vpngate_state), tier \(vgTier), error \(vgError)",
             "settings: auto recover \(onOff(config.auto_recover)), recovery log \(onOff(config.recovery_log_enabled)), open at login \(onOff(launchAtLogin))",
             session,
             "update: \(update)",
