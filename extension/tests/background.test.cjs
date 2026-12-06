@@ -567,8 +567,13 @@ test('repeated 451 failures trigger host cooldown and stop re-registering', asyn
   ext.fireNative({ id: reg1.id, ok: true, enabled: true });
   await p1;
 
-  // Second 451 on same tab+url -> unregister + 5-min cooldown.
+  // Second 451 on same tab+url: the daemon has no other server -> unregister + 5-min cooldown.
   const p2 = ext.trigger451(1, 'https://blocked451.example/page');
+  await new Promise(setImmediate);
+  const blocked = ext.sentPayloads[ext.sentPayloads.length - 1];
+  assert.equal(blocked.cmd, 'exit_blocked');
+  assert.equal(blocked.host, 'blocked451.example');
+  ext.fireNative({ id: blocked.id, ok: true, enabled: true, rotated: false });
   await new Promise(setImmediate);
   const unreg = ext.sentPayloads[ext.sentPayloads.length - 1];
   assert.equal(unreg.cmd, 'unregister_451');
@@ -578,6 +583,49 @@ test('repeated 451 failures trigger host cooldown and stop re-registering', asyn
   const before = ext.messages.length;
   await ext.trigger451(2, 'https://blocked451.example/page');
   assert.equal(ext.messages.length, before);
+});
+
+test('second 451 asks the daemon to switch servers before giving up', async () => {
+  const ext = boot({
+    statusToken: 'test-token',
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'register_451') return { ok: true };
+      if (m.cmd === 'exit_blocked') return { ok: true, rotated: true };
+      return undefined;
+    },
+  });
+  await ext.sync();
+  await ext.trigger451(1, 'https://blocked451.example/page');
+  assert.equal(ext.reloadCount(), 1);
+
+  await ext.trigger451(1, 'https://blocked451.example/page');
+  assert.equal(ext.sentPayloads[ext.sentPayloads.length - 1].cmd, 'exit_blocked');
+  assert.equal(ext.reloadCount(), 2, 'reloads through the new server');
+  assert.ok(!ext.messages.includes('unregister_451'));
+});
+
+test('server switches are capped at two per host', async () => {
+  const ext = boot({
+    statusToken: 'test-token',
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'exit_blocked') return { ok: true, rotated: true };
+      if (m.cmd === 'register_451' || m.cmd === 'unregister_451') return { ok: true };
+      return undefined;
+    },
+  });
+  await ext.sync();
+  for (let i = 0; i < 4; i++) await ext.trigger451(1, 'https://blocked451.example/page');
+  const count = (cmd) => ext.messages.filter((m) => m === cmd).length;
+  assert.equal(count('register_451'), 1);
+  assert.equal(count('exit_blocked'), 2);
+  assert.equal(count('unregister_451'), 1);
+  assert.equal(ext.reloadCount(), 3);
+
+  const before = ext.messages.length;
+  await ext.trigger451(2, 'https://blocked451.example/other');
+  assert.equal(ext.messages.length, before, 'the host is cooling down');
 });
 
 test('xmlhttprequest 451 registers host without reloading tab', async () => {
@@ -1029,7 +1077,10 @@ test('a same-site redirect to an "unavailable in your region" page goes through 
   const ext = boot({
     statusToken: 'test-token',
     respond: () => on(60501),
-    nmReply: (m) => (m.cmd === 'register_451' || m.cmd === 'unregister_451' ? { ok: true } : undefined),
+    nmReply: (m) => {
+      if (m.cmd === 'exit_blocked') return { ok: true, rotated: false };
+      return m.cmd === 'register_451' || m.cmd === 'unregister_451' ? { ok: true } : undefined;
+    },
   });
   await ext.sync();
   const from = 'https://www.peacocktv.com/';

@@ -28,12 +28,20 @@ let nmReconnectAttempt = 0;
 let proxyErrorDebounce = null;
 let nextNmReqId = 1;
 const nmWaiters = new Map();
+const NM_TIMEOUT_MS = 3000;
+// The daemon waits up to 15 s for the next VPN Gate server and the native host up to 20 s;
+// waiting a little longer lets the host's own timeout answer first.
+const EXIT_BLOCKED_TIMEOUT_MS = 21000;
 
 const pending451 = new Map();
 const retriedKeys = new Set();
 const failed451Cooldown = new Map();
 const FAIL_451_COOLDOWN_MS = 5 * 60 * 1000;
 const EXIT_UNAVAILABLE_451_COOLDOWN_MS = 60 * 1000;
+// Server switches allowed per host before a repeated 451 gives up.
+const SERVER_SWITCHES_PER_HOST = 2;
+const SERVER_SWITCH_WINDOW_MS = 10 * 60 * 1000;
+const serverSwitches = new Map();
 // Hosts that answered 451 and whose external-exit registration was refused.
 const geoBlocked451 = new Map();
 const GEO_451_TTL_MS = 10 * 60 * 1000;
@@ -445,7 +453,7 @@ function ensureNmPort() {
   }
 }
 
-function sendNmRequest(payload) {
+function sendNmRequest(payload, timeoutMs = NM_TIMEOUT_MS) {
   return new Promise((resolve) => {
     const port = ensureNmPort();
     if (!port) {
@@ -456,7 +464,7 @@ function sendNmRequest(payload) {
     const timer = setTimeout(() => {
       nmWaiters.delete(id);
       resolve({ ok: false, error: "nm timeout" });
-    }, 3000);
+    }, timeoutMs);
 
     function wrappedResolve(msg) {
       clearTimeout(timer);
@@ -674,12 +682,34 @@ chrome.webRequest.onHeadersReceived.addListener(
   REQUEST_FILTER
 );
 
-// Routes a geo-blocked host through the exit once and lets `resume` load the page again; a
-// second block after that gives up (cooldown + unregister), so a site that also blocks the
-// server's country cannot loop.
+// Takes one of the host's server switches, if it has one left in the window.
+function takeServerSwitch(host) {
+  const h = normalizeHost(host);
+  const now = Date.now();
+  const recent = (serverSwitches.get(h) || []).filter((at) => now - at < SERVER_SWITCH_WINDOW_MS);
+  const allowed = recent.length < SERVER_SWITCHES_PER_HOST;
+  if (allowed) recent.push(now);
+  serverSwitches.set(h, recent);
+  return allowed;
+}
+
+// Routes a geo-blocked host through the exit and lets `resume` load the page again. A block
+// after that first asks the daemon for another VPN Gate server (twice per host at most), then
+// gives up (cooldown + unregister), so a site that also blocks the server's country cannot
+// loop.
 async function retryViaExit(entry, resume) {
   const key = `${entry.tabId}|${entry.url}`;
   if (retriedKeys.has(key)) {
+    if (takeServerSwitch(entry.host)) {
+      const reply = await sendNmRequest(
+        { cmd: "exit_blocked", host: entry.host },
+        EXIT_BLOCKED_TIMEOUT_MS
+      );
+      if (reply && reply.ok && reply.rotated) {
+        if (entry.type === "main_frame") resume();
+        return;
+      }
+    }
     retriedKeys.delete(key);
     failed451Cooldown.set(normalizeHost(entry.host), Date.now() + FAIL_451_COOLDOWN_MS);
     await sendNmRequest({ cmd: "unregister_451", host: entry.host });
