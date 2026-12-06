@@ -860,7 +860,12 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         }
     }
 
-    ctrl.lock().await.disable();
+    {
+        let mut guard = ctrl.lock().await;
+        guard.disable();
+        // Close the server's TCP connection and stop a list download now, not at exit.
+        guard.proxy_config.vpngate.sync(false);
+    }
     session451.clear_all();
     status_task.abort();
     ui_task.abort();

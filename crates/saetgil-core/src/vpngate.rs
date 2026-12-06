@@ -44,8 +44,8 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MONITOR_EVERY: Duration = Duration::from_secs(1);
 /// A session that lasted this long was a good server; losing it is not the server's fault.
 const STABLE_SESSION: Duration = Duration::from_secs(10 * 60);
-/// At most one server switch per this long; later requests share the switch in progress.
-const ROTATE_EVERY: Duration = Duration::from_secs(30);
+/// Switch requests arriving this soon after a switch settled were sent before it and share it.
+const JOIN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VpnGateServer {
@@ -121,6 +121,11 @@ fn decode_server(host_name: &str, score: u64, config_b64: &str) -> Option<VpnGat
     let IpAddr::V4(ip) = config.remote.ip() else {
         return None;
     };
+    // Anyone can list a server: never let an entry aim the daemon at this Mac, the LAN or
+    // the tailnet.
+    if crate::guard::is_disallowed_public_dest_ip(IpAddr::V4(ip)) || config.remote.port() == 0 {
+        return None;
+    }
     Some(VpnGateServer {
         host_name: host_name.to_string(),
         ip,
@@ -320,7 +325,11 @@ fn write_cache(path: &Path, text: &str) -> std::io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&tmp)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|mut file| {
+            // `mode` only applies to a new file; a leftover one keeps its own.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(text.as_bytes())
+        })
         .and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -329,26 +338,27 @@ fn write_cache(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Downloads the list with the system `curl`: www.vpngate.net only offers TLS 1.2 CBC
-/// suites, which rustls does not implement, and macOS curl does. `http://` is for tests.
+/// suites, which rustls does not implement, and macOS curl does. `-q` keeps `~/.curlrc` out;
+/// curl is killed if the download is cancelled. Tests also allow `http://`.
 async fn fetch_list(url: &str) -> Result<String, String> {
-    let mut command = std::process::Command::new("/usr/bin/curl");
-    command
+    let protocols = if cfg!(test) { "=https,http" } else { "=https" };
+    let output = tokio::process::Command::new("/usr/bin/curl")
+        .args(["-q", "--silent", "--show-error", "--fail", "--globoff"])
         .args([
-            "--silent",
-            "--show-error",
-            "--fail",
             "--proto",
-            "=https,http",
+            protocols,
+            "--connect-timeout",
+            "10",
+            "--max-time",
         ])
-        .args(["--connect-timeout", "10", "--max-time"])
         .arg(LIST_TIMEOUT.as_secs().to_string())
         .arg("--max-filesize")
         .arg(LIST_MAX_BYTES.to_string())
         .args(["--header", "Accept-Encoding: identity", "--", url])
-        .stdin(std::process::Stdio::null());
-    let output = tokio::task::spawn_blocking(move || command.output())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
         .await
-        .map_err(|e| format!("curl: {e}"))?
         .map_err(|e| format!("curl: {e}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -393,8 +403,11 @@ impl VpnGateStatus {
 }
 
 enum Command {
-    /// The site still refused the current server; `rotate` already dropped it.
-    Rotate(FailureKind),
+    /// A site still refused server `ip`; `rotate` already dropped it.
+    Rotate {
+        ip: Ipv4Addr,
+        kind: FailureKind,
+    },
     NetworkChanged,
 }
 
@@ -403,25 +416,46 @@ struct Manager {
     commands: mpsc::UnboundedSender<Command>,
 }
 
+/// A server switch `rotate` started: the up count it waits to pass, and when it settled.
+#[derive(Clone, Copy)]
+struct Switch {
+    ups: u64,
+    settled_at: Option<Instant>,
+}
+
 struct SlotState {
     /// Bumped on every start and stop; a manager only commits under its own generation.
     generation: u64,
     manager: Option<Manager>,
     running: Option<(TunnelExit, VpnGateServer)>,
     status: VpnGateStatus,
-    /// When the last switch started, and the up count it waits to pass.
-    last_rotation: Option<(Instant, u64)>,
+    /// Servers that came up so far.
+    ups: u64,
+    switch: Option<Switch>,
+}
+
+impl SlotState {
+    /// The switch in progress, if any, has an outcome now (a server or an error).
+    fn settle_switch(&mut self) {
+        if let Some(switch) = self.switch.as_mut() {
+            switch.settled_at.get_or_insert_with(Instant::now);
+        }
+    }
 }
 
 struct Shared {
     state: Mutex<SlotState>,
-    /// Counts servers that came up, so a switch can wait for the next one.
-    ups: watch::Sender<u64>,
+    /// `(ups, state)` after every change, for [`VpnGateSlot::wait_until_up_after`].
+    progress: watch::Sender<(u64, &'static str)>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, SlotState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, st: &SlotState) {
+        self.progress.send_replace((st.ups, st.status.state));
     }
 
     /// Runs `f` only if the slot still belongs to `generation`.
@@ -431,6 +465,7 @@ impl Shared {
             return false;
         }
         f(&mut st);
+        self.publish(&st);
         true
     }
 }
@@ -464,9 +499,10 @@ impl VpnGateSlot {
                     manager: None,
                     running: None,
                     status: VpnGateStatus::with_state("off"),
-                    last_rotation: None,
+                    ups: 0,
+                    switch: None,
                 }),
-                ups: watch::channel(0).0,
+                progress: watch::channel((0, "off")).0,
             }),
         }
     }
@@ -479,7 +515,7 @@ impl VpnGateSlot {
             return;
         }
         st.generation += 1;
-        st.last_rotation = None;
+        st.switch = None;
         if let Some((tunnel, _)) = st.running.take() {
             tunnel.shutdown();
         }
@@ -488,9 +524,11 @@ impl VpnGateSlot {
         }
         if !enabled {
             st.status = VpnGateStatus::with_state("off");
+            self.shared.publish(&st);
             return;
         }
         st.status = VpnGateStatus::with_state("connecting");
+        self.shared.publish(&st);
         let (commands, rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(manage(
             self.shared.clone(),
@@ -528,36 +566,45 @@ impl VpnGateSlot {
     }
 
     /// Drops the current server because a site still refused it, and starts connecting to
-    /// the next. Returns the count [`Self::wait_until_up_after`] waits past, or `None` when
-    /// no VPN Gate server is in use. Within 30 s of a switch, requests share that switch.
+    /// the next. Returns the up count [`Self::wait_until_up_after`] waits past, or `None`
+    /// when no VPN Gate server is in use. Requests made while a switch is under way, or
+    /// within a few seconds after it settled (sent before it), share that switch.
     pub fn rotate(&self, kind: FailureKind) -> Option<u64> {
         let mut st = self.shared.lock();
-        let now = Instant::now();
-        if let Some((at, ups)) = st.last_rotation {
-            if now.duration_since(at) < ROTATE_EVERY {
-                return Some(ups);
+        if let Some(switch) = st.switch {
+            if switch.settled_at.is_none_or(|at| at.elapsed() < JOIN_GRACE) {
+                return Some(switch.ups);
             }
         }
-        let (tunnel, _) = st.running.take()?;
+        let (tunnel, server) = st.running.take()?;
         tunnel.shutdown();
-        let ups = *self.shared.ups.borrow();
-        st.last_rotation = Some((now, ups));
+        let ups = st.ups;
+        st.switch = Some(Switch {
+            ups,
+            settled_at: None,
+        });
         st.status = VpnGateStatus::with_state("connecting");
         if let Some(manager) = &st.manager {
-            let _ = manager.commands.send(Command::Rotate(kind));
+            let _ = manager.commands.send(Command::Rotate {
+                ip: server.ip,
+                kind,
+            });
         }
+        self.shared.publish(&st);
         Some(ups)
     }
 
-    /// Waits until a server comes up after `ups` (from [`Self::rotate`]).
+    /// Waits until a server comes up after `ups` (from [`Self::rotate`]); false as soon as
+    /// the slot reports an error or is switched off.
     pub async fn wait_until_up_after(&self, ups: u64, timeout: Duration) -> bool {
-        let mut rx = self.shared.ups.subscribe();
+        let mut rx = self.shared.progress.subscribe();
         tokio::time::timeout(timeout, async {
             loop {
-                if *rx.borrow_and_update() > ups {
+                let (now_ups, state) = *rx.borrow_and_update();
+                if now_ups > ups {
                     return true;
                 }
-                if rx.changed().await.is_err() {
+                if matches!(state, "error" | "off") || rx.changed().await.is_err() {
                     return false;
                 }
             }
@@ -582,6 +629,19 @@ async fn next_command(commands: &mut mpsc::UnboundedReceiver<Command>, wait: Dur
     }
 }
 
+/// A site refused `ip` even through the tunnel: rest it and stop preferring it.
+fn note_refused(
+    book: &mut FailureBook,
+    last_good: &mut Option<Ipv4Addr>,
+    ip: Ipv4Addr,
+    kind: FailureKind,
+) {
+    book.note_failure(ip, kind, Instant::now());
+    if *last_good == Some(ip) {
+        *last_good = None;
+    }
+}
+
 /// Connects, watches the server, and replaces it when it fails, until aborted.
 async fn manage(
     shared: Arc<Shared>,
@@ -598,47 +658,80 @@ async fn manage(
         }) {
             return;
         }
-        let Some(servers) = load_servers(&cache_path, &list_url).await else {
-            if !shared.commit(generation, |st| {
-                st.status = VpnGateStatus::error(LIST_UNAVAILABLE)
-            }) {
-                return;
-            }
-            match next_command(&mut commands, RETRY_AFTER).await {
-                Wake::Closed => return,
-                Wake::Command(Command::NetworkChanged) => book.forget_network_failures(),
-                Wake::Command(Command::Rotate(_)) | Wake::Timeout => {}
-            }
-            continue;
+        // Every wait below also takes commands: a refused server is noted wherever the
+        // request lands, and a network change restarts the round on the new network.
+        let step = tokio::select! {
+            servers = load_servers(&cache_path, &list_url) => Ok(servers),
+            command = commands.recv() => Err(command),
         };
-        let candidates: Vec<VpnGateServer> = rank(&servers, &book, last_good, Instant::now())
-            .into_iter()
-            .take(TRIES_PER_ROUND)
-            .collect();
-        let attempt = tokio::select! {
-            result = connect_first(candidates, &mut book, try_server) => Some(result),
-            command = commands.recv() => match command {
-                None => return,
-                Some(Command::NetworkChanged) => None,
-                // Nothing is connected to rotate away from; keep trying.
-                Some(Command::Rotate(_)) => continue,
-            },
-        };
-        let Some(attempt) = attempt else {
-            // The network changed mid-round: start over on the new one.
-            book.forget_network_failures();
-            continue;
-        };
-        let (server, tunnel) = match attempt {
-            Ok(found) => found,
-            Err(message) => {
-                if !shared.commit(generation, |st| st.status = VpnGateStatus::error(&message)) {
+        let servers = match step {
+            Ok(Some(servers)) => servers,
+            Ok(None) => {
+                let committed = shared.commit(generation, |st| {
+                    st.status = VpnGateStatus::error(LIST_UNAVAILABLE);
+                    st.settle_switch();
+                });
+                if !committed {
                     return;
                 }
                 match next_command(&mut commands, RETRY_AFTER).await {
                     Wake::Closed => return,
                     Wake::Command(Command::NetworkChanged) => book.forget_network_failures(),
-                    Wake::Command(Command::Rotate(_)) | Wake::Timeout => {}
+                    Wake::Command(Command::Rotate { ip, kind }) => {
+                        note_refused(&mut book, &mut last_good, ip, kind)
+                    }
+                    Wake::Timeout => {}
+                }
+                continue;
+            }
+            Err(None) => return,
+            Err(Some(Command::NetworkChanged)) => {
+                book.forget_network_failures();
+                continue;
+            }
+            Err(Some(Command::Rotate { ip, kind })) => {
+                note_refused(&mut book, &mut last_good, ip, kind);
+                continue;
+            }
+        };
+        let candidates: Vec<VpnGateServer> = rank(&servers, &book, last_good, Instant::now())
+            .into_iter()
+            .take(TRIES_PER_ROUND)
+            .collect();
+        let step = tokio::select! {
+            result = connect_first(candidates, &mut book, try_server) => Ok(result),
+            command = commands.recv() => Err(command),
+        };
+        let attempt = match step {
+            Ok(attempt) => attempt,
+            Err(None) => return,
+            // The network changed mid-round: start over on the new one.
+            Err(Some(Command::NetworkChanged)) => {
+                book.forget_network_failures();
+                continue;
+            }
+            Err(Some(Command::Rotate { ip, kind })) => {
+                note_refused(&mut book, &mut last_good, ip, kind);
+                continue;
+            }
+        };
+        let (server, tunnel) = match attempt {
+            Ok(found) => found,
+            Err(message) => {
+                let committed = shared.commit(generation, |st| {
+                    st.status = VpnGateStatus::error(&message);
+                    st.settle_switch();
+                });
+                if !committed {
+                    return;
+                }
+                match next_command(&mut commands, RETRY_AFTER).await {
+                    Wake::Closed => return,
+                    Wake::Command(Command::NetworkChanged) => book.forget_network_failures(),
+                    Wake::Command(Command::Rotate { ip, kind }) => {
+                        note_refused(&mut book, &mut last_good, ip, kind)
+                    }
+                    Wake::Timeout => {}
                 }
                 continue;
             }
@@ -653,7 +746,8 @@ async fn manage(
                 error: String::new(),
             };
             st.running = Some((tunnel.clone(), server.clone()));
-            shared.ups.send_modify(|ups| *ups += 1);
+            st.ups += 1;
+            st.settle_switch();
         });
         if !committed {
             tunnel.shutdown();
@@ -676,8 +770,8 @@ async fn manage(
                 }
                 // Same server first: the old path is gone, not the server.
                 Wake::Command(Command::NetworkChanged) => book.forget_network_failures(),
-                Wake::Command(Command::Rotate(kind)) => {
-                    book.note_failure(server.ip, kind, Instant::now());
+                Wake::Command(Command::Rotate { ip, kind }) => {
+                    note_refused(&mut book, &mut last_good, ip, kind);
                 }
             }
             break;
@@ -849,6 +943,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn servers_aimed_at_this_mac_or_the_lan_are_skipped() {
+        let text = csv(&[
+            row(
+                "lan",
+                "192.168.1.5",
+                900,
+                "JP",
+                &b64(&config("192.168.1.5", "tcp")),
+            ),
+            row(
+                "loop",
+                "127.0.0.1",
+                900,
+                "JP",
+                &b64(&config("127.0.0.1", "tcp")),
+            ),
+            row(
+                "cgnat",
+                "100.64.0.9",
+                900,
+                "JP",
+                &b64(&config("100.64.0.9", "tcp")),
+            ),
+            row(
+                "ok",
+                "126.1.2.3",
+                10,
+                "JP",
+                &b64(&config("126.1.2.3", "tcp")),
+            ),
+        ]);
+        assert_eq!(hosts(&parse_server_list(&text)), ["ok"]);
+    }
+
+    #[test]
     fn duplicate_rows_keep_the_best_score() {
         let text = csv(&[
             row(
@@ -1013,29 +1142,63 @@ pub(crate) mod tests {
         slot.shared.lock().running = Some((tunnel, server("uni", [219, 100, 37, 1], 1)));
     }
 
+    /// What `manage` commits when a server comes up (or a round fails), for slot tests.
+    fn settle_for_test(slot: &VpnGateSlot, status: VpnGateStatus) {
+        let mut st = slot.shared.lock();
+        if status.state == "up" {
+            st.ups += 1;
+        }
+        st.status = status;
+        st.settle_switch();
+        slot.shared.publish(&st);
+    }
+
     #[tokio::test]
-    async fn rotate_switches_once_and_later_requests_share_it() {
+    async fn concurrent_switch_requests_share_one_switch() {
         let dir = temp_dir("vg-rotate");
         let slot = VpnGateSlot::for_config(&dir.join("config.json"));
         assert_eq!(slot.rotate(FailureKind::Blocked), None, "nothing connected");
         connect_for_test(&slot, idle_tunnel());
-        let first = slot.rotate(FailureKind::Blocked);
-        assert_eq!(first, Some(0));
+        assert_eq!(slot.rotate(FailureKind::Blocked), Some(0));
         assert!(slot.current().is_none(), "the refused server is dropped");
         assert_eq!(slot.status().state, "connecting");
+        assert!(!slot.wait_until_up_after(0, Duration::from_millis(50)).await);
+
+        // Another tab's request while the switch runs joins it and drops nothing more.
         connect_for_test(&slot, idle_tunnel());
+        assert_eq!(slot.rotate(FailureKind::Blocked), Some(0));
+        assert!(slot.current().is_some());
+
+        settle_for_test(&slot, VpnGateStatus::with_state("up"));
+        assert!(slot.wait_until_up_after(0, Duration::from_millis(50)).await);
+        // A request sent before the new server came up still joins the finished switch.
+        assert_eq!(slot.rotate(FailureKind::Blocked), Some(0));
+        assert!(slot.wait_until_up_after(0, Duration::from_millis(50)).await);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_block_on_the_new_server_starts_another_switch() {
+        let dir = temp_dir("vg-rotate-again");
+        let slot = VpnGateSlot::for_config(&dir.join("config.json"));
+        connect_for_test(&slot, idle_tunnel());
+        assert_eq!(slot.rotate(FailureKind::Blocked), Some(0));
+        connect_for_test(&slot, idle_tunnel());
+        settle_for_test(&slot, VpnGateStatus::with_state("up"));
+        slot.shared.lock().switch.as_mut().unwrap().settled_at =
+            Some(Instant::now() - JOIN_GRACE - Duration::from_secs(1));
+
         assert_eq!(
             slot.rotate(FailureKind::Blocked),
-            first,
-            "within 30 s: same switch"
+            Some(1),
+            "the new server is dropped too"
         );
-        assert!(
-            slot.current().is_some(),
-            "a shared switch drops nothing more"
-        );
-        assert!(!slot.wait_until_up_after(0, Duration::from_millis(50)).await);
-        slot.shared.ups.send_modify(|ups| *ups += 1);
-        assert!(slot.wait_until_up_after(0, Duration::from_millis(50)).await);
+        assert!(slot.current().is_none());
+        // The switch fails: waiters hear it at once instead of timing out.
+        settle_for_test(&slot, VpnGateStatus::error(NO_SERVER));
+        let started = Instant::now();
+        assert!(!slot.wait_until_up_after(1, Duration::from_secs(5)).await);
+        assert!(started.elapsed() < Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

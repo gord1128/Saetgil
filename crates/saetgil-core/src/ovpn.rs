@@ -43,6 +43,12 @@ const TLS_CHUNK: usize = 1200;
 pub(crate) const MTU: usize = 1400;
 /// Decrypted packets the reader task may queue ahead of the pump.
 const READER_QUEUE: usize = 256;
+/// Handshake plaintext a server may send before its messages count as an attack.
+const MAX_CONTROL_PLAINTEXT: usize = 64 * 1024;
+const MAX_PUSH_OPTIONS: usize = 256;
+/// A server that takes longer than this to take one frame is not reading: end the session
+/// rather than stall the pump (and with it shutdown and status) for up to `ping-restart`.
+const SEND_STALL: Duration = Duration::from_secs(10);
 const HMAC_LEN: usize = 20;
 const IV_LEN: usize = 16;
 
@@ -464,7 +470,12 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, packet: &[u8]) -> io::Res
 async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 2];
     r.read_exact(&mut len).await?;
-    let mut packet = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    let len = usize::from(u16::from_be_bytes(len));
+    // No OpenVPN packet is empty; a server sending zeros would otherwise spin the reader.
+    if len == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty OpenVPN frame"));
+    }
+    let mut packet = vec![0u8; len];
     r.read_exact(&mut packet).await?;
     Ok(packet)
 }
@@ -548,7 +559,9 @@ impl Control {
             if packet_id < self.expect_packet_id {
                 continue;
             }
-            self.expect_packet_id = packet_id + 1;
+            self.expect_packet_id = packet_id
+                .checked_add(1)
+                .ok_or("OpenVPN control packet id overflow")?;
             return Ok(packet);
         }
     }
@@ -768,6 +781,9 @@ async fn connect_inner(cfg: &OvpnConfig) -> Result<OvpnTunnel, String> {
         loop {
             match tls.reader().read(&mut buf) {
                 Ok(0) => return Err("server closed the control channel".to_string()),
+                Ok(n) if plain.len() + n > MAX_CONTROL_PLAINTEXT => {
+                    return Err("OpenVPN control messages too large".to_string())
+                }
                 Ok(n) => plain.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(format!("TLS read: {e}")),
@@ -795,6 +811,9 @@ async fn connect_inner(cfg: &OvpnConfig) -> Result<OvpnTunnel, String> {
                         rest.split(',').filter(|o| !o.is_empty()).map(str::to_string).collect();
                     let more = options.iter().any(|o| o == "push-continuation 2");
                     push_options.extend(options.into_iter().filter(|o| !o.starts_with("push-continuation")));
+                    if push_options.len() > MAX_PUSH_OPTIONS {
+                        return Err("PUSH_REPLY has too many options".to_string());
+                    }
                     if !more {
                         let push = parse_push_reply(&push_options, cfg.cipher)?;
                         let keys = Arc::new(DataKeys {
@@ -928,8 +947,9 @@ impl OvpnLink {
         self.frame.clear();
         self.frame.extend_from_slice(&len.to_be_bytes());
         self.frame.extend_from_slice(&sealed);
-        // A server that stops reading would otherwise stall the pump forever.
-        match tokio::time::timeout(self.ping_restart, self.writer.write_all(&self.frame)).await {
+        // A server that stops reading would otherwise stall the pump.
+        let stall = self.ping_restart.min(SEND_STALL);
+        match tokio::time::timeout(stall, self.writer.write_all(&self.frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => self.fail(format!("OpenVPN send: {err}")),
             Err(_) => self.fail("OpenVPN send timed out".to_string()),
@@ -941,6 +961,11 @@ impl OvpnLink {
             self.error = Some(reason);
             self.session_reset = true;
         }
+    }
+
+    /// Once failed, a session never recovers: its owner must connect again.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.error.is_some()
     }
 
     pub(crate) fn take_reset(&mut self) -> Option<&'static str> {
@@ -1151,6 +1176,13 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert!(client.open(&tampered).is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_frames_are_rejected() {
+        let mut input: &[u8] = &[0, 0, 0, 1, 0xab];
+        let err = read_frame(&mut input).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

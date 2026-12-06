@@ -213,7 +213,8 @@ impl TunnelExit {
                     if *up.borrow_and_update() {
                         return true;
                     }
-                    if up.changed().await.is_err() {
+                    // A stopped pump never comes up; it flips `up` once to wake us.
+                    if self.inner.stopped.load(Ordering::Acquire) || up.changed().await.is_err() {
                         return false;
                     }
                 }
@@ -268,6 +269,7 @@ impl TunnelExit {
     pub fn shutdown(&self) {
         self.inner.stopped.store(true, Ordering::Release);
         let _ = self.inner.shutdown.send(true);
+        self.inner.up.send_modify(|up| *up = false);
     }
 }
 
@@ -644,6 +646,14 @@ impl Link {
             Link::Ovpn(link) => link.refresh(),
         }
     }
+
+    /// A session that cannot come back (OpenVPN's TCP connection is gone); the pump ends.
+    fn is_finished(&self) -> bool {
+        match self {
+            Link::Wg(_) => false,
+            Link::Ovpn(link) => link.is_finished(),
+        }
+    }
 }
 
 struct Pump {
@@ -668,7 +678,7 @@ impl Pump {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Start the handshake immediately instead of waiting for traffic.
         self.service().await;
-        loop {
+        while !self.link.is_finished() {
             tokio::select! {
                 _ = self.shutdown_rx.changed() => break,
                 input = self.link.input() => self.link.handle(input, &mut self.stack.device).await,
@@ -688,6 +698,8 @@ impl Pump {
         }
         self.close_all();
         self.stopped.store(true, Ordering::Release);
+        // Wake dials waiting for the link to come up: it will not.
+        self.up.send_modify(|up| *up = false);
     }
 
     /// Fails every connection if the link lost the session they ran in.
