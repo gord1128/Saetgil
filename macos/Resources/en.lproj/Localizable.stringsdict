@@ -18,5 +18,21 @@
             <string>%lld</string>
         </dict>
     </dict>
+    <key>접속 %lld명</key>
+    <dict>
+        <key>NSStringLocalizedFormatKey</key>
+        <string>%#@count@</string>
+        <key>count</key>
+        <dict>
+            <key>NSStringFormatSpecTypeKey</key>
+            <string>NSStringPluralRuleType</string>
+            <key>NSStringFormatValueTypeKey</key>
+            <string>lld</string>
+            <key>one</key>
+            <string>%lld user</string>
+            <key>other</key>
+            <string>%lld users</string>
+        </dict>
+    </dict>
 </dict>
 </plist>

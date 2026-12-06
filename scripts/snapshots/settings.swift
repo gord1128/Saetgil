@@ -31,7 +31,9 @@ func actions() -> SettingsActions {
 func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil,
            updateState: UpdateState = .idle, hasWireGuardConfig: Bool = true,
            vpnGateState: String = "off", vpnGateServer: String = "",
-           vpnGateAcademic: Bool = false, vpnGateError: String = "") -> SettingsModel {
+           vpnGateAcademic: Bool = false, vpnGateError: String = "",
+           vpnGateSelectedServer: String = "",
+           vpnGateServers: [VpnGateServerInfo] = []) -> SettingsModel {
     SettingsModel(
         launchAtLogin: true,
         launchAtLoginBusy: false,
@@ -61,7 +63,9 @@ func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil,
         vpnGateState: vpnGateState,
         vpnGateServer: vpnGateServer,
         vpnGateAcademic: vpnGateAcademic,
-        vpnGateError: vpnGateError
+        vpnGateError: vpnGateError,
+        vpnGateSelectedServer: vpnGateSelectedServer,
+        vpnGateServers: vpnGateServers
     )
 }
 
@@ -69,7 +73,8 @@ func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
                   errorMessage: String? = nil, updateState: UpdateState = .idle,
                   hasWireGuardConfig: Bool = true, vpnGateState: String = "off",
                   vpnGateServer: String = "", vpnGateAcademic: Bool = false,
-                  vpnGateError: String = "") -> SettingsView {
+                  vpnGateError: String = "", vpnGateSelectedServer: String = "",
+                  vpnGateServers: [VpnGateServerInfo] = []) -> SettingsView {
     SettingsView(
         tab: tab,
         model: model(
@@ -80,7 +85,9 @@ func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
             vpnGateState: vpnGateState,
             vpnGateServer: vpnGateServer,
             vpnGateAcademic: vpnGateAcademic,
-            vpnGateError: vpnGateError
+            vpnGateError: vpnGateError,
+            vpnGateSelectedServer: vpnGateSelectedServer,
+            vpnGateServers: vpnGateServers
         ),
         actions: actions()
     )
@@ -91,6 +98,11 @@ let sampleCandidate = ReleaseCandidate(
     zipURL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip")!,
     signatureURL: URL(string: "https://github.com/gord1128/Saetgil/releases/download/v1.1.0/Saetgil-1.1.0.zip.sig")!
 )
+
+let sampleVpnGateServers: [VpnGateServerInfo] = [
+    VpnGateServerInfo(host: "public-vpn-65", academic: true, speed_bps: 12_345_678, sessions: 40, ping_ms: 5),
+    VpnGateServerInfo(host: "public-vpn-102", academic: false, speed_bps: 800_000, sessions: 12, ping_ms: nil),
+]
 
 let variants: [(name: String, view: SettingsView, appearance: NSAppearance.Name)] = [
     ("settings-general-light.png", settingsView(.general), .aqua),
@@ -111,6 +123,21 @@ let variants: [(name: String, view: SettingsView, appearance: NSAppearance.Name)
     ("settings-connection-vpngate-error-light.png",
      settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
                   vpnGateState: "error", vpnGateError: "사용할 수 있는 서버가 없습니다"),
+     .aqua),
+    ("settings-connection-vpngate-auto-light.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true,
+                  vpnGateSelectedServer: "", vpnGateServers: sampleVpnGateServers),
+     .aqua),
+    ("settings-connection-vpngate-picked-light.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true,
+                  vpnGateSelectedServer: "public-vpn-65", vpnGateServers: sampleVpnGateServers),
+     .aqua),
+    ("settings-connection-vpngate-fallback-light.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true,
+                  vpnGateSelectedServer: "vpn123", vpnGateServers: sampleVpnGateServers),
      .aqua),
     ("settings-advanced-light.png", settingsView(.advanced), .aqua),
     ("settings-history-light.png", settingsView(.history), .aqua),

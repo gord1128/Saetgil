@@ -71,6 +71,8 @@ struct SettingsModel: Equatable {
     var vpnGateServer: String = ""
     var vpnGateAcademic: Bool = false
     var vpnGateError: String = ""
+    var vpnGateSelectedServer: String = ""
+    var vpnGateServers: [VpnGateServerInfo] = []
 }
 
 struct SettingsActions {
@@ -80,6 +82,7 @@ struct SettingsActions {
 
     var setAutoRecover: (Bool) -> Void
     var chooseServer: (ServerChoice) -> Void
+    var chooseVpnGateServer: (String) -> Void = { _ in }
     var importWireGuard: () -> Void
     var testProxy: (String, String, String) -> Void
     var saveProxy: (String, String, String) -> Void
@@ -357,6 +360,27 @@ struct SettingsView: View {
                             .foregroundStyle(Color.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    VStack(alignment: .leading, spacing: 6) {
+                        SettingsRow("VPN Gate 서버") {
+                            Picker("VPN Gate 서버", selection: Binding(
+                                get: { model.vpnGateSelectedServer },
+                                set: { actions.chooseVpnGateServer($0) }
+                            )) {
+                                ForEach(vpnGateServerOptions) { option in
+                                    Text(option.label).tag(option.value)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let fallback = vpnGateFallbackNotice {
+                            Text(fallback)
+                                .font(.caption)
+                                .foregroundStyle(Color.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
 
                 if model.server == .proxy {
@@ -441,6 +465,23 @@ struct SettingsView: View {
         default:
             return String(localized: "끔")
         }
+    }
+
+    private var vpnGateServerOptions: [VpnGateServerPicker.Option] {
+        VpnGateServerPicker.options(
+            servers: model.vpnGateServers,
+            selectedHost: model.vpnGateSelectedServer,
+            connectedHost: model.vpnGateServer,
+            state: model.vpnGateState
+        )
+    }
+
+    private var vpnGateFallbackNotice: String? {
+        VpnGateServerPicker.fallbackNotice(
+            selectedHost: model.vpnGateSelectedServer,
+            connectedHost: model.vpnGateServer,
+            state: model.vpnGateState
+        )
     }
 
     private var proxyResultColor: Color {
@@ -660,6 +701,7 @@ private struct SettingsRow<Control: View>: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .layoutPriority(1)
             .accessibilityHidden(true)
             Spacer(minLength: 12)
             if let subtitle {

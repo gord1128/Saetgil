@@ -146,6 +146,9 @@ pub struct IpcResponse {
     /// `exit_blocked` only: whether the daemon switched to another VPN Gate server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated: Option<bool>,
+    /// `vpngate_servers` only: the servers the user can pick, in display order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpngate_servers: Option<Vec<crate::vpngate::VpnGateServerInfo>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

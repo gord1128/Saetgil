@@ -1,2 +1,10 @@
 /* Keep a Korean Localizable.strings table so ko.lproj uses Korean source keys instead of falling back to CFBundleDevelopmentRegion (en). */
 "%lld건" = "%lld건";
+"VPN Gate 서버" = "VPN Gate 서버";
+"자동 (대학 우선)" = "자동 (대학 우선)";
+"대학" = "대학";
+"개인 회선" = "개인 회선";
+"접속 %lld명" = "접속 %lld명";
+"사용 중" = "사용 중";
+"%@ (목록에 없음)" = "%@ (목록에 없음)";
+"고른 서버를 쓸 수 없어 %@ 서버로 연결했습니다." = "고른 서버를 쓸 수 없어 %@ 서버로 연결했습니다.";

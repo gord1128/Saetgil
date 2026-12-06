@@ -92,6 +92,14 @@
 "연결 테스트" = "Test Connection";
 "저장" = "Save";
 "저장됨" = "Saved";
+"VPN Gate 서버" = "VPN Gate server";
+"자동 (대학 우선)" = "Automatic (university first)";
+"대학" = "University";
+"개인 회선" = "Home line";
+"접속 %lld명" = "%lld users";
+"사용 중" = "In use";
+"%@ (목록에 없음)" = "%@ (not listed)";
+"고른 서버를 쓸 수 없어 %@ 서버로 연결했습니다." = "The chosen server isn't available, so Saetgil connected to %@.";
 
 /* Settings: Advanced */
 "제외된 도메인" = "Excluded Domains";

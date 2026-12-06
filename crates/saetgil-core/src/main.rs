@@ -305,6 +305,7 @@ fn simple_resp(st: ProxyState, ok: bool, error: Option<String>) -> IpcResponse {
         message: None,
         error,
         rotated: None,
+        vpngate_servers: None,
     }
 }
 
@@ -431,6 +432,12 @@ async fn handle_ipc_line(
             r.metrics = Some(snap);
             (r, false)
         }
+        "vpngate_servers" => {
+            let guard = ctrl.lock().await;
+            let mut r = simple_resp(guard.status(), true, None);
+            r.vpngate_servers = Some(guard.proxy_config.vpngate.servers());
+            (r, false)
+        }
         "get_config" => {
             let guard = ctrl.lock().await;
             let st = guard.status();
@@ -525,14 +532,15 @@ async fn handle_ipc_line(
                     // landed in between. Read and apply it under one lock so an older read
                     // can never be applied after a newer one.
                     let _sync = EXIT_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    let (wg_enabled, vpngate_enabled) = {
+                    let (wg_enabled, vpngate_enabled, vpngate_server) = {
                         let cfg = app_config_now.read().unwrap();
-                        (cfg.wireguard_exit_enabled, cfg.vpngate_exit_enabled)
+                        (cfg.wireguard_exit_enabled, cfg.vpngate_exit_enabled, cfg.vpngate_server.clone())
                     };
                     let mut r = simple_resp(cur_st, true, None);
                     if let Err(err) = wg_exit.sync(wg_enabled) {
                         r.message = Some(format!("settings saved, but failed to start WireGuard exit: {err}"));
                     }
+                    vpngate.prefer(&vpngate_server);
                     vpngate.sync(vpngate_enabled && !wg_enabled);
                     r.config = Some(saved_cfg);
                     r
@@ -721,6 +729,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         eprintln!("saetgild: WireGuard exit not started: {err}");
     }
     let vpngate = Arc::new(VpnGateSlot::for_config(&opts.config_path));
+    vpngate.prefer(&cfg.vpngate_server);
     vpngate.sync(cfg.vpngate_exit_enabled && !cfg.wireguard_exit_enabled);
     let cli_split_suffixes = Arc::new(opts.extra_split_suffixes);
     let extra_split_suffixes = Arc::new(RwLock::new(cfg.extra_split_suffixes.clone()));

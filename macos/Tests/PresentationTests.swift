@@ -166,8 +166,35 @@ func testServerCardText() {
 func testVpnGateModelDecoding() {
     let emptyCfg = try! JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
     checkEqual(emptyCfg.vpngate_exit_enabled, false, "default vpngate_exit_enabled")
-    let enabledCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(#"{"vpngate_exit_enabled":true}"#.utf8))
+    checkEqual(emptyCfg.vpngate_server, "", "default vpngate_server")
+    let enabledCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(#"{"vpngate_exit_enabled":true,"vpngate_server":"public-vpn-65"}"#.utf8))
     checkEqual(enabledCfg.vpngate_exit_enabled, true, "decodes vpngate_exit_enabled")
+    checkEqual(enabledCfg.vpngate_server, "public-vpn-65", "decodes vpngate_server")
+
+    // Switching server choice away from VPN Gate preserves vpngate_server.
+    var withPicked = enabledCfg
+    withPicked = ServerChoice.off.applied(to: withPicked)
+    checkEqual(withPicked.vpngate_server, "public-vpn-65", "off preserves vpngate_server")
+    withPicked = ServerChoice.wireGuard.applied(to: withPicked)
+    checkEqual(withPicked.vpngate_server, "public-vpn-65", "wireGuard preserves vpngate_server")
+    withPicked = ServerChoice.proxy.applied(to: withPicked)
+    checkEqual(withPicked.vpngate_server, "public-vpn-65", "proxy preserves vpngate_server")
+
+    let withPing = try! JSONDecoder().decode(
+        VpnGateServerInfo.self,
+        from: Data(#"{"host":"public-vpn-65","academic":true,"speed_bps":123456789,"sessions":40,"ping_ms":5}"#.utf8)
+    )
+    checkEqual(withPing, VpnGateServerInfo(host: "public-vpn-65", academic: true, speed_bps: 123_456_789, sessions: 40, ping_ms: 5), "decodes VpnGateServerInfo with ping")
+    let nullPing = try! JSONDecoder().decode(
+        VpnGateServerInfo.self,
+        from: Data(#"{"host":"public-vpn-102","academic":false,"speed_bps":800000,"sessions":12,"ping_ms":null}"#.utf8)
+    )
+    checkEqual(nullPing, VpnGateServerInfo(host: "public-vpn-102", academic: false, speed_bps: 800_000, sessions: 12, ping_ms: nil), "decodes VpnGateServerInfo with null ping")
+    let omittedPing = try! JSONDecoder().decode(
+        VpnGateServerInfo.self,
+        from: Data(#"{"host":"public-vpn-103","academic":false,"speed_bps":1000000,"sessions":1}"#.utf8)
+    )
+    checkEqual(omittedPing.ping_ms, nil, "decodes VpnGateServerInfo with omitted ping")
 
     let emptyMetrics = try! JSONDecoder().decode(MetricsSnapshot.self, from: Data("{}".utf8))
     checkEqual([emptyMetrics.vpngate_state, emptyMetrics.vpngate_server, emptyMetrics.vpngate_error],
@@ -229,4 +256,93 @@ func testAppAppearance() {
     checkEqual(AppAppearance(rawValue: "dark"), .dark, "reads a stored choice")
     checkEqual(AppAppearance(rawValue: "sepia") == nil, true, "unknown stored value is rejected")
     checkEqual(AppAppearance.allCases.map(\.title), ["시스템", "라이트", "다크"], "titles")
+}
+
+func testVpnGateServerPicker() {
+    // Speed formatting: <1 Mbps under 1_000_000, rounded integer Mbps otherwise.
+    checkEqual(VpnGateServerPicker.speedText(bps: 0), "<1 Mbps", "speed 0")
+    checkEqual(VpnGateServerPicker.speedText(bps: 499_999), "<1 Mbps", "speed <0.5M")
+    checkEqual(VpnGateServerPicker.speedText(bps: 999_999), "<1 Mbps", "speed 999_999")
+    checkEqual(VpnGateServerPicker.speedText(bps: 1_000_000), "1 Mbps", "speed 1M")
+    checkEqual(VpnGateServerPicker.speedText(bps: 1_499_999), "1 Mbps", "speed rounds down")
+    checkEqual(VpnGateServerPicker.speedText(bps: 1_500_000), "2 Mbps", "speed rounds up at .5")
+    checkEqual(VpnGateServerPicker.speedText(bps: 12_400_000), "12 Mbps", "speed 12.4M")
+    checkEqual(VpnGateServerPicker.speedText(bps: 12_500_000), "13 Mbps", "speed 12.5M")
+    checkEqual(VpnGateServerPicker.speedText(bps: 123_456_789), "123 Mbps", "speed 123M")
+
+    let academic = VpnGateServerInfo(host: "public-vpn-65", academic: true, speed_bps: 12_000_000, sessions: 40, ping_ms: 5)
+    let homeLine = VpnGateServerInfo(host: "public-vpn-102", academic: false, speed_bps: 500_000, sessions: 3, ping_ms: nil)
+
+    checkEqual(
+        VpnGateServerPicker.serverLabel(academic, connectedHost: "", state: "off"),
+        "public-vpn-65 · 대학 · 12 Mbps · 접속 40명",
+        "academic server label"
+    )
+    checkEqual(
+        VpnGateServerPicker.serverLabel(homeLine, connectedHost: "", state: "off"),
+        "public-vpn-102 · 개인 회선 · <1 Mbps · 접속 3명",
+        "home line <1 Mbps server label"
+    )
+    checkEqual(
+        VpnGateServerPicker.serverLabel(academic, connectedHost: "public-vpn-65", state: "up"),
+        "public-vpn-65 · 대학 · 12 Mbps · 접속 40명 · 사용 중",
+        "in use suffix when up and host matches"
+    )
+    for nonUpState in ["off", "connecting", "error"] {
+        checkEqual(
+            VpnGateServerPicker.serverLabel(academic, connectedHost: "public-vpn-65", state: nonUpState),
+            "public-vpn-65 · 대학 · 12 Mbps · 접속 40명",
+            "no in-use suffix when state is \(nonUpState)"
+        )
+    }
+
+    // Options list preserves daemon order and keeps unlisted chosen host selectable.
+    let emptyWithUnlisted = VpnGateServerPicker.options(
+        servers: [],
+        selectedHost: "vpn123",
+        connectedHost: "",
+        state: "off"
+    )
+    checkEqual(emptyWithUnlisted, [
+        VpnGateServerPicker.Option(value: "", label: "자동 (대학 우선)"),
+        VpnGateServerPicker.Option(value: "vpn123", label: "vpn123 (목록에 없음)"),
+    ], "empty list keeps selected unlisted host")
+
+    let populatedWithUnlisted = VpnGateServerPicker.options(
+        servers: [academic, homeLine],
+        selectedHost: "vpn123",
+        connectedHost: "public-vpn-65",
+        state: "up"
+    )
+    checkEqual(populatedWithUnlisted, [
+        VpnGateServerPicker.Option(value: "", label: "자동 (대학 우선)"),
+        VpnGateServerPicker.Option(value: "public-vpn-65", label: "public-vpn-65 · 대학 · 12 Mbps · 접속 40명 · 사용 중"),
+        VpnGateServerPicker.Option(value: "public-vpn-102", label: "public-vpn-102 · 개인 회선 · <1 Mbps · 접속 3명"),
+        VpnGateServerPicker.Option(value: "vpn123", label: "vpn123 (목록에 없음)"),
+    ], "populated list order + in-use + unlisted")
+
+    let populatedMatchingSelected = VpnGateServerPicker.options(
+        servers: [academic, homeLine],
+        selectedHost: "public-vpn-65",
+        connectedHost: "public-vpn-65",
+        state: "up"
+    )
+    checkEqual(populatedMatchingSelected.count, 3, "no duplicate unlisted entry when selected is in list")
+
+    // Fallback notice conditions.
+    checkEqual(VpnGateServerPicker.fallbackNotice(selectedHost: "", connectedHost: "public-vpn-65", state: "up"), nil, "auto never shows fallback")
+    checkEqual(VpnGateServerPicker.fallbackNotice(selectedHost: "public-vpn-65", connectedHost: "public-vpn-65", state: "up"), nil, "matching host never shows fallback")
+    checkEqual(
+        VpnGateServerPicker.fallbackNotice(selectedHost: "vpn123", connectedHost: "public-vpn-65", state: "up"),
+        "고른 서버를 쓸 수 없어 public-vpn-65 서버로 연결했습니다.",
+        "different host while up shows fallback"
+    )
+    for nonUpState in ["connecting", "off", "error"] {
+        checkEqual(
+            VpnGateServerPicker.fallbackNotice(selectedHost: "vpn123", connectedHost: "public-vpn-65", state: nonUpState),
+            nil,
+            "fallback hidden when state is \(nonUpState)"
+        )
+    }
+    checkEqual(VpnGateServerPicker.fallbackNotice(selectedHost: "vpn123", connectedHost: "", state: "up"), nil, "fallback hidden when connected host empty")
 }

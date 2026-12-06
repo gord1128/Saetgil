@@ -157,6 +157,82 @@ struct VpnGateLabel: Equatable {
     }
 }
 
+// MARK: - VPN Gate server picker
+
+enum VpnGateServerPicker {
+    struct Option: Equatable, Identifiable {
+        let value: String
+        let label: String
+        var id: String { value }
+    }
+
+    static var automaticTitle: String {
+        String(localized: "자동 (대학 우선)")
+    }
+
+    static func speedText(bps: UInt64) -> String {
+        guard bps >= 1_000_000 else { return "<1 Mbps" }
+        let mbps = bps / 1_000_000 + (bps % 1_000_000 >= 500_000 ? 1 : 0)
+        return "\(mbps) Mbps"
+    }
+
+    static func serverLabel(
+        _ server: VpnGateServerInfo,
+        connectedHost: String,
+        state: String
+    ) -> String {
+        let tier = server.academic
+            ? String(localized: "대학")
+            : String(localized: "개인 회선")
+        let speed = speedText(bps: server.speed_bps)
+        // Keep Int(...) in the interpolation so l10n-test.sh maps it to %lld.
+        let users = String(localized: "접속 \(Int(clamping: server.sessions))명")
+        var text = "\(server.host) · \(tier) · \(speed) · \(users)"
+        if state == "up", !connectedHost.isEmpty, connectedHost == server.host {
+            text += " · " + String(localized: "사용 중")
+        }
+        return text
+    }
+
+    static func unlistedLabel(host: String) -> String {
+        String(localized: "\(host) (목록에 없음)")
+    }
+
+    static func options(
+        servers: [VpnGateServerInfo],
+        selectedHost: String,
+        connectedHost: String,
+        state: String
+    ) -> [Option] {
+        var result: [Option] = [Option(value: "", label: automaticTitle)]
+        var seenHosts: Set<String> = [""]
+        for server in servers where seenHosts.insert(server.host).inserted {
+            result.append(Option(
+                value: server.host,
+                label: serverLabel(server, connectedHost: connectedHost, state: state)
+            ))
+        }
+        if !selectedHost.isEmpty, !seenHosts.contains(selectedHost) {
+            result.append(Option(value: selectedHost, label: unlistedLabel(host: selectedHost)))
+        }
+        return result
+    }
+
+    static func fallbackNotice(
+        selectedHost: String,
+        connectedHost: String,
+        state: String
+    ) -> String? {
+        guard !selectedHost.isEmpty,
+              state == "up",
+              !connectedHost.isEmpty,
+              connectedHost != selectedHost else {
+            return nil
+        }
+        return String(localized: "고른 서버를 쓸 수 없어 \(connectedHost) 서버로 연결했습니다.")
+    }
+}
+
 // MARK: - WireGuard server label
 
 struct WireGuardServerLabel: Equatable {

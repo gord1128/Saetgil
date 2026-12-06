@@ -116,6 +116,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
         win.title = tab.title
         win.toolbar?.selectedItemIdentifier = Self.identifier(for: tab)
         fitSettings(contentHeight: contentHeight, animate: animate)
+        reportVisibility()
     }
 
     /// Content inside the current tab grew or shrank (rows added or removed); follow it.
@@ -250,6 +251,9 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
 
     func windowWillClose(_ notification: Notification) {
         let closedWindow = notification.object as? NSWindow
+        if closedWindow === self.settingsWindow {
+            DaemonClient.shared.setSettingsConnectionVisible(false)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { return }
             if closedWindow === self.mainWindow {
@@ -292,6 +296,11 @@ final class WindowCoordinator: NSObject, NSWindowDelegate, NSToolbarDelegate {
             return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
         }
         DaemonClient.shared.setWindowsVisible(visible)
+        let settingsConnectionVisible: Bool = {
+            guard settingsTab == .connection, let win = settingsWindow else { return false }
+            return win.isVisible && !win.isMiniaturized && win.occlusionState.contains(.visible)
+        }()
+        DaemonClient.shared.setSettingsConnectionVisible(settingsConnectionVisible)
     }
 }
 /// The settings tab shown inside the one settings hosting view.

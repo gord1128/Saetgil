@@ -37,6 +37,7 @@ testExtensionStatus()
 testUpdateLogic()
 testStaleUpdateCacheEntries()
 testAppAppearance()
+testVpnGateServerPicker()
 
 if failures > 0 {
     print("\(failures) of \(checks) checks failed")

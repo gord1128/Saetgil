@@ -57,7 +57,34 @@ pub struct VpnGateServer {
     pub port: u16,
     pub score: u64,
     pub academic: bool,
+    /// Line speed the list reports, bits per second (0 when missing).
+    pub speed_bps: u64,
+    /// Sessions the list reports (0 when missing).
+    pub sessions: u64,
+    pub ping_ms: Option<u64>,
     pub config_text: String,
+}
+
+/// What the settings window shows for one server.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VpnGateServerInfo {
+    pub host: String,
+    pub academic: bool,
+    pub speed_bps: u64,
+    pub sessions: u64,
+    pub ping_ms: Option<u64>,
+}
+
+impl From<&VpnGateServer> for VpnGateServerInfo {
+    fn from(s: &VpnGateServer) -> Self {
+        VpnGateServerInfo {
+            host: s.host_name.clone(),
+            academic: s.academic,
+            speed_bps: s.speed_bps,
+            sessions: s.sessions,
+            ping_ms: s.ping_ms,
+        }
+    }
 }
 
 pub fn is_academic(ip: Ipv4Addr) -> bool {
@@ -83,7 +110,21 @@ pub fn parse_server_list(csv: &str) -> Vec<VpnGateServer> {
     }
     // Free-text columns such as Operator may hold commas, so only the columns before the
     // first of them are read from the front, and the config is always the last field.
-    let front = host_i.max(score_i).max(country_i);
+    // Speed, sessions and ping only label servers for the user, so they may be missing.
+    let (speed_i, sessions_i, ping_i) = (index("Speed"), index("NumVpnSessions"), index("Ping"));
+    let front = [
+        Some(host_i),
+        Some(score_i),
+        Some(country_i),
+        speed_i,
+        sessions_i,
+        ping_i,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .unwrap_or(0);
+    let number = |fields: &[&str], i: Option<usize>| i.and_then(|i| fields[i].parse::<u64>().ok());
     let mut servers = Vec::new();
     for row in lines {
         if row.starts_with('*') {
@@ -99,9 +140,13 @@ pub fn parse_server_list(csv: &str) -> Vec<VpnGateServer> {
         let Ok(score) = fields[score_i].parse::<u64>() else {
             continue;
         };
-        let Some(server) = decode_server(fields[host_i], score, fields[fields.len() - 1]) else {
+        let Some(mut server) = decode_server(fields[host_i], score, fields[fields.len() - 1])
+        else {
             continue;
         };
+        server.speed_bps = number(&fields, speed_i).unwrap_or(0);
+        server.sessions = number(&fields, sessions_i).unwrap_or(0);
+        server.ping_ms = number(&fields, ping_i);
         // A server listed twice keeps its best score.
         match servers
             .iter_mut()
@@ -135,6 +180,9 @@ fn decode_server(host_name: &str, score: u64, config_b64: &str) -> Option<VpnGat
         port: config.remote.port(),
         score,
         academic: is_academic(ip),
+        speed_bps: 0,
+        sessions: 0,
+        ping_ms: None,
         config_text,
     })
 }
@@ -184,6 +232,11 @@ impl FailureBook {
         self.resting.remove(&ip);
     }
 
+    /// The user picked this server again: give it another try now.
+    fn forgive(&mut self, ip: Ipv4Addr) {
+        self.resting.remove(&ip);
+    }
+
     /// A new network may reach servers the old one could not.
     fn forget_network_failures(&mut self) {
         self.resting.retain(|_, (_, kind)| {
@@ -221,6 +274,15 @@ pub fn rank(
             std::cmp::Reverse(s.score),
         )
     });
+    ranked
+}
+
+/// [`rank`]'s order with the user's pick, when it is listed and not resting, first.
+fn chosen_first(mut ranked: Vec<VpnGateServer>, chosen: &str) -> Vec<VpnGateServer> {
+    if let Some(i) = ranked.iter().position(|s| s.host_name == chosen) {
+        let pick = ranked.remove(i);
+        ranked.insert(0, pick);
+    }
     ranked
 }
 
@@ -412,6 +474,8 @@ enum Command {
         kind: FailureKind,
     },
     NetworkChanged,
+    /// The user picked another server: leave the current one (it did nothing wrong).
+    Reselect,
 }
 
 struct Manager {
@@ -429,6 +493,10 @@ struct SlotState {
     ups: u64,
     /// While a switch `rotate` started is under way: the up count it waits to pass.
     switching_from: Option<u64>,
+    /// The user's pick (host name); empty lets the daemon choose.
+    chosen: String,
+    /// The last list loaded, in display order.
+    listed: Vec<VpnGateServerInfo>,
 }
 
 impl SlotState {
@@ -496,6 +564,8 @@ impl VpnGateSlot {
                     status: VpnGateStatus::with_state("off"),
                     ups: 0,
                     switching_from: None,
+                    chosen: String::new(),
+                    listed: Vec::new(),
                 }),
                 progress: watch::channel((0, "off")).0,
             }),
@@ -558,6 +628,37 @@ impl VpnGateSlot {
         if let Some(manager) = &self.shared.lock().manager {
             let _ = manager.commands.send(Command::NetworkChanged);
         }
+    }
+
+    /// Sets the user's pick (empty: automatic). A listed pick that is not the server in use
+    /// makes the slot reconnect, trying the pick first. Going back to automatic, or a pick
+    /// the loaded list does not have, keeps the current server (the next round reads the
+    /// pick anyway).
+    pub fn prefer(&self, host: &str) {
+        let mut st = self.shared.lock();
+        if st.chosen == host {
+            return;
+        }
+        st.chosen = host.to_string();
+        let in_use = st.running.as_ref().map(|(_, s)| s.host_name.as_str());
+        let listed = st.listed.iter().any(|s| s.host == host);
+        if host.is_empty() || !listed || in_use == Some(host) {
+            return;
+        }
+        if let Some(manager) = &st.manager {
+            let _ = manager.commands.send(Command::Reselect);
+        }
+    }
+
+    /// Servers the user can pick, from the last list loaded, else from the cached list.
+    pub fn servers(&self) -> Vec<VpnGateServerInfo> {
+        let listed = self.shared.lock().listed.clone();
+        if !listed.is_empty() {
+            return listed;
+        }
+        std::fs::read_to_string(&self.cache_path)
+            .map(|text| display_order(&parse_server_list(&text)))
+            .unwrap_or_default()
     }
 
     /// Drops the current server because a site still refused it, and starts connecting to
@@ -632,6 +733,35 @@ fn note_refused(
     }
 }
 
+/// Manager state the commands change.
+#[derive(Default)]
+struct Round {
+    book: FailureBook,
+    last_good: Option<Ipv4Addr>,
+    /// The user picked a server since the last round: it gets another try.
+    reselected: bool,
+}
+
+impl Round {
+    fn take(&mut self, command: Command) {
+        match command {
+            Command::NetworkChanged => self.book.forget_network_failures(),
+            Command::Rotate { ip, kind } => {
+                note_refused(&mut self.book, &mut self.last_good, ip, kind)
+            }
+            Command::Reselect => self.reselected = true,
+        }
+    }
+}
+
+/// The list as the settings window shows it: academic first, then by score.
+fn display_order(servers: &[VpnGateServer]) -> Vec<VpnGateServerInfo> {
+    rank(servers, &FailureBook::default(), None, Instant::now())
+        .iter()
+        .map(VpnGateServerInfo::from)
+        .collect()
+}
+
 /// Connects, watches the server, and replaces it when it fails, until aborted.
 async fn manage(
     shared: Arc<Shared>,
@@ -640,8 +770,7 @@ async fn manage(
     list_url: String,
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) {
-    let mut book = FailureBook::default();
-    let mut last_good: Option<Ipv4Addr> = None;
+    let mut round = Round::default();
     loop {
         if !shared.commit(generation, |st| {
             st.status = VpnGateStatus::with_state("connecting")
@@ -649,13 +778,18 @@ async fn manage(
             return;
         }
         // Every wait below also takes commands: a refused server is noted wherever the
-        // request lands, and a network change restarts the round on the new network.
+        // request lands, and a network change or a new pick restarts the round.
         let step = tokio::select! {
             servers = load_servers(&cache_path, &list_url) => Ok(servers),
             command = commands.recv() => Err(command),
         };
         let servers = match step {
-            Ok(Some(servers)) => servers,
+            Ok(Some(servers)) => {
+                if !shared.commit(generation, |st| st.listed = display_order(&servers)) {
+                    return;
+                }
+                servers
+            }
             Ok(None) => {
                 let committed = shared.commit(generation, |st| {
                     st.status = VpnGateStatus::error(LIST_UNAVAILABLE);
@@ -666,42 +800,38 @@ async fn manage(
                 }
                 match next_command(&mut commands, RETRY_AFTER).await {
                     Wake::Closed => return,
-                    Wake::Command(Command::NetworkChanged) => book.forget_network_failures(),
-                    Wake::Command(Command::Rotate { ip, kind }) => {
-                        note_refused(&mut book, &mut last_good, ip, kind)
-                    }
+                    Wake::Command(command) => round.take(command),
                     Wake::Timeout => {}
                 }
                 continue;
             }
             Err(None) => return,
-            Err(Some(Command::NetworkChanged)) => {
-                book.forget_network_failures();
-                continue;
-            }
-            Err(Some(Command::Rotate { ip, kind })) => {
-                note_refused(&mut book, &mut last_good, ip, kind);
+            Err(Some(command)) => {
+                round.take(command);
                 continue;
             }
         };
-        let candidates: Vec<VpnGateServer> = rank(&servers, &book, last_good, Instant::now())
+        let chosen = shared.lock().chosen.clone();
+        if std::mem::take(&mut round.reselected) {
+            if let Some(pick) = servers.iter().find(|s| s.host_name == chosen) {
+                round.book.forgive(pick.ip);
+            }
+        }
+        let ranked = rank(&servers, &round.book, round.last_good, Instant::now());
+        let candidates: Vec<VpnGateServer> = chosen_first(ranked, &chosen)
             .into_iter()
             .take(TRIES_PER_ROUND)
             .collect();
         let step = tokio::select! {
-            result = connect_first(candidates, &mut book, try_server) => Ok(result),
+            result = connect_first(candidates, &mut round.book, try_server) => Ok(result),
             command = commands.recv() => Err(command),
         };
         let attempt = match step {
             Ok(attempt) => attempt,
             Err(None) => return,
-            // The network changed mid-round: start over on the new one.
-            Err(Some(Command::NetworkChanged)) => {
-                book.forget_network_failures();
-                continue;
-            }
-            Err(Some(Command::Rotate { ip, kind })) => {
-                note_refused(&mut book, &mut last_good, ip, kind);
+            // The network changed (or the pick did) mid-round: start over.
+            Err(Some(command)) => {
+                round.take(command);
                 continue;
             }
         };
@@ -717,17 +847,14 @@ async fn manage(
                 }
                 match next_command(&mut commands, RETRY_AFTER).await {
                     Wake::Closed => return,
-                    Wake::Command(Command::NetworkChanged) => book.forget_network_failures(),
-                    Wake::Command(Command::Rotate { ip, kind }) => {
-                        note_refused(&mut book, &mut last_good, ip, kind)
-                    }
+                    Wake::Command(command) => round.take(command),
                     Wake::Timeout => {}
                 }
                 continue;
             }
         };
-        book.note_success(server.ip);
-        last_good = Some(server.ip);
+        round.book.note_success(server.ip);
+        round.last_good = Some(server.ip);
         let committed = shared.commit(generation, |st| {
             st.status = VpnGateStatus {
                 state: "up",
@@ -763,14 +890,14 @@ async fn manage(
                         status.error.unwrap_or_default()
                     );
                     if lasted < STABLE_SESSION {
-                        book.note_failure(server.ip, FailureKind::NoTraffic, Instant::now());
+                        round
+                            .book
+                            .note_failure(server.ip, FailureKind::NoTraffic, Instant::now());
                     }
                 }
-                // Same server first: the old path is gone, not the server.
-                Wake::Command(Command::NetworkChanged) => book.forget_network_failures(),
-                Wake::Command(Command::Rotate { ip, kind }) => {
-                    note_refused(&mut book, &mut last_good, ip, kind);
-                }
+                // Same server first after a network change: the old path is gone, not the
+                // server. A new pick or a refusal moves on.
+                Wake::Command(command) => round.take(command),
             }
             break;
         }
@@ -824,6 +951,9 @@ pub(crate) mod tests {
             port: 443,
             score,
             academic: is_academic(ip),
+            speed_bps: 0,
+            sessions: 0,
+            ping_ms: None,
             config_text: config(&ip.to_string(), "tcp"),
         }
     }
@@ -938,6 +1068,84 @@ pub(crate) mod tests {
         let mut book = FailureBook::default();
         book.note_failure(home.ip, FailureKind::Blocked, now);
         assert_eq!(hosts(&rank(&list, &book, None, now)), ["uni"]);
+    }
+
+    #[test]
+    fn list_rows_carry_speed_sessions_and_ping_for_the_picker() {
+        let text = csv(&[row(
+            "uni",
+            "219.100.37.1",
+            10,
+            "JP",
+            &b64(&config("219.100.37.1", "tcp")),
+        )])
+        .replace(",10,1000000,Japan,JP,5,", ",,123456789,Japan,JP,42,");
+        let list = parse_server_list(&text);
+        assert_eq!(list.len(), 1, "a missing ping does not drop the server");
+        assert_eq!(
+            VpnGateServerInfo::from(&list[0]),
+            VpnGateServerInfo {
+                host: "uni".into(),
+                academic: true,
+                speed_bps: 123456789,
+                sessions: 42,
+                ping_ms: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_pick_goes_first_unless_it_is_resting() {
+        let now = Instant::now();
+        let uni = server("uni", [219, 100, 37, 1], 10);
+        let home = server("home", [126, 0, 0, 1], 900);
+        let other = server("other", [126, 0, 0, 2], 5);
+        let list = [uni, home.clone(), other];
+        let mut book = FailureBook::default();
+        let order = |book: &FailureBook| {
+            hosts(&chosen_first(rank(&list, book, None, now), "home"))
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&book), ["home", "uni", "other"]);
+        assert_eq!(
+            hosts(&chosen_first(rank(&list, &book, None, now), "gone")),
+            ["uni", "home", "other"]
+        );
+        // A refused pick falls back to the automatic order until it is picked again.
+        book.note_failure(home.ip, FailureKind::Blocked, now);
+        assert_eq!(order(&book), ["uni", "other"]);
+        book.forgive(home.ip);
+        assert_eq!(order(&book), ["home", "uni", "other"]);
+    }
+
+    #[test]
+    fn servers_come_from_the_cache_before_a_list_is_loaded() {
+        let dir = temp_dir("vg-servers");
+        let slot = VpnGateSlot::for_config(&dir.join("config.json"));
+        assert!(slot.servers().is_empty(), "no list anywhere yet");
+        std::fs::create_dir_all(dir.join("vpngate")).unwrap();
+        let text = csv(&[
+            row(
+                "home",
+                "126.1.2.3",
+                900,
+                "JP",
+                &b64(&config("126.1.2.3", "tcp")),
+            ),
+            row(
+                "uni",
+                "219.100.37.1",
+                10,
+                "JP",
+                &b64(&config("219.100.37.1", "tcp")),
+            ),
+        ]);
+        std::fs::write(dir.join("vpngate").join("servers.csv"), text).unwrap();
+        let hosts: Vec<String> = slot.servers().into_iter().map(|s| s.host).collect();
+        assert_eq!(hosts, ["uni", "home"], "academic first, then score");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

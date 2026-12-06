@@ -12,6 +12,7 @@ struct AppConfig: Codable, Equatable {
     var onboarding_done: Bool = false
     var wireguard_exit_enabled: Bool = false
     var vpngate_exit_enabled: Bool = false
+    var vpngate_server: String = ""
     var recovery_log_enabled: Bool = true
 
     init() {}
@@ -29,7 +30,26 @@ struct AppConfig: Codable, Equatable {
         onboarding_done = try c.decodeIfPresent(Bool.self, forKey: .onboarding_done) ?? false
         wireguard_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .wireguard_exit_enabled) ?? false
         vpngate_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .vpngate_exit_enabled) ?? false
+        vpngate_server = try c.decodeIfPresent(String.self, forKey: .vpngate_server) ?? ""
         recovery_log_enabled = try c.decodeIfPresent(Bool.self, forKey: .recovery_log_enabled) ?? true
+    }
+}
+
+struct VpnGateServerInfo: Codable, Equatable, Identifiable {
+    var host: String
+    var academic: Bool
+    var speed_bps: UInt64
+    var sessions: UInt64
+    var ping_ms: UInt64?
+
+    var id: String { host }
+
+    init(host: String, academic: Bool, speed_bps: UInt64, sessions: UInt64, ping_ms: UInt64? = nil) {
+        self.host = host
+        self.academic = academic
+        self.speed_bps = speed_bps
+        self.sessions = sessions
+        self.ping_ms = ping_ms
     }
 }
 

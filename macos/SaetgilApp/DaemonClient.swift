@@ -16,6 +16,7 @@ struct IpcResponse: Decodable {
     let generation: UInt64
     let metrics: MetricsSnapshot?
     let config: AppConfig?
+    let vpngate_servers: [VpnGateServerInfo]?
     let message: String?
     let error: String?
 }
@@ -57,9 +58,14 @@ final class DaemonClient: ObservableObject {
     @Published var wireGuardServer: WireGuardServerLabel? = nil
     @Published var wireGuardImportFeedback: String? = nil
     @Published var wireGuardImportIsError: Bool = false
+    @Published var vpnGateServers: [VpnGateServerInfo] = []
     let bundledExtensionVersion: String?
 
     private var timer: Timer?
+    private var vpnGateServersTimer: Timer?
+    private var settingsConnectionVisible = false
+    private var vpnGateServersInFlight = false
+    private var vpnGateServersRefetchRequested = false
     private let runDir: String
     /// Serializes state-changing/config IPC so requests reach the daemon in user order.
     private let ipcQueue = DispatchQueue(label: "dev.hyeonm9.saetgil.app.ipc", qos: .userInitiated)
@@ -92,6 +98,7 @@ final class DaemonClient: ObservableObject {
     private static let vpnGateNoticeShownKey = "vpngateNoticeShown"
     private static let visiblePollInterval: TimeInterval = 2
     private static let hiddenPollInterval: TimeInterval = 15
+    private static let vpnGateServersPollInterval: TimeInterval = 30
 
     private init() {
         self.runDir = AppPaths.supportDirectory.appendingPathComponent("run", isDirectory: true).path
@@ -114,6 +121,7 @@ final class DaemonClient: ObservableObject {
 
     deinit {
         timer?.invalidate()
+        vpnGateServersTimer?.invalidate()
         for observer in menuTrackingObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -176,6 +184,63 @@ final class DaemonClient: ObservableObject {
         t.tolerance = interval * 0.2
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    private var shouldFetchVpnGateServers: Bool {
+        settingsConnectionVisible && ServerChoice(config: config) == .vpnGate
+    }
+
+    /// Main thread. Reports whether the Settings › Connection tab is visible on screen.
+    func setSettingsConnectionVisible(_ visible: Bool) {
+        guard settingsConnectionVisible != visible else { return }
+        settingsConnectionVisible = visible
+        updateVpnGateServersPolling()
+    }
+
+    private func updateVpnGateServersPolling() {
+        if shouldFetchVpnGateServers {
+            if vpnGateServersTimer == nil {
+                refreshVpnGateServers()
+                let interval = Self.vpnGateServersPollInterval
+                let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                    guard let self, !self.vpnGateServersInFlight else { return }
+                    self.refreshVpnGateServers()
+                }
+                t.tolerance = interval * 0.2
+                RunLoop.main.add(t, forMode: .common)
+                vpnGateServersTimer = t
+            }
+        } else {
+            vpnGateServersTimer?.invalidate()
+            vpnGateServersTimer = nil
+            vpnGateServersRefetchRequested = false
+        }
+    }
+
+    func refreshVpnGateServers() {
+        guard shouldFetchVpnGateServers else { return }
+        if vpnGateServersInFlight {
+            vpnGateServersRefetchRequested = true
+            return
+        }
+        vpnGateServersInFlight = true
+        ipcQueue.async { [weak self] in
+            guard let self else { return }
+            let res = self.send(IpcRequest(cmd: "vpngate_servers"))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.vpnGateServersInFlight = false
+                if case .success(let reply) = res, reply.ok, let servers = reply.vpngate_servers {
+                    self.vpnGateServers = servers
+                }
+                if self.vpnGateServersRefetchRequested {
+                    self.vpnGateServersRefetchRequested = false
+                    if self.shouldFetchVpnGateServers {
+                        self.refreshVpnGateServers()
+                    }
+                }
+            }
+        }
     }
 
     var effectiveState: ConnectionState {
@@ -371,7 +436,11 @@ final class DaemonClient: ObservableObject {
                         self.generation = st.generation
                     }
                     if let snap = st.metrics {
+                        let previousVpnGateState = self.metrics.vpngate_state
                         self.metrics = snap
+                        if snap.vpngate_state != previousVpnGateState && self.shouldFetchVpnGateServers {
+                            self.refreshVpnGateServers()
+                        }
                     }
                     if self.lastErrorMessage == Self.unreachableProxyMessage {
                         self.lastErrorMessage = nil
@@ -422,6 +491,7 @@ final class DaemonClient: ObservableObject {
                     self.configLoaded = true
                     self.config = cfg
                     self.hasWireGuardExitConfig = Self.wireGuardExitConfigExists()
+                    self.updateVpnGateServersPolling()
                     // The old UI allowed both servers; the new one picks exactly one. Save the
                     // corrected config once, the way the wireguard-wins rule reads it.
                     if let normalized = ServerChoice.normalized(cfg), !self.didNormalizeServerChoice {
@@ -443,6 +513,7 @@ final class DaemonClient: ObservableObject {
     ) {
         let previousConfig = self.config
         self.config = newCfg
+        self.updateVpnGateServersPolling()
         ipcQueue.async { [weak self] in
             guard let self else { return }
             let res = self.send(IpcRequest(cmd: "set_config", config: newCfg))
@@ -453,17 +524,20 @@ final class DaemonClient: ObservableObject {
                     if reply.ok, let saved = reply.config {
                         self.config = saved
                         self.lastErrorMessage = nil
+                        self.updateVpnGateServersPolling()
                         completion?(.success(saved))
                     } else {
                         let msg = reply.error.map(Self.localizeDaemonError) ?? String(localized: "설정을 저장할 수 없음")
                         self.config = previousConfig
                         self.lastErrorMessage = msg
+                        self.updateVpnGateServersPolling()
                         completion?(.failure(DaemonMessageError(message: msg)))
                     }
                 case .failure:
                     let msg = String(localized: "설정을 저장할 수 없음")
                     self.config = previousConfig
                     self.lastErrorMessage = msg
+                    self.updateVpnGateServersPolling()
                     completion?(.failure(DaemonMessageError(message: msg)))
                 }
             }
@@ -484,6 +558,17 @@ final class DaemonClient: ObservableObject {
             return
         }
         saveConfig(choice.applied(to: config))
+    }
+
+    func chooseVpnGateServer(_ host: String) {
+        guard config.vpngate_server != host else { return }
+        var next = config
+        next.vpngate_server = host
+        saveConfig(next) { [weak self] result in
+            if case .success = result {
+                self?.refreshStatusAndMetrics()
+            }
+        }
     }
 
     private func confirmVpnGateFirstUse() -> Bool {
@@ -1295,6 +1380,7 @@ final class DaemonClient: ObservableObject {
         let wgError = m.wg_exit_error.isEmpty ? "-" : m.wg_exit_error.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         let vgError = m.vpngate_error.isEmpty ? "-" : m.vpngate_error.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         let vgTier = m.vpngate_state == "up" ? (m.vpngate_academic ? "university" : "home line") : "-"
+        let vgPick = config.vpngate_server.isEmpty ? "auto" : "chosen"
         let session: String = "session (ok/fail): connections \(m.proxy_total_conns)"
             + ", doh \(m.doh_recover_ok)/\(m.doh_recover_fail)"
             + ", local split \(m.local_split_ok)/\(m.local_split_fail)"
@@ -1310,6 +1396,7 @@ final class DaemonClient: ObservableObject {
             "server: \(ServerChoice(config: config).rawValue)",
             "wireguard: \(m.wg_exit_state), handshake \(handshake), error \(wgError)",
             "vpngate: \(m.vpngate_state), tier \(vgTier), error \(vgError)",
+            "vpngate pick: \(vgPick)",
             "settings: auto recover \(onOff(config.auto_recover)), recovery log \(onOff(config.recovery_log_enabled)), open at login \(onOff(launchAtLogin))",
             session,
             "update: \(update)",

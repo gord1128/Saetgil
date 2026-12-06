@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub wireguard_exit_enabled: bool,
     /// Stage-2 through a VPN Gate server the daemon picks; below WireGuard, above the proxy.
     pub vpngate_exit_enabled: bool,
+    /// VPN Gate server the user picked (host name), tried first; empty lets the daemon pick.
+    pub vpngate_server: String,
     pub sinkhole_ips: Vec<IpAddr>,
     pub extra_split_suffixes: Vec<String>,
     pub onboarding_done: bool,
@@ -47,6 +49,7 @@ impl Default for AppConfig {
             external_proxy_password: String::new(),
             wireguard_exit_enabled: false,
             vpngate_exit_enabled: false,
+            vpngate_server: String::new(),
             sinkhole_ips: Vec::new(),
             extra_split_suffixes: Vec::new(),
             onboarding_done: false,
