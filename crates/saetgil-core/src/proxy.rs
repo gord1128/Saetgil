@@ -71,7 +71,7 @@ impl ProxyConfig {
     /// The Stage-2 exit, if any: the WireGuard tunnel while it runs, else the external proxy.
     pub fn exit(&self) -> Option<Exit> {
         if let Some(wg) = self.wg_exit.current() {
-            return Some(Exit::Wg(wg));
+            return Some(Exit::Tunnel(wg));
         }
         self.app_config
             .read()

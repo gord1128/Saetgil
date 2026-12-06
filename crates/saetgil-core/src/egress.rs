@@ -1,5 +1,6 @@
 use crate::config::ParsedExternalProxy;
-use crate::wg::{WgConfig, WgExit, WgStream};
+use crate::tunnel::{TunnelExit, TunnelStream};
+use crate::wg::WgConfig;
 use crate::doh::DohClient;
 use crate::guard::{is_disallowed_public_dest_ip, is_tailnet_ip};
 use crate::metrics::SessionMetrics;
@@ -65,21 +66,21 @@ fn record_circuit_failure() {
     }
 }
 
-/// The configured Stage-2 exit: the embedded WireGuard tunnel when it is on, else the
-/// external HTTP(S) proxy.
+/// The configured Stage-2 exit: an embedded tunnel (WireGuard or VPN Gate) when one is on,
+/// else the external HTTP(S) proxy.
 #[derive(Clone)]
 pub enum Exit {
     Proxy(ParsedExternalProxy),
-    Wg(WgExit),
+    Tunnel(TunnelExit),
 }
 
 impl Exit {
-    /// Whether this exit can reach `ip`: a WireGuard tunnel only has the address families
-    /// its config gives it.
+    /// Whether this exit can reach `ip`: a tunnel only has the address families its
+    /// server gave it.
     pub fn accepts(&self, ip: IpAddr) -> bool {
         match self {
             Exit::Proxy(_) => true,
-            Exit::Wg(wg) => wg.supports_ip(ip),
+            Exit::Tunnel(tunnel) => tunnel.supports_ip(ip),
         }
     }
 }
@@ -95,7 +96,7 @@ pub struct WgSlot {
 
 #[derive(Default)]
 struct WgSlotState {
-    running: Option<(WgExit, u64)>,
+    running: Option<(TunnelExit, u64)>,
     error: Option<String>,
 }
 
@@ -149,7 +150,7 @@ impl WgSlot {
         if let Some((wg, _)) = st.running.take() {
             wg.shutdown();
         }
-        match WgExit::start(cfg) {
+        match TunnelExit::start_wg(cfg) {
             Ok(wg) => {
                 st.running = Some((wg, fingerprint));
                 st.error = None;
@@ -162,7 +163,7 @@ impl WgSlot {
         }
     }
 
-    pub fn current(&self) -> Option<WgExit> {
+    pub fn current(&self) -> Option<TunnelExit> {
         self.state().running.as_ref().map(|(wg, _)| wg.clone())
     }
 
@@ -190,7 +191,7 @@ impl WgSlot {
 pub enum ExitStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
-    Wg(WgStream),
+    Tunnel(TunnelStream),
 }
 
 impl AsyncRead for ExitStream {
@@ -202,7 +203,7 @@ impl AsyncRead for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             ExitStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
-            ExitStream::Wg(s) => Pin::new(s).poll_read(cx, buf),
+            ExitStream::Tunnel(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -216,7 +217,7 @@ impl AsyncWrite for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             ExitStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
-            ExitStream::Wg(s) => Pin::new(s).poll_write(cx, buf),
+            ExitStream::Tunnel(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -224,7 +225,7 @@ impl AsyncWrite for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_flush(cx),
             ExitStream::Tls(s) => Pin::new(s).poll_flush(cx),
-            ExitStream::Wg(s) => Pin::new(s).poll_flush(cx),
+            ExitStream::Tunnel(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -232,7 +233,7 @@ impl AsyncWrite for ExitStream {
         match self.get_mut() {
             ExitStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             ExitStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
-            ExitStream::Wg(s) => Pin::new(s).poll_shutdown(cx),
+            ExitStream::Tunnel(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -374,16 +375,16 @@ pub async fn open_exit_tunnel(
     let proxy = match exit {
         // No breaker here: a refused or silent destination says nothing about the tunnel,
         // whose own health shows in its handshake state.
-        Exit::Wg(wg) => {
+        Exit::Tunnel(tunnel) => {
             if metrics.exit_node_active.load(Ordering::Relaxed) {
                 metrics.exit_node_active_events.fetch_add(1, Ordering::Relaxed);
                 return Err("double tunneling blocked while Tailscale Exit Node is active".into());
             }
-            return wg
+            return tunnel
                 .connect(SocketAddr::new(target_ip, target_port), WG_CONNECT_TIMEOUT)
                 .await
-                .map(ExitStream::Wg)
-                .map_err(|e| format!("WireGuard exit: {e}"));
+                .map(ExitStream::Tunnel)
+                .map_err(|e| format!("{} exit: {e}", tunnel.name()));
         }
         Exit::Proxy(proxy) => proxy,
     };

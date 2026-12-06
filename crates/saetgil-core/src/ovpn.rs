@@ -1,15 +1,14 @@
-//! Userspace OpenVPN client for VPN Gate style servers (prototype).
+//! Userspace OpenVPN client for VPN Gate style servers.
 //!
 //! Speaks OpenVPN over TCP without a tun device or root: the control channel runs TLS
-//! (rustls) with key-method 2, the data channel uses AES-CBC with HMAC-SHA1, and the
-//! decrypted IPv4 packets go to a smoltcp stack. `saetgild ovpn-probe` uses it to fetch
-//! URLs through one server so the exit can be judged before it is wired into the proxy.
+//! (rustls) with key-method 2, and the data channel uses AES-CBC with HMAC-SHA1. After the
+//! handshake an [`OvpnLink`] carries the decrypted IPv4 packets for [`TunnelExit`].
+//! `saetgild ovpn-probe` fetches URLs through one server to judge it.
 
-use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -19,15 +18,12 @@ use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha1::Sha1;
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer};
-use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+use crate::tunnel::{validate_tunnel_address, Link, TunDevice, TunnelExit, TunnelStatus, BATCH};
 
 const P_CONTROL_HARD_RESET_CLIENT_V2: u8 = 7;
 const P_CONTROL_HARD_RESET_SERVER_V2: u8 = 8;
@@ -43,7 +39,10 @@ const PING_MAGIC: [u8; 16] = [
 /// The 1-byte "not compressed" header `comp-lzo` framing puts in front of every payload.
 const LZO_NO_COMPRESS: u8 = 0xfa;
 const TLS_CHUNK: usize = 1200;
-const MTU: usize = 1400;
+/// IP MTU advertised to smoltcp.
+pub(crate) const MTU: usize = 1400;
+/// Decrypted packets the reader task may queue ahead of the pump.
+const READER_QUEUE: usize = 256;
 const HMAC_LEN: usize = 20;
 const IV_LEN: usize = 16;
 
@@ -611,6 +610,8 @@ pub struct PushReply {
     /// Keepalive interval the server expects (`ping N`); VPN Gate pushes 3 s with a
     /// 10 s `ping-restart`.
     pub ping: Duration,
+    /// Silence after which the session counts as dead (`ping-restart N`, else 60 s).
+    pub ping_restart: Duration,
     pub options: Vec<String>,
 }
 
@@ -619,6 +620,7 @@ fn parse_push_reply(options: &[String], cipher: DataCipher) -> Result<PushReply,
     let mut peer_id = None;
     let mut comp_lzo = false;
     let mut ping = Duration::from_secs(10);
+    let mut ping_restart = Duration::from_secs(60);
     for option in options {
         let mut words = option.split_whitespace();
         match words.next().unwrap_or("") {
@@ -628,6 +630,11 @@ fn parse_push_reply(options: &[String], cipher: DataCipher) -> Result<PushReply,
             "ping" => {
                 if let Some(secs) = words.next().and_then(|s| s.parse::<u64>().ok()) {
                     ping = Duration::from_secs(secs.clamp(1, 10));
+                }
+            }
+            "ping-restart" => {
+                if let Some(secs) = words.next().and_then(|s| s.parse::<u64>().ok()) {
+                    ping_restart = Duration::from_secs(secs.clamp(5, 120));
                 }
             }
             "compress" => return Err("server pushed compress, which is not supported".to_string()),
@@ -645,6 +652,8 @@ fn parse_push_reply(options: &[String], cipher: DataCipher) -> Result<PushReply,
         peer_id,
         comp_lzo,
         ping,
+        // A server that pings slowly must not look dead between its pings.
+        ping_restart: ping_restart.max(ping * 3),
         options: options.to_vec(),
     })
 }
@@ -801,106 +810,194 @@ async fn connect_inner(cfg: &OvpnConfig) -> Result<OvpnTunnel, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Probe: fetch URLs through the tunnel with smoltcp + rustls
+// Data channel link
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct Queues {
-    rx: VecDeque<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
+/// What the reader task hands the pump.
+pub(crate) enum OvpnInput {
+    Ip(Vec<u8>),
+    Ping,
+    /// The TCP connection ended; no more input follows.
+    Closed(String),
 }
 
-struct QueueRx(Vec<u8>);
-
-impl RxToken for QueueRx {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
-    }
-}
-
-struct QueueTx<'a>(&'a mut VecDeque<Vec<u8>>);
-
-impl TxToken for QueueTx<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut buf = vec![0u8; len];
-        let result = f(&mut buf);
-        self.0.push_back(buf);
-        result
-    }
-}
-
-impl Device for Queues {
-    type RxToken<'a> = QueueRx;
-    type TxToken<'a> = QueueTx<'a>;
-
-    fn receive(&mut self, _: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let packet = self.rx.pop_front()?;
-        Some((QueueRx(packet), QueueTx(&mut self.tx)))
-    }
-
-    fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
-        Some(QueueTx(&mut self.tx))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
-        caps
-    }
-}
-
-struct Net {
-    iface: Interface,
-    device: Queues,
-    sockets: SocketSet<'static>,
-    started: Instant,
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+/// The data channel of one established session: a reader task decrypting frames from the
+/// TCP connection, and the writing half the pump seals packets into.
+pub(crate) struct OvpnLink {
+    rx: mpsc::Receiver<OvpnInput>,
+    reader: tokio::task::JoinHandle<()>,
     writer: OwnedWriteHalf,
     sealer: Sealer,
-    last_ping: Instant,
+    frame: Vec<u8>,
     ping_every: Duration,
-    next_port: u16,
+    ping_restart: Duration,
+    last_ping: Instant,
+    last_rx: Instant,
+    error: Option<String>,
+    /// Set when the session is over; connections inside it must fail.
+    session_reset: bool,
 }
 
-impl Net {
-    fn now(&self) -> SmolInstant {
-        SmolInstant::from_micros(self.started.elapsed().as_micros() as i64)
+impl Drop for OvpnLink {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl OvpnLink {
+    /// Must run inside the Tokio runtime: spawns the reader task.
+    fn new(tunnel: OvpnTunnel) -> OvpnLink {
+        let OvpnTunnel { push, reader, writer, keys } = tunnel;
+        let (tx, rx) = mpsc::channel(READER_QUEUE);
+        let opener = Opener { keys: keys.clone() };
+        let now = Instant::now();
+        OvpnLink {
+            rx,
+            reader: tokio::spawn(read_data_channel(reader, opener, tx)),
+            writer,
+            sealer: Sealer { keys, packet_id: 0 },
+            frame: Vec::new(),
+            ping_every: push.ping,
+            ping_restart: push.ping_restart,
+            last_ping: now,
+            last_rx: now,
+            error: None,
+            session_reset: false,
+        }
     }
 
-    async fn pump(&mut self) -> Result<(), String> {
-        while let Ok(packet) = self.rx.try_recv() {
-            self.device.rx.push_back(packet);
+    /// Cancel safe: `mpsc::Receiver::recv` loses nothing when dropped. Once the session is
+    /// over it never completes, so the pump does not spin on a closed channel.
+    pub(crate) async fn input(&mut self) -> OvpnInput {
+        if self.error.is_some() {
+            return std::future::pending().await;
         }
-        let now = self.now();
-        self.iface.poll(now, &mut self.device, &mut self.sockets);
-        while let Some(packet) = self.device.tx.pop_front() {
-            let sealed = self.sealer.seal(&packet);
-            write_frame(&mut self.writer, &sealed)
-                .await
-                .map_err(|e| format!("OpenVPN send: {e}"))?;
+        match self.rx.recv().await {
+            Some(input) => input,
+            None => OvpnInput::Closed("OpenVPN reader stopped".to_string()),
         }
-        if self.last_ping.elapsed() >= self.ping_every {
-            let sealed = self.sealer.seal(&PING_MAGIC);
-            write_frame(&mut self.writer, &sealed)
-                .await
-                .map_err(|e| format!("OpenVPN send: {e}"))?;
-            self.last_ping = Instant::now();
-        }
-        Ok(())
     }
 
-    async fn wait(&mut self) {
-        tokio::select! {
-            packet = self.rx.recv() => {
-                if let Some(packet) = packet {
-                    self.device.rx.push_back(packet);
-                }
+    pub(crate) fn handle(&mut self, input: OvpnInput, device: &mut TunDevice) {
+        self.take_input(input, device);
+        for _ in 1..BATCH {
+            match self.rx.try_recv() {
+                Ok(input) => self.take_input(input, device),
+                Err(_) => break,
             }
-            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
         }
     }
+
+    fn take_input(&mut self, input: OvpnInput, device: &mut TunDevice) {
+        match input {
+            OvpnInput::Ip(packet) => {
+                self.last_rx = Instant::now();
+                device.push_rx(&packet);
+            }
+            OvpnInput::Ping => self.last_rx = Instant::now(),
+            OvpnInput::Closed(reason) => self.fail(reason),
+        }
+    }
+
+    pub(crate) async fn on_tick(&mut self) {
+        if self.last_ping.elapsed() >= self.ping_every {
+            self.last_ping = Instant::now();
+            self.send(&PING_MAGIC).await;
+        }
+    }
+
+    pub(crate) async fn send_ip(&mut self, packet: &[u8]) {
+        self.send(packet).await;
+    }
+
+    async fn send(&mut self, payload: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        let sealed = self.sealer.seal(payload);
+        let Ok(len) = u16::try_from(sealed.len()) else {
+            return; // smoltcp never emits packets near 64 KiB at this MTU
+        };
+        self.frame.clear();
+        self.frame.extend_from_slice(&len.to_be_bytes());
+        self.frame.extend_from_slice(&sealed);
+        // A server that stops reading would otherwise stall the pump forever.
+        match tokio::time::timeout(self.ping_restart, self.writer.write_all(&self.frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => self.fail(format!("OpenVPN send: {err}")),
+            Err(_) => self.fail("OpenVPN send timed out".to_string()),
+        }
+    }
+
+    fn fail(&mut self, reason: String) {
+        if self.error.is_none() {
+            self.error = Some(reason);
+            self.session_reset = true;
+        }
+    }
+
+    pub(crate) fn take_reset(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.session_reset).then_some("OpenVPN session ended")
+    }
+
+    pub(crate) fn refresh(&mut self) -> (TunnelStatus, bool) {
+        let quiet = self.last_rx.elapsed();
+        if quiet > self.ping_restart {
+            self.fail("OpenVPN server stopped answering".to_string());
+        }
+        let up = self.error.is_none();
+        let status = TunnelStatus {
+            state: if up { "up" } else { "error" },
+            last_handshake_secs_ago: Some(quiet.as_secs()),
+            error: self.error.clone(),
+        };
+        (status, up)
+    }
 }
+
+async fn read_data_channel(mut reader: OwnedReadHalf, opener: Opener, tx: mpsc::Sender<OvpnInput>) {
+    let reason = loop {
+        let packet = match read_frame(&mut reader).await {
+            Ok(packet) => packet,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                break "OpenVPN server closed the connection".to_string();
+            }
+            Err(err) => break format!("OpenVPN receive: {err}"),
+        };
+        if !matches!(packet.first().map(|b| b >> 3), Some(P_DATA_V1 | P_DATA_V2)) {
+            continue; // control traffic after the handshake (acks, keepalives)
+        }
+        let input = match opener.open(&packet) {
+            Ok(Opened::Ip(ip)) => OvpnInput::Ip(ip),
+            Ok(Opened::Ping) => OvpnInput::Ping,
+            // Forged or stale packets say nothing about the session.
+            Err(_) => continue,
+        };
+        if tx.send(input).await.is_err() {
+            return;
+        }
+    };
+    let _ = tx.send(OvpnInput::Closed(reason)).await;
+}
+
+impl TunnelExit {
+    /// Runs an established OpenVPN session as a tunnel on the current Tokio runtime.
+    pub fn start_ovpn(tunnel: OvpnTunnel) -> Result<TunnelExit, String> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| "OpenVPN exit requires a Tokio runtime".to_string())?;
+        let address = tunnel.push.local_ip;
+        // A volunteer server picks this address; smoltcp panics on non-unicast ones.
+        validate_tunnel_address(IpAddr::V4(address))
+            .map_err(|_| format!("OpenVPN server assigned unusable address {address}"))?;
+        let _guard = handle.enter();
+        let link = Link::Ovpn(OvpnLink::new(tunnel));
+        Ok(TunnelExit::spawn(link, Some(address), None, handle))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe
+// ---------------------------------------------------------------------------
 
 fn web_tls_config() -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
@@ -919,40 +1016,9 @@ fn web_tls_config() -> Arc<rustls::ClientConfig> {
     )
 }
 
-/// Response bytes read so far: the first 8 KiB kept for printing, the rest only counted.
-#[derive(Default)]
-struct Body {
-    kept: Vec<u8>,
-    total: usize,
-    first_byte: Option<Instant>,
-    scratch: Vec<u8>,
-}
-
-impl Body {
-    /// Moves available plaintext out of `tls`; true once the server closed the stream.
-    fn drain(&mut self, tls: &mut rustls::ClientConnection) -> Result<bool, String> {
-        self.scratch.resize(64 * 1024, 0);
-        loop {
-            match tls.reader().read(&mut self.scratch) {
-                Ok(0) => return Ok(true),
-                Ok(n) => {
-                    self.first_byte.get_or_insert_with(Instant::now);
-                    self.total += n;
-                    if self.kept.len() < 8192 {
-                        self.kept.extend_from_slice(&self.scratch[..n]);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(true),
-                Err(e) => return Err(format!("TLS read: {e}")),
-            }
-        }
-    }
-}
-
-/// GET `url` (https only) through the tunnel and read until the server closes; returns
-/// the response head, up to 600 bytes of body and the transfer rate.
-async fn fetch(net: &mut Net, url: &str) -> Result<String, String> {
+/// GET `url` (https only) through `exit` and read until the server closes; returns the
+/// response head, up to 600 bytes of body and the transfer rate.
+pub(crate) async fn fetch(exit: &TunnelExit, url: &str) -> Result<String, String> {
     let rest = url.strip_prefix("https://").ok_or("only https:// URLs")?;
     let (host, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -966,86 +1032,57 @@ async fn fetch(net: &mut Net, url: &str) -> Result<String, String> {
             IpAddr::V6(_) => None,
         })
         .ok_or(format!("{host} has no IPv4 address"))?;
-
-    let socket = TcpSocket::new(
-        SocketBuffer::new(vec![0; 256 * 1024]),
-        SocketBuffer::new(vec![0; 64 * 1024]),
-    );
-    let handle = net.sockets.add(socket);
-    net.next_port = net.next_port.wrapping_add(1).max(40000);
-    let remote = IpEndpoint::new(IpAddress::Ipv4(ip), 443);
-    net.sockets
-        .get_mut::<TcpSocket>(handle)
-        .connect(net.iface.context(), remote, net.next_port)
-        .map_err(|e| format!("tcp connect: {e}"))?;
-
+    let stream = exit
+        .connect(SocketAddr::new(IpAddr::V4(ip), 443), Duration::from_secs(10))
+        .await
+        .map_err(|e| format!("connect {host}: {e}"))?;
     let server_name = rustls::ServerName::try_from(host).map_err(|_| format!("bad host {host}"))?;
-    let mut tls = rustls::ClientConnection::new(web_tls_config(), server_name)
+    let mut tls = tokio_rustls::TlsConnector::from(web_tls_config())
+        .connect(server_name, stream)
+        .await
         .map_err(|e| format!("TLS: {e}"))?;
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Macintosh) saetgil-probe\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
-    let mut sent_request = false;
-    let mut pending: Vec<u8> = Vec::new();
-    let mut body = Body::default();
-    let mut closed = false;
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let mut buf = vec![0u8; 64 * 1024];
+    tls.write_all(request.as_bytes()).await.map_err(|e| format!("send: {e}"))?;
 
-    while Instant::now() < deadline {
-        net.pump().await?;
-        let socket = net.sockets.get_mut::<TcpSocket>(handle);
-        if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) && sent_request {
-            closed = true;
-        }
-        if socket.may_send() || socket.can_recv() {
-            if pending.is_empty() && tls.wants_write() {
-                tls.write_tls(&mut pending).map_err(|e| format!("TLS write: {e}"))?;
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    let mut first_byte = None;
+    let mut buf = vec![0u8; 64 * 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    let mut closed = false;
+    while let Ok(read) = tokio::time::timeout_at(deadline, tls.read(&mut buf)).await {
+        match read {
+            Ok(0) => {
+                closed = true;
+                break;
             }
-            if !pending.is_empty() && socket.can_send() {
-                let n = socket.send_slice(&pending).map_err(|e| format!("tcp send: {e}"))?;
-                pending.drain(..n);
-            }
-            while socket.can_recv() {
-                let n = socket.recv_slice(&mut buf).map_err(|e| format!("tcp recv: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                let mut input = &buf[..n];
-                while !input.is_empty() {
-                    tls.read_tls(&mut input).map_err(|e| format!("TLS read: {e}"))?;
-                    tls.process_new_packets().map_err(|e| format!("TLS: {e}"))?;
-                    // rustls stops taking records once its plaintext buffer is full.
-                    closed |= body.drain(&mut tls)?;
+            Ok(n) => {
+                first_byte.get_or_insert_with(Instant::now);
+                total += n;
+                if kept.len() < 8192 {
+                    kept.extend_from_slice(&buf[..n]);
                 }
             }
-            if !tls.is_handshaking() && !sent_request {
-                tls.writer()
-                    .write_all(request.as_bytes())
-                    .map_err(|e| format!("TLS: {e}"))?;
-                sent_request = true;
+            // Servers that close without close_notify still sent the whole response.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                closed = true;
+                break;
             }
-            closed |= body.drain(&mut tls)?;
+            Err(e) => return Err(format!("receive: {e}")),
         }
-        if closed {
-            break;
-        }
-        net.wait().await;
     }
-    net.sockets.get_mut::<TcpSocket>(handle).abort();
-    net.pump().await?;
-    net.sockets.remove(handle);
-    if body.total == 0 {
+    if total == 0 {
         return Err(format!("no response from {host} within 25 s"));
     }
-    let text = String::from_utf8_lossy(&body.kept);
+    let text = String::from_utf8_lossy(&kept);
     let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let preview: String = rest.chars().take(600).collect();
-    let secs = body.first_byte.map_or(0.0, |t| t.elapsed().as_secs_f64()).max(0.001);
+    let secs = first_byte.map_or(0.0, |t: Instant| t.elapsed().as_secs_f64()).max(0.001);
     Ok(format!(
-        "{head}\n\n{preview}\n--- {} bytes, {:.2} MB/s{}",
-        body.total,
-        body.total as f64 / secs / 1e6,
+        "{head}\n\n{preview}\n--- {total} bytes, {:.2} MB/s{}",
+        total as f64 / secs / 1e6,
         if closed { "" } else { " (cut off at 25 s)" }
     ))
 }
@@ -1066,81 +1103,17 @@ pub async fn probe(config_path: &Path, urls: &[String]) -> Result<(), String> {
         tunnel.push.comp_lzo
     );
     println!("pushed: {}", tunnel.push.options.join(","));
-
-    let OvpnTunnel { push, mut reader, writer, keys } = tunnel;
-    let (tx, rx) = mpsc::unbounded_channel();
-    let opener = Opener { keys: keys.clone() };
-    // [IP packets, pings, dropped]
-    let counts = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
-    let reader_counts = counts.clone();
-    let reader_task = tokio::spawn(async move {
-        loop {
-            let Ok(packet) = read_frame(&mut reader).await else { break };
-            let opcode = packet.first().map(|b| b >> 3);
-            if !matches!(opcode, Some(P_DATA_V1 | P_DATA_V2)) {
-                continue; // control traffic after the handshake (acks, keepalives)
-            }
-            match opener.open(&packet) {
-                Ok(Opened::Ip(ip)) => {
-                    reader_counts[0].fetch_add(1, Ordering::Relaxed);
-                    if tx.send(ip).is_err() {
-                        break;
-                    }
-                }
-                Ok(Opened::Ping) => {
-                    reader_counts[1].fetch_add(1, Ordering::Relaxed);
-                }
-                Err(reason) => {
-                    if reader_counts[2].fetch_add(1, Ordering::Relaxed) < 3 {
-                        eprintln!("dropped data packet: {reason}");
-                    }
-                }
-            }
-        }
-    });
-
-    let mut device = Queues::default();
-    let mut iface_config = IfaceConfig::new(HardwareAddress::Ip);
-    iface_config.random_seed = u64::from_le_bytes(random_bytes());
-    let mut iface = Interface::new(iface_config, &mut device, SmolInstant::from_micros(0));
-    let ip = push.local_ip.octets();
-    let addr = IpAddress::v4(ip[0], ip[1], ip[2], ip[3]);
-    iface.update_ip_addrs(|addrs| {
-        let _ = addrs.push(IpCidr::new(addr, 32));
-    });
-    let _ = iface
-        .routes_mut()
-        .add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]));
-    let mut net = Net {
-        iface,
-        device,
-        sockets: SocketSet::new(Vec::new()),
-        started: Instant::now(),
-        rx,
-        writer,
-        sealer: Sealer { keys: keys.clone(), packet_id: 0 },
-        last_ping: Instant::now(),
-        ping_every: push.ping,
-        next_port: 40000 + (u16::from_le_bytes(random_bytes()) % 20000),
-    };
-
+    let exit = TunnelExit::start_ovpn(tunnel)?;
     for url in urls {
         let started = Instant::now();
         println!("\n=== {url}");
-        match fetch(&mut net, url).await {
+        match fetch(&exit, url).await {
             Ok(text) => println!("{text}\n--- {} ms", started.elapsed().as_millis()),
             Err(err) => println!("error: {err}"),
         }
     }
-    println!(
-        "\nreceived {} IP packets, {} pings, dropped {}; sent {} data packets{}",
-        counts[0].load(Ordering::Relaxed),
-        counts[1].load(Ordering::Relaxed),
-        counts[2].load(Ordering::Relaxed),
-        net.sealer.packet_id,
-        if keys.swapped.load(Ordering::Relaxed) { " (server used the reverse key direction)" } else { "" }
-    );
-    reader_task.abort();
+    println!("\nstatus: {:?}", exit.status());
+    exit.shutdown();
     Ok(())
 }
 
@@ -1200,7 +1173,7 @@ mod tests {
         let server = parse_server_key_method(&msg).unwrap().unwrap();
         assert_eq!((server.random1, server.random2, server.len), ([1u8; 32], [2u8; 32], msg.len()));
 
-        let options: Vec<String> = "route-gateway 10.211.254.254,topology subnet,ping 10,ifconfig 10.211.1.5 255.255.0.0,peer-id 3,comp-lzo no"
+        let options: Vec<String> = "route-gateway 10.211.254.254,topology subnet,ping 3,ping-restart 10,ifconfig 10.211.1.5 255.255.0.0,peer-id 3,comp-lzo no"
             .split(',')
             .map(str::to_string)
             .collect();
@@ -1208,5 +1181,6 @@ mod tests {
         assert_eq!(push.local_ip, Ipv4Addr::new(10, 211, 1, 5));
         assert_eq!(push.peer_id, Some(3));
         assert!(push.comp_lzo);
+        assert_eq!((push.ping, push.ping_restart), (Duration::from_secs(3), Duration::from_secs(10)));
     }
 }

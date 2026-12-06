@@ -1,75 +1,30 @@
-//! Embedded userspace WireGuard exit.
-//!
-//! A single background task owns a boringtun [`Tunn`], an unconnected UDP
-//! socket aimed at the configured endpoint, and a smoltcp interface. TCP
-//! connections dialled through this module are carried inside the tunnel; the
-//! host never installs routes or opens a utun device.
+//! Embedded userspace WireGuard exit: config parsing and the boringtun [`WgLink`] that
+//! carries the tunnel's IP packets for [`TunnelExit`].
 //!
 //! The UDP socket is deliberately *unconnected* so it survives macOS network
 //! changes (Wi-Fi switches, sleep/wake): boringtun timer traffic keeps going out
 //! with `send_to`, and datagrams from any source other than the configured
 //! endpoint are ignored.
 
-use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer};
-use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, watch};
 
-/// How often tunnel timers (handshake retries, keepalives, retransmits) run.
-const TICK: Duration = Duration::from_millis(100);
+use crate::tunnel::{
+    validate_tunnel_address, Link, TunDevice, TunnelExit, TunnelStatus, BATCH, PACKET_BUF,
+};
+
 /// A handshake younger than this counts as an established tunnel.
 const HANDSHAKE_FRESH: Duration = Duration::from_secs(180);
 /// IP MTU advertised to smoltcp. WireGuard adds at most 32 bytes on the wire.
-const MTU: usize = 1420;
-/// Per-direction smoltcp TCP buffer.
-const TCP_BUFFER: usize = 256 * 1024;
-/// Stop pulling from a socket once this much data is queued for the reader.
-const READ_HIGH_WATER: usize = 256 * 1024;
-/// Resume pulling once the reader drains below this.
-const READ_LOW_WATER: usize = 64 * 1024;
-/// Size of one buffered read chunk handed to a [`WgStream`].
-const READ_CHUNK: usize = 16 * 1024;
-/// Large enough for any IPv4/IPv6 packet plus WireGuard framing.
-const WG_BUF: usize = 65536;
-/// Per-call write chunk admitted into the tunnel at once.
-const WRITE_CHUNK: usize = 16 * 1024;
-/// Maximum number of simultaneously dialled TCP connections.
-const MAX_CONNECTIONS: usize = 256;
-/// First ephemeral local port used for tunnel connections.
-const PORT_RANGE_START: u16 = 49152;
-/// Number of ports in the ephemeral range (49152..=65535).
-const PORT_COUNT: u32 = 16384;
-/// Upper bound on idle socket close before forcing an abort.
-const LINGER: Duration = Duration::from_secs(2);
-/// Abort a connection that stops making progress for this long.
-const TCP_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(60);
-/// Keepalive probe interval for tunnel TCP sockets.
-const TCP_KEEPALIVE: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(30);
-/// Maximum number of recycled packet buffers kept per direction.
-const POOL_CAP: usize = 128;
-/// Datagrams/commands handled per wakeup before servicing the stack.
-const BATCH: usize = 32;
-/// Longest wait for a fresh handshake before a dial fails fast.
-const HANDSHAKE_GATE: Duration = Duration::from_secs(5);
+pub(crate) const MTU: usize = 1420;
 
 /// Parsed WireGuard configuration for the single exit peer.
 ///
@@ -123,19 +78,6 @@ fn parse_ip(value: &str) -> Result<IpAddr, String> {
     value
         .parse()
         .map_err(|_| "invalid Address entry: expected an IP address".to_string())
-}
-
-/// Mirror the address acceptance rules smoltcp's `check_ip_addrs` enforces
-/// before `Interface::update_ip_addrs`, so a config can never panic the pump.
-fn validate_tunnel_address(ip: IpAddr) -> Result<(), String> {
-    let rejected = match ip {
-        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast(),
-        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
-    };
-    if rejected {
-        return Err("Address must be a unicast address".to_string());
-    }
-    Ok(())
 }
 
 impl WgConfig {
@@ -267,81 +209,12 @@ impl WgConfig {
     }
 }
 
-/// Observable state of the WireGuard exit.
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct WgStatus {
-    /// `"connecting"`, `"up"` or `"error"`.
-    pub state: &'static str,
-    /// Seconds since the last completed handshake, if any.
-    pub last_handshake_secs_ago: Option<u64>,
-    /// Last transport or handshake failure, if any.
-    pub error: Option<String>,
-}
-
-impl WgStatus {
-    fn connecting() -> Self {
-        WgStatus {
-            state: "connecting",
-            last_handshake_secs_ago: None,
-            error: None,
-        }
-    }
-}
-
-type ConnectResult = io::Result<WgStream>;
-
-enum Command {
-    Connect {
-        dst: SocketAddr,
-        timeout: Duration,
-        reply: oneshot::Sender<ConnectResult>,
-    },
-    Write {
-        id: u64,
-        data: Vec<u8>,
-        ack: oneshot::Sender<io::Result<()>>,
-    },
-    Shutdown {
-        id: u64,
-    },
-    Close {
-        id: u64,
-    },
-    /// The reader drained its queue; wake the pump to pull more from smoltcp.
-    ReadWake,
-    /// Network changed: emit a fresh handshake initiation immediately.
-    InitiateHandshake,
-}
-
-struct Inner {
-    ctl: mpsc::UnboundedSender<Command>,
-    status: Arc<Mutex<WgStatus>>,
-    /// True while the last handshake is younger than [`HANDSHAKE_FRESH`].
-    up: watch::Sender<bool>,
-    has_v4: bool,
-    has_v6: bool,
-    shutdown: watch::Sender<bool>,
-    stopped: Arc<AtomicBool>,
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
-    }
-}
-
-/// Handle to the running exit task.
-#[derive(Clone)]
-pub struct WgExit {
-    inner: Arc<Inner>,
-}
-
-impl WgExit {
-    /// Bind a UDP socket and spawn the tunnel pump on the current Tokio runtime.
+impl TunnelExit {
+    /// Bind a UDP socket and spawn the WireGuard tunnel on the current Tokio runtime.
     ///
     /// The socket is left unconnected so it survives host network changes; all
     /// traffic is aimed at the configured endpoint with `send_to`.
-    pub fn start(cfg: WgConfig) -> Result<WgExit, String> {
+    pub fn start_wg(cfg: WgConfig) -> Result<TunnelExit, String> {
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| "WireGuard exit requires a Tokio runtime".to_string())?;
         let bind_addr = if cfg.endpoint.is_ipv4() {
@@ -359,402 +232,40 @@ impl WgExit {
             .map_err(|err| format!("register WireGuard UDP socket: {err}"))?;
         start_on(cfg, udp, handle)
     }
-
-    /// Whether the configured tunnel has an Address of `ip`'s family.
-    pub fn supports_ip(&self, ip: IpAddr) -> bool {
-        match ip {
-            IpAddr::V4(_) => self.inner.has_v4,
-            IpAddr::V6(_) => self.inner.has_v6,
-        }
-    }
-
-    /// Open a TCP stream to `dst` through the tunnel.
-    ///
-    /// If the tunnel has no fresh handshake yet, waits up to
-    /// `min(timeout, 5s)` for one before spending a TCP socket on the dial.
-    pub async fn connect(&self, dst: SocketAddr, timeout: Duration) -> io::Result<WgStream> {
-        if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "WireGuard exit is shut down",
-            ));
-        }
-        if !*self.inner.up.borrow() {
-            let mut up = self.inner.up.subscribe();
-            let wait = timeout.min(HANDSHAKE_GATE);
-            let established = tokio::time::timeout(wait, async {
-                loop {
-                    if *up.borrow_and_update() {
-                        return true;
-                    }
-                    if up.changed().await.is_err() {
-                        return false;
-                    }
-                }
-            })
-            .await
-            .unwrap_or(false);
-            if !established {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "WireGuard handshake not established",
-                ));
-            }
-        }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner
-            .ctl
-            .send(Command::Connect {
-                dst,
-                timeout,
-                reply: reply_tx,
-            })
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::NotConnected, "WireGuard exit is shut down")
-            })?;
-        match tokio::time::timeout(timeout + Duration::from_secs(1), reply_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "WireGuard exit stopped",
-            )),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "WireGuard connect timed out",
-            )),
-        }
-    }
-
-    /// Snapshot the tunnel state.
-    pub fn status(&self) -> WgStatus {
-        match self.inner.status.lock() {
-            Ok(status) => status.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
-
-    /// Ask the pump to emit a fresh handshake initiation on the next service.
-    pub fn initiate_handshake(&self) {
-        if !self.inner.stopped.load(Ordering::Acquire) {
-            let _ = self.inner.ctl.send(Command::InitiateHandshake);
-        }
-    }
-
-    /// Stop the pump task. Subsequent connects fail.
-    pub fn shutdown(&self) {
-        self.inner.stopped.store(true, Ordering::Release);
-        let _ = self.inner.shutdown.send(true);
-    }
 }
 
 fn start_on(
     cfg: WgConfig,
     udp: UdpSocket,
     handle: tokio::runtime::Handle,
-) -> Result<WgExit, String> {
-    let status = Arc::new(Mutex::new(WgStatus::connecting()));
-    let stopped = Arc::new(AtomicBool::new(false));
-    let has_v4 = cfg.address_v4.is_some();
-    let has_v6 = cfg.address_v6.is_some();
-    let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (up_tx, _up_rx) = watch::channel(false);
-    let pump = Pump::new(
-        cfg,
-        udp,
-        ctl_rx,
-        shutdown_rx,
-        status.clone(),
-        stopped.clone(),
-        ctl_tx.clone(),
-        up_tx.clone(),
-    )?;
-    handle.spawn(async move { pump.run().await });
-    Ok(WgExit {
-        inner: Arc::new(Inner {
-            ctl: ctl_tx,
-            status,
-            up: up_tx,
-            has_v4,
-            has_v6,
-            shutdown: shutdown_tx,
-            stopped,
-        }),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// smoltcp virtual device
-// ---------------------------------------------------------------------------
-
-/// A medium-IP device whose inbound queue is fed from decapsulated WireGuard
-/// payloads and whose outbound queue is drained into boringtun.
-#[derive(Default)]
-struct TunDevice {
-    rx: VecDeque<Vec<u8>>,
-    rx_free: Vec<Vec<u8>>,
-    tx: VecDeque<Vec<u8>>,
-    tx_free: Vec<Vec<u8>>,
-}
-
-impl TunDevice {
-    fn recycle_tx(&mut self, buffer: Vec<u8>) {
-        if buffer.capacity() <= WG_BUF && self.tx_free.len() < POOL_CAP {
-            self.tx_free.push(buffer);
-        }
+) -> Result<TunnelExit, String> {
+    if cfg.address_v4.is_none() && cfg.address_v6.is_none() {
+        return Err("WireGuard config has no tunnel Address".to_string());
     }
-
-    fn push_rx(&mut self, packet: &[u8]) {
-        let mut buffer = self.rx_free.pop().unwrap_or_default();
-        buffer.clear();
-        buffer.extend_from_slice(packet);
-        self.rx.push_back(buffer);
-    }
-}
-
-struct TunRxToken<'a> {
-    buffer: Vec<u8>,
-    free: &'a mut Vec<Vec<u8>>,
-}
-
-impl RxToken for TunRxToken<'_> {
-    fn consume<R, F>(self, f: F) -> R
-    where
-        F: FnOnce(&[u8]) -> R,
+    for ip in [
+        cfg.address_v4.map(IpAddr::V4),
+        cfg.address_v6.map(IpAddr::V6),
+    ]
+    .into_iter()
+    .flatten()
     {
-        f(&self.buffer)
+        validate_tunnel_address(ip)?;
     }
+    let (address_v4, address_v6) = (cfg.address_v4, cfg.address_v6);
+    let link = Link::Wg(Box::new(WgLink::new(cfg, udp)));
+    Ok(TunnelExit::spawn(link, address_v4, address_v6, handle))
 }
 
-impl Drop for TunRxToken<'_> {
-    fn drop(&mut self) {
-        let buffer = std::mem::take(&mut self.buffer);
-        if buffer.capacity() <= WG_BUF && self.free.len() < POOL_CAP {
-            self.free.push(buffer);
-        }
-    }
-}
-
-struct TunTxToken<'a> {
-    buffer: Vec<u8>,
-    out: &'a mut VecDeque<Vec<u8>>,
-}
-
-impl TxToken for TunTxToken<'_> {
-    fn consume<R, F>(mut self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        self.buffer.clear();
-        self.buffer.resize(len, 0);
-        let result = f(&mut self.buffer);
-        self.out.push_back(self.buffer);
-        result
-    }
-}
-
-impl Device for TunDevice {
-    type RxToken<'a> = TunRxToken<'a>;
-    type TxToken<'a> = TunTxToken<'a>;
-
-    fn receive(
-        &mut self,
-        _timestamp: SmolInstant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let packet = self.rx.pop_front()?;
-        let buffer = self.tx_free.pop().unwrap_or_default();
-        Some((
-            TunRxToken {
-                buffer: packet,
-                free: &mut self.rx_free,
-            },
-            TunTxToken {
-                buffer,
-                out: &mut self.tx,
-            },
-        ))
-    }
-
-    fn transmit(&mut self, _timestamp: SmolInstant) -> Option<Self::TxToken<'_>> {
-        let buffer = self.tx_free.pop().unwrap_or_default();
-        Some(TunTxToken {
-            buffer,
-            out: &mut self.tx,
-        })
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = Medium::Ip;
-        caps.max_transmission_unit = MTU;
-        caps
-    }
-}
-
-struct Stack {
-    iface: Interface,
-    device: TunDevice,
-    sockets: SocketSet<'static>,
-    started: Instant,
-}
-
-impl Stack {
-    fn new(cfg: &WgConfig) -> Stack {
-        let mut device = TunDevice::default();
-        let mut iface_config = IfaceConfig::new(HardwareAddress::Ip);
-        iface_config.random_seed = random_seed();
-        let mut iface = Interface::new(iface_config, &mut device, SmolInstant::from_micros(0));
-        iface.update_ip_addrs(|addrs| {
-            if let Some(v4) = cfg.address_v4 {
-                let octets = v4.octets();
-                let addr = IpAddress::v4(octets[0], octets[1], octets[2], octets[3]);
-                let _ = addrs.push(IpCidr::new(addr, 32));
-            }
-            if let Some(v6) = cfg.address_v6 {
-                let segments = v6.segments();
-                let addr = IpAddress::v6(
-                    segments[0],
-                    segments[1],
-                    segments[2],
-                    segments[3],
-                    segments[4],
-                    segments[5],
-                    segments[6],
-                    segments[7],
-                );
-                let _ = addrs.push(IpCidr::new(addr, 128));
-            }
-        });
-        // This is a point-to-point medium: a default route via our own tunnel
-        // address makes smoltcp emit every destination over the device.
-        if let Some(v4) = cfg.address_v4 {
-            let octets = v4.octets();
-            let gateway =
-                smoltcp::wire::Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]);
-            let _ = iface.routes_mut().add_default_ipv4_route(gateway);
-        }
-        if let Some(v6) = cfg.address_v6 {
-            let segments = v6.segments();
-            let gateway = smoltcp::wire::Ipv6Address::new(
-                segments[0],
-                segments[1],
-                segments[2],
-                segments[3],
-                segments[4],
-                segments[5],
-                segments[6],
-                segments[7],
-            );
-            let _ = iface.routes_mut().add_default_ipv6_route(gateway);
-        }
-        Stack {
-            iface,
-            device,
-            sockets: SocketSet::new(Vec::new()),
-            started: Instant::now(),
-        }
-    }
-
-    fn now(&self) -> SmolInstant {
-        let micros = self.started.elapsed().as_micros().min(i64::MAX as u128) as i64;
-        SmolInstant::from_micros(micros)
-    }
-
-    fn poll(&mut self) {
-        let now = self.now();
-        self.iface.poll(now, &mut self.device, &mut self.sockets);
-    }
-}
-
-fn random_seed() -> u64 {
-    let clock = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    clock ^ (u64::from(std::process::id())).rotate_left(32)
-}
-
-// ---------------------------------------------------------------------------
-// Shared read queue
-// ---------------------------------------------------------------------------
-
-struct ReadState {
-    chunks: VecDeque<Vec<u8>>,
-    bytes: usize,
-    eof: bool,
-    /// Set by the pump when it stopped at the high-water mark; cleared when the
-    /// reader crosses below the low-water mark and asks for more.
-    paused: bool,
-    error: Option<(io::ErrorKind, String)>,
-    waker: Option<Waker>,
-}
-
-fn lock_read(read: &Mutex<ReadState>) -> std::sync::MutexGuard<'_, ReadState> {
-    read.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn mark_read_eof(read: &Mutex<ReadState>) {
-    let mut state = lock_read(read);
-    state.eof = true;
-    if let Some(waker) = state.waker.take() {
-        waker.wake();
-    }
-}
-
-fn fail_read(read: &Mutex<ReadState>, kind: io::ErrorKind, message: impl Into<String>) {
-    let mut state = lock_read(read);
-    state.error = Some((kind, message.into()));
-    state.eof = true;
-    if let Some(waker) = state.waker.take() {
-        waker.wake();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Pump
-// ---------------------------------------------------------------------------
-
-struct WriteItem {
-    data: Vec<u8>,
-    offset: usize,
-    ack: Option<oneshot::Sender<io::Result<()>>>,
-}
-
-struct Conn {
-    handle: SocketHandle,
-    local_port: u16,
-    read: Arc<Mutex<ReadState>>,
-    writes: VecDeque<WriteItem>,
-    reply: Option<oneshot::Sender<ConnectResult>>,
-    established: bool,
-    deadline: Instant,
-    local_shutdown: bool,
-    /// The receive half is finished (clean FIN or fatal reset); stop reading.
-    remote_eof: bool,
-    /// Set when the owning [`WgStream`] was dropped.
-    dropped: bool,
-    /// Deadline for a graceful close before forcing an abort.
-    linger: Option<Instant>,
-    /// `socket.close()` has already been issued.
-    close_sent: bool,
-}
-
-impl Conn {
-    fn fail_writes(&mut self, kind: io::ErrorKind, message: &str) {
-        for item in self.writes.drain(..) {
-            if let Some(ack) = item.ack {
-                let _ = ack.send(Err(io::Error::new(kind, message.to_string())));
-            }
-        }
-    }
-}
-
-struct PumpError {
+struct LinkError {
     message: String,
     from_udp_send: bool,
 }
 
-struct Pump {
+/// What [`WgLink::input`] received: a datagram length and source in the link's buffer.
+pub(crate) type WgInput = io::Result<(usize, SocketAddr)>;
+
+/// boringtun over an unconnected UDP socket.
+pub(crate) struct WgLink {
     tunn: Tunn,
     private_key: StaticSecret,
     peer_public_key: PublicKey,
@@ -762,23 +273,13 @@ struct Pump {
     keepalive: Option<u16>,
     udp: UdpSocket,
     endpoint: SocketAddr,
-    address_v4: Option<Ipv4Addr>,
-    address_v6: Option<Ipv6Addr>,
-    stack: Stack,
-    ctl_rx: mpsc::UnboundedReceiver<Command>,
-    shutdown_rx: watch::Receiver<bool>,
-    status: Arc<Mutex<WgStatus>>,
-    stopped: Arc<AtomicBool>,
-    stream_ctl: mpsc::UnboundedSender<Command>,
-    up: watch::Sender<bool>,
-    conns: HashMap<u64, Conn>,
-    next_id: u64,
-    next_port: u16,
     udp_buf: Vec<u8>,
     scratch: Vec<u8>,
     send_buf: Vec<u8>,
-    error: Option<PumpError>,
-    /// A handshake initiation must be emitted on the next service.
+    error: Option<LinkError>,
+    /// The session expired; connections inside it must fail.
+    session_reset: bool,
+    /// A handshake initiation must be emitted on the next tick.
     need_handshake: bool,
     /// The pending initiation must be sent even if one is already in flight (network changed:
     /// the old one went out on a path that may no longer exist).
@@ -789,31 +290,8 @@ struct Pump {
     last_handshake_age: Option<Duration>,
 }
 
-impl Pump {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        cfg: WgConfig,
-        udp: UdpSocket,
-        ctl_rx: mpsc::UnboundedReceiver<Command>,
-        shutdown_rx: watch::Receiver<bool>,
-        status: Arc<Mutex<WgStatus>>,
-        stopped: Arc<AtomicBool>,
-        stream_ctl: mpsc::UnboundedSender<Command>,
-        up: watch::Sender<bool>,
-    ) -> Result<Pump, String> {
-        if cfg.address_v4.is_none() && cfg.address_v6.is_none() {
-            return Err("WireGuard config has no tunnel Address".to_string());
-        }
-        for ip in [
-            cfg.address_v4.map(IpAddr::V4),
-            cfg.address_v6.map(IpAddr::V6),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            validate_tunnel_address(ip)?;
-        }
-        let stack = Stack::new(&cfg);
+impl WgLink {
+    fn new(cfg: WgConfig, udp: UdpSocket) -> WgLink {
         let tunn = Tunn::new(
             cfg.private_key.clone(),
             cfg.peer_public_key,
@@ -822,7 +300,7 @@ impl Pump {
             1,
             None,
         );
-        Ok(Pump {
+        WgLink {
             tunn,
             private_key: cfg.private_key,
             peer_public_key: cfg.peer_public_key,
@@ -830,73 +308,109 @@ impl Pump {
             keepalive: cfg.persistent_keepalive,
             udp,
             endpoint: cfg.endpoint,
-            address_v4: cfg.address_v4,
-            address_v6: cfg.address_v6,
-            stack,
-            ctl_rx,
-            shutdown_rx,
-            status,
-            stopped,
-            stream_ctl,
-            up,
-            conns: HashMap::new(),
-            next_id: 1,
-            next_port: PORT_RANGE_START + (random_seed() % u64::from(PORT_COUNT)) as u16,
-            udp_buf: vec![0u8; WG_BUF],
-            scratch: vec![0u8; WG_BUF],
-            send_buf: vec![0u8; WG_BUF],
+            udp_buf: vec![0u8; PACKET_BUF],
+            scratch: vec![0u8; PACKET_BUF],
+            send_buf: vec![0u8; PACKET_BUF],
             error: None,
+            session_reset: false,
             need_handshake: true,
             force_handshake: false,
             handshake_was_fresh: false,
             last_handshake_age: None,
-        })
+        }
     }
 
-    async fn run(mut self) {
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Initiate the handshake immediately instead of waiting for traffic.
-        self.service().await;
-        loop {
-            tokio::select! {
-                _ = self.shutdown_rx.changed() => break,
-                result = self.udp.recv_from(&mut self.udp_buf) => {
-                    match result {
-                        Ok((len, source)) => {
-                            self.on_datagram(len, source).await;
-                            // Drain a bounded batch so a packet flood cannot
-                            // starve commands or timers.
-                            for _ in 1..BATCH {
-                                match self.udp.try_recv_from(&mut self.udp_buf) {
-                                    Ok((len, source)) => self.on_datagram(len, source).await,
-                                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                                    Err(err) => {
-                                        self.record_error(format!("WireGuard UDP receive: {err}"));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => self.record_error(format!("WireGuard UDP receive: {err}")),
-                    }
-                }
-                command = self.ctl_rx.recv() => {
-                    let Some(command) = command else { break };
-                    self.handle_command(command);
-                    for _ in 1..BATCH {
-                        match self.ctl_rx.try_recv() {
-                            Ok(command) => self.handle_command(command),
-                            Err(_) => break,
+    /// Cancel safe: `recv_from` only completes with a datagram in `udp_buf`.
+    pub(crate) async fn input(&mut self) -> WgInput {
+        self.udp.recv_from(&mut self.udp_buf).await
+    }
+
+    pub(crate) async fn handle(&mut self, input: WgInput, device: &mut TunDevice) {
+        match input {
+            Ok((len, source)) => {
+                self.on_datagram(len, source, device).await;
+                // Drain a bounded batch so a packet flood cannot starve commands or timers.
+                for _ in 1..BATCH {
+                    match self.udp.try_recv_from(&mut self.udp_buf) {
+                        Ok((len, source)) => self.on_datagram(len, source, device).await,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            self.record_error(format!("WireGuard UDP receive: {err}"));
+                            break;
                         }
                     }
                 }
-                _ = tick.tick() => {}
             }
-            self.service().await;
+            Err(err) => self.record_error(format!("WireGuard UDP receive: {err}")),
         }
-        self.close_all();
-        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn on_tick(&mut self, device: &mut TunDevice) {
+        if self.need_handshake {
+            self.send_handshake_initiation(device).await;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result = self.tunn.update_timers(&mut scratch);
+        self.handle_tunn_result(result, device).await;
+        self.scratch = scratch;
+        if self.need_handshake {
+            self.send_handshake_initiation(device).await;
+        }
+    }
+
+    async fn send_handshake_initiation(&mut self, device: &mut TunDevice) {
+        self.need_handshake = false;
+        let force = std::mem::take(&mut self.force_handshake);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result = self.tunn.format_handshake_initiation(&mut scratch, force);
+        self.handle_tunn_result(result, device).await;
+        self.scratch = scratch;
+    }
+
+    pub(crate) async fn send_ip(&mut self, packet: &[u8], device: &mut TunDevice) {
+        let mut out = std::mem::take(&mut self.send_buf);
+        let result = self.tunn.encapsulate(packet, &mut out);
+        self.handle_tunn_result(result, device).await;
+        self.send_buf = out;
+    }
+
+    pub(crate) fn initiate_handshake(&mut self) {
+        self.need_handshake = true;
+        self.force_handshake = true;
+    }
+
+    pub(crate) fn take_reset(&mut self) -> Option<&'static str> {
+        std::mem::take(&mut self.session_reset).then_some("WireGuard session expired")
+    }
+
+    pub(crate) fn refresh(&mut self) -> (TunnelStatus, bool) {
+        let (age, ..) = self.tunn.stats();
+        let secs = age.map(|duration| duration.as_secs());
+        let fresh = secs.is_some_and(|secs| secs <= HANDSHAKE_FRESH.as_secs());
+        // A completed handshake (first or rekey) clears stale transport errors.
+        if fresh && !self.handshake_was_fresh {
+            self.error = None;
+        }
+        if let (Some(age), Some(previous)) = (age, self.last_handshake_age) {
+            if age < previous {
+                self.error = None;
+            }
+        }
+        self.last_handshake_age = age;
+        self.handshake_was_fresh = fresh;
+        let state = if self.error.is_some() {
+            "error"
+        } else if fresh {
+            "up"
+        } else {
+            "connecting"
+        };
+        let status = TunnelStatus {
+            state,
+            last_handshake_secs_ago: secs,
+            error: self.error.as_ref().map(|e| e.message.clone()),
+        };
+        (status, fresh)
     }
 
     fn reset_tunnel(&mut self) {
@@ -911,43 +425,11 @@ impl Pump {
         self.need_handshake = true;
         self.handshake_was_fresh = false;
         self.last_handshake_age = None;
-        for (_, mut conn) in self.conns.drain() {
-            self.stack.sockets.remove(conn.handle);
-            if let Some(reply) = conn.reply.take() {
-                let _ = reply.send(Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "WireGuard session expired",
-                )));
-            }
-            conn.fail_writes(io::ErrorKind::ConnectionReset, "WireGuard session expired");
-            fail_read(
-                &conn.read,
-                io::ErrorKind::ConnectionReset,
-                "WireGuard session expired",
-            );
-        }
-    }
-
-    fn close_all(&mut self) {
-        for (_, mut conn) in self.conns.drain() {
-            self.stack.sockets.remove(conn.handle);
-            if let Some(reply) = conn.reply.take() {
-                let _ = reply.send(Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "WireGuard exit stopped",
-                )));
-            }
-            conn.fail_writes(io::ErrorKind::ConnectionAborted, "WireGuard exit stopped");
-            fail_read(
-                &conn.read,
-                io::ErrorKind::ConnectionAborted,
-                "WireGuard exit stopped",
-            );
-        }
+        self.session_reset = true;
     }
 
     fn record_error(&mut self, message: String) {
-        self.error = Some(PumpError {
+        self.error = Some(LinkError {
             message,
             from_udp_send: false,
         });
@@ -961,7 +443,7 @@ impl Pump {
                 }
             }
             Err(err) => {
-                self.error = Some(PumpError {
+                self.error = Some(LinkError {
                     message: format!("WireGuard UDP send: {err}"),
                     from_udp_send: true,
                 });
@@ -969,38 +451,7 @@ impl Pump {
         }
     }
 
-    async fn service(&mut self) {
-        self.pump_timers().await;
-        self.poll_and_flush().await;
-        self.process_sockets();
-        self.poll_and_flush().await;
-        self.refresh_status();
-    }
-
-    async fn pump_timers(&mut self) {
-        if self.need_handshake {
-            self.need_handshake = false;
-            let force = std::mem::take(&mut self.force_handshake);
-            let mut scratch = std::mem::take(&mut self.scratch);
-            let result = self.tunn.format_handshake_initiation(&mut scratch, force);
-            self.handle_tunn_result(result).await;
-            self.scratch = scratch;
-        }
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let result = self.tunn.update_timers(&mut scratch);
-        self.handle_tunn_result(result).await;
-        self.scratch = scratch;
-        if self.need_handshake {
-            self.need_handshake = false;
-            let force = std::mem::take(&mut self.force_handshake);
-            let mut scratch = std::mem::take(&mut self.scratch);
-            let result = self.tunn.format_handshake_initiation(&mut scratch, force);
-            self.handle_tunn_result(result).await;
-            self.scratch = scratch;
-        }
-    }
-
-    async fn on_datagram(&mut self, len: usize, source: SocketAddr) {
+    async fn on_datagram(&mut self, len: usize, source: SocketAddr, device: &mut TunDevice) {
         if source != self.endpoint {
             return;
         }
@@ -1016,7 +467,7 @@ impl Pump {
                     result = self.tunn.decapsulate(None, &[], &mut scratch);
                 }
                 other => {
-                    self.handle_tunn_result(other).await;
+                    self.handle_tunn_result(other, device).await;
                     break;
                 }
             }
@@ -1024,7 +475,7 @@ impl Pump {
         self.scratch = scratch;
     }
 
-    async fn handle_tunn_result(&mut self, result: TunnResult<'_>) {
+    async fn handle_tunn_result(&mut self, result: TunnResult<'_>, device: &mut TunDevice) {
         match result {
             TunnResult::Done => {}
             TunnResult::Err(WireGuardError::ConnectionExpired) => {
@@ -1058,694 +509,9 @@ impl Pump {
             TunnResult::WriteToTunnelV4(packet, _) | TunnResult::WriteToTunnelV6(packet, _) => {
                 // Authenticated data proves the session is healthy.
                 self.error = None;
-                self.stack.device.push_rx(packet);
+                device.push_rx(packet);
             }
         }
-    }
-
-    async fn poll_and_flush(&mut self) {
-        self.stack.poll();
-        while let Some(packet) = self.stack.device.tx.pop_front() {
-            let mut out = std::mem::take(&mut self.send_buf);
-            let result = self.tunn.encapsulate(&packet, &mut out);
-            self.handle_tunn_result(result).await;
-            self.send_buf = out;
-            self.stack.device.recycle_tx(packet);
-        }
-    }
-
-    fn handle_command(&mut self, command: Command) {
-        match command {
-            Command::Connect {
-                dst,
-                timeout,
-                reply,
-            } => self.start_connect(dst, timeout, reply),
-            Command::Write { id, data, ack } => {
-                let Some(conn) = self.conns.get_mut(&id) else {
-                    let _ = ack.send(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "WireGuard stream is closed",
-                    )));
-                    return;
-                };
-                if conn.local_shutdown || conn.dropped {
-                    let _ = ack.send(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "WireGuard stream is shut down",
-                    )));
-                    return;
-                }
-                conn.writes.push_back(WriteItem {
-                    data,
-                    offset: 0,
-                    ack: Some(ack),
-                });
-            }
-            Command::Shutdown { id } => {
-                if let Some(conn) = self.conns.get_mut(&id) {
-                    conn.local_shutdown = true;
-                }
-            }
-            Command::Close { id } => {
-                if let Some(conn) = self.conns.get_mut(&id) {
-                    conn.dropped = true;
-                    let socket = self.stack.sockets.get_mut::<TcpSocket>(conn.handle);
-                    let state = socket.state();
-                    let terminal = matches!(state, tcp::State::Closed | tcp::State::TimeWait);
-                    let has_unsent = socket.send_queue() > 0 || !conn.writes.is_empty();
-                    if terminal {
-                        // Already torn down: drain and remove without an RST.
-                    } else if conn.local_shutdown
-                        || conn.close_sent
-                        || has_unsent
-                        || matches!(
-                            state,
-                            tcp::State::FinWait1
-                                | tcp::State::FinWait2
-                                | tcp::State::Closing
-                                | tcp::State::LastAck
-                        )
-                    {
-                        // Graceful: FIN after queued data, bounded linger.
-                        conn.linger = Some(Instant::now() + LINGER);
-                    } else {
-                        // Dropped mid-stream without a shutdown: abort and
-                        // queue the RST before the socket state is discarded.
-                        socket.abort();
-                        self.stack.poll();
-                        conn.linger = Some(Instant::now());
-                    }
-                }
-            }
-            Command::ReadWake => {}
-            Command::InitiateHandshake => {
-                self.need_handshake = true;
-                self.force_handshake = true;
-            }
-        }
-    }
-
-    fn allocate_port(&mut self) -> Option<u16> {
-        let conns = &self.conns;
-        let port = pick_free_port(self.next_port, |port| {
-            conns.values().any(|conn| conn.local_port == port)
-        })?;
-        self.next_port = port;
-        Some(port)
-    }
-
-    fn start_connect(
-        &mut self,
-        dst: SocketAddr,
-        timeout: Duration,
-        reply: oneshot::Sender<ConnectResult>,
-    ) {
-        if self.conns.len() >= MAX_CONNECTIONS {
-            let _ = reply.send(Err(io::Error::other(format!(
-                "WireGuard connection limit ({MAX_CONNECTIONS}) reached"
-            ))));
-            return;
-        }
-        let local_ip = match dst {
-            SocketAddr::V4(_) => match self.address_v4 {
-                Some(addr) => IpAddress::v4(
-                    addr.octets()[0],
-                    addr.octets()[1],
-                    addr.octets()[2],
-                    addr.octets()[3],
-                ),
-                None => {
-                    let _ = reply.send(Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "WireGuard config has no IPv4 tunnel Address",
-                    )));
-                    return;
-                }
-            },
-            SocketAddr::V6(_) => match self.address_v6 {
-                Some(addr) => {
-                    let s = addr.segments();
-                    IpAddress::v6(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
-                }
-                None => {
-                    let _ = reply.send(Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "WireGuard config has no IPv6 tunnel Address",
-                    )));
-                    return;
-                }
-            },
-        };
-        let Some(local_port) = self.allocate_port() else {
-            let _ = reply.send(Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                "WireGuard ephemeral port range exhausted",
-            )));
-            return;
-        };
-        let mut socket = TcpSocket::new(
-            SocketBuffer::new(vec![0u8; TCP_BUFFER]),
-            SocketBuffer::new(vec![0u8; TCP_BUFFER]),
-        );
-        socket.set_timeout(Some(TCP_TIMEOUT));
-        socket.set_keep_alive(Some(TCP_KEEPALIVE));
-        if let Err(err) = socket.connect(
-            self.stack.iface.context(),
-            IpEndpoint::from(dst),
-            (local_ip, local_port),
-        ) {
-            let _ = reply.send(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("WireGuard TCP connect rejected: {err}"),
-            )));
-            return;
-        }
-        let handle = self.stack.sockets.add(socket);
-        let id = self.next_id;
-        self.next_id += 1;
-        self.conns.insert(
-            id,
-            Conn {
-                handle,
-                local_port,
-                read: Arc::new(Mutex::new(ReadState {
-                    chunks: VecDeque::new(),
-                    bytes: 0,
-                    eof: false,
-                    paused: false,
-                    error: None,
-                    waker: None,
-                })),
-                writes: VecDeque::new(),
-                reply: Some(reply),
-                established: false,
-                deadline: Instant::now() + timeout,
-                local_shutdown: false,
-                remote_eof: false,
-                dropped: false,
-                linger: None,
-                close_sent: false,
-            },
-        );
-    }
-
-    fn process_sockets(&mut self) {
-        let conns = &mut self.conns;
-        let sockets = &mut self.stack.sockets;
-        let ctl = self.stream_ctl.clone();
-        let now = Instant::now();
-        let mut remove = Vec::new();
-        let mut need_poll = false;
-
-        for (id, conn) in conns.iter_mut() {
-            let socket = sockets.get_mut::<TcpSocket>(conn.handle);
-            let state = socket.state();
-
-            // ---- connection setup ----
-            if conn.reply.is_some() {
-                if handshake_complete(state) {
-                    let reply = conn.reply.take().expect("checked above");
-                    let stream = WgStream::new(*id, ctl.clone(), conn.read.clone());
-                    if reply.send(Ok(stream)).is_err() {
-                        socket.abort();
-                        need_poll = true;
-                        remove.push(*id);
-                        continue;
-                    }
-                    conn.established = true;
-                } else if matches!(state, tcp::State::Closed | tcp::State::TimeWait) {
-                    if let Some(reply) = conn.reply.take() {
-                        let _ = reply.send(Err(io::Error::new(
-                            io::ErrorKind::ConnectionRefused,
-                            "WireGuard TCP connection refused",
-                        )));
-                    }
-                    socket.abort();
-                    need_poll = true;
-                    remove.push(*id);
-                    continue;
-                } else if now >= conn.deadline {
-                    if let Some(reply) = conn.reply.take() {
-                        let _ = reply.send(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "WireGuard TCP connect timed out",
-                        )));
-                    }
-                    socket.abort();
-                    need_poll = true;
-                    remove.push(*id);
-                    continue;
-                } else {
-                    continue;
-                }
-            }
-
-            if !conn.established {
-                continue;
-            }
-
-            // ---- receive: drain even after Closed while data remains ----
-            if !conn.remote_eof || socket.can_recv() {
-                loop {
-                    let (queued, paused) = {
-                        let read = lock_read(&conn.read);
-                        (read.bytes, read.paused)
-                    };
-                    if !conn.dropped && queued >= READ_HIGH_WATER {
-                        if !paused {
-                            lock_read(&conn.read).paused = true;
-                        }
-                        break;
-                    }
-                    if !socket.can_recv() {
-                        // No buffered data: a zero-length receive classifies
-                        // FIN/RST without allocating a chunk.
-                        match socket.recv_slice(&mut []) {
-                            Ok(_) => break,
-                            Err(tcp::RecvError::Finished) => {
-                                conn.remote_eof = true;
-                                mark_read_eof(&conn.read);
-                                break;
-                            }
-                            Err(tcp::RecvError::InvalidState) => {
-                                conn.remote_eof = true;
-                                fail_read(
-                                    &conn.read,
-                                    io::ErrorKind::ConnectionReset,
-                                    "WireGuard TCP connection reset",
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    let cap = if conn.dropped {
-                        READ_CHUNK
-                    } else {
-                        (READ_HIGH_WATER - queued).min(READ_CHUNK)
-                    };
-                    let mut chunk = vec![0u8; cap];
-                    match socket.recv_slice(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(len) => {
-                            if !conn.dropped {
-                                chunk.truncate(len);
-                                let mut read = lock_read(&conn.read);
-                                read.bytes += len;
-                                read.chunks.push_back(chunk);
-                                if let Some(waker) = read.waker.take() {
-                                    waker.wake();
-                                }
-                            }
-                            // A dropped stream discards unread bytes.
-                        }
-                        Err(tcp::RecvError::Finished) => {
-                            conn.remote_eof = true;
-                            mark_read_eof(&conn.read);
-                            break;
-                        }
-                        Err(tcp::RecvError::InvalidState) => {
-                            conn.remote_eof = true;
-                            fail_read(
-                                &conn.read,
-                                io::ErrorKind::ConnectionReset,
-                                "WireGuard TCP connection reset",
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // ---- transmit queued app data ----
-            if !conn.writes.is_empty() {
-                if socket.may_send() {
-                    while let Some(item) = conn.writes.front_mut() {
-                        if item.offset >= item.data.len() {
-                            let item = conn.writes.pop_front().expect("front exists");
-                            if let Some(ack) = item.ack {
-                                let _ = ack.send(Ok(()));
-                            }
-                            continue;
-                        }
-                        match socket.send_slice(&item.data[item.offset..]) {
-                            Ok(0) => break,
-                            Ok(len) => {
-                                item.offset += len;
-                                if item.offset >= item.data.len() {
-                                    let item = conn.writes.pop_front().expect("front exists");
-                                    if let Some(ack) = item.ack {
-                                        let _ = ack.send(Ok(()));
-                                    }
-                                }
-                            }
-                            Err(tcp::SendError::InvalidState) => {
-                                conn.fail_writes(
-                                    io::ErrorKind::BrokenPipe,
-                                    "WireGuard TCP connection is closed",
-                                );
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    conn.fail_writes(
-                        io::ErrorKind::BrokenPipe,
-                        "WireGuard TCP connection is closed",
-                    );
-                }
-            }
-
-            // ---- initiate FIN once the app side is done ----
-            if conn.writes.is_empty() && !conn.close_sent && (conn.local_shutdown || conn.dropped) {
-                match socket.state() {
-                    tcp::State::Established | tcp::State::CloseWait => socket.close(),
-                    _ => {}
-                }
-                conn.close_sent = true;
-            }
-
-            // ---- terminal states / linger ----
-            let state = socket.state();
-            if matches!(state, tcp::State::Closed | tcp::State::TimeWait) {
-                if socket.can_recv() {
-                    // Keep the socket until its receive buffer reaches the reader.
-                    continue;
-                }
-                if !conn.remote_eof {
-                    conn.remote_eof = true;
-                    if state == tcp::State::TimeWait || conn.dropped {
-                        mark_read_eof(&conn.read);
-                    } else {
-                        fail_read(
-                            &conn.read,
-                            io::ErrorKind::ConnectionReset,
-                            "WireGuard TCP connection reset",
-                        );
-                    }
-                }
-                conn.fail_writes(io::ErrorKind::BrokenPipe, "WireGuard TCP connection closed");
-                remove.push(*id);
-                continue;
-            }
-
-            if let Some(deadline) = conn.linger {
-                if now >= deadline {
-                    socket.abort();
-                    need_poll = true;
-                    remove.push(*id);
-                }
-            }
-        }
-
-        // Queue any reset (and FIN) packets before discarding socket state.
-        if need_poll {
-            self.stack.poll();
-        }
-        for id in remove {
-            if let Some(conn) = self.conns.remove(&id) {
-                self.stack.sockets.remove(conn.handle);
-            }
-        }
-    }
-
-    fn refresh_status(&mut self) {
-        let (age, ..) = self.tunn.stats();
-        let secs = age.map(|duration| duration.as_secs());
-        let fresh = secs.is_some_and(|secs| secs <= HANDSHAKE_FRESH.as_secs());
-        // A completed handshake (first or rekey) clears stale transport errors.
-        if fresh && !self.handshake_was_fresh {
-            self.error = None;
-        }
-        if let (Some(age), Some(previous)) = (age, self.last_handshake_age) {
-            if age < previous {
-                self.error = None;
-            }
-        }
-        self.last_handshake_age = age;
-        self.handshake_was_fresh = fresh;
-        let state = if self.error.is_some() {
-            "error"
-        } else if fresh {
-            "up"
-        } else {
-            "connecting"
-        };
-        let next = WgStatus {
-            state,
-            last_handshake_secs_ago: secs,
-            error: self.error.as_ref().map(|e| e.message.clone()),
-        };
-        let mut status = match self.status.lock() {
-            Ok(status) => status,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *status = next;
-        drop(status);
-        self.up.send_if_modified(|value| {
-            if *value == fresh {
-                false
-            } else {
-                *value = fresh;
-                true
-            }
-        });
-    }
-}
-
-fn handshake_complete(state: tcp::State) -> bool {
-    matches!(
-        state,
-        tcp::State::Established
-            | tcp::State::CloseWait
-            | tcp::State::FinWait1
-            | tcp::State::FinWait2
-            | tcp::State::Closing
-            | tcp::State::LastAck
-            | tcp::State::TimeWait
-    )
-}
-
-/// Find a free port in one bounded pass over the ephemeral range.
-fn pick_free_port(start: u16, used: impl Fn(u16) -> bool) -> Option<u16> {
-    let offset = u32::from(start.saturating_sub(PORT_RANGE_START)) % PORT_COUNT;
-    for step in 0..PORT_COUNT {
-        let port = (u32::from(PORT_RANGE_START) + (offset + step) % PORT_COUNT) as u16;
-        if !used(port) {
-            return Some(port);
-        }
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
-// Stream
-// ---------------------------------------------------------------------------
-
-/// A TCP stream carried inside the WireGuard tunnel.
-pub struct WgStream {
-    id: u64,
-    ctl: mpsc::UnboundedSender<Command>,
-    read: Arc<Mutex<ReadState>>,
-    read_chunk: Option<Vec<u8>>,
-    read_offset: usize,
-    write_pending: Option<oneshot::Receiver<io::Result<()>>>,
-    /// Bytes of the current pending write already queued to the pump.
-    write_inflight: usize,
-    write_closed: bool,
-    shutdown_sent: bool,
-}
-
-impl WgStream {
-    fn new(id: u64, ctl: mpsc::UnboundedSender<Command>, read: Arc<Mutex<ReadState>>) -> Self {
-        WgStream {
-            id,
-            ctl,
-            read,
-            read_chunk: None,
-            read_offset: 0,
-            write_pending: None,
-            write_inflight: 0,
-            write_closed: false,
-            shutdown_sent: false,
-        }
-    }
-}
-
-impl AsyncRead for WgStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            if let Some(chunk) = &this.read_chunk {
-                let len = (chunk.len() - this.read_offset).min(buf.remaining());
-                buf.put_slice(&chunk[this.read_offset..this.read_offset + len]);
-                this.read_offset += len;
-                if this.read_offset == chunk.len() {
-                    this.read_chunk = None;
-                    this.read_offset = 0;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            {
-                let mut state = lock_read(&this.read);
-                if let Some(chunk) = state.chunks.pop_front() {
-                    state.bytes -= chunk.len();
-                    if state.paused && state.bytes <= READ_LOW_WATER {
-                        state.paused = false;
-                        let _ = this.ctl.send(Command::ReadWake);
-                    }
-                    this.read_chunk = Some(chunk);
-                } else if let Some((kind, message)) = state.error.take() {
-                    return Poll::Ready(Err(io::Error::new(kind, message)));
-                } else if state.eof {
-                    return Poll::Ready(Ok(()));
-                } else {
-                    state.waker = Some(cx.waker().clone());
-                    return Poll::Pending;
-                }
-            }
-        }
-    }
-}
-
-impl AsyncWrite for WgStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.write_closed {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "WireGuard stream is closed",
-            )));
-        }
-        if let Some(receiver) = &mut this.write_pending {
-            match Pin::new(receiver).poll(cx) {
-                Poll::Ready(Ok(Ok(()))) => {
-                    this.write_pending = None;
-                    let len = this.write_inflight;
-                    this.write_inflight = 0;
-                    return Poll::Ready(Ok(len));
-                }
-                Poll::Ready(Ok(Err(err))) => {
-                    this.write_pending = None;
-                    this.write_inflight = 0;
-                    this.write_closed = true;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Ready(Err(_)) => {
-                    this.write_pending = None;
-                    this.write_inflight = 0;
-                    this.write_closed = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "WireGuard exit stopped",
-                    )));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        // Bound the amount queued per call and wait for the pump to admit it,
-        // so write errors surface on this call rather than the next one.
-        let take = buf.len().min(WRITE_CHUNK);
-        let (ack_tx, mut ack_rx) = oneshot::channel();
-        if this
-            .ctl
-            .send(Command::Write {
-                id: this.id,
-                data: buf[..take].to_vec(),
-                ack: ack_tx,
-            })
-            .is_err()
-        {
-            this.write_closed = true;
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "WireGuard exit stopped",
-            )));
-        }
-        match Pin::new(&mut ack_rx).poll(cx) {
-            Poll::Ready(Ok(Ok(()))) => Poll::Ready(Ok(take)),
-            Poll::Ready(Ok(Err(err))) => {
-                this.write_closed = true;
-                Poll::Ready(Err(err))
-            }
-            Poll::Ready(Err(_)) => {
-                this.write_closed = true;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "WireGuard exit stopped",
-                )))
-            }
-            Poll::Pending => {
-                this.write_pending = Some(ack_rx);
-                this.write_inflight = take;
-                Poll::Pending
-            }
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if let Some(receiver) = &mut this.write_pending {
-            match Pin::new(receiver).poll(cx) {
-                Poll::Ready(Ok(Ok(()))) => {
-                    this.write_pending = None;
-                    this.write_inflight = 0;
-                }
-                Poll::Ready(Ok(Err(err))) => {
-                    this.write_pending = None;
-                    this.write_inflight = 0;
-                    this.write_closed = true;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Ready(Err(_)) => {
-                    this.write_pending = None;
-                    this.write_inflight = 0;
-                    this.write_closed = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "WireGuard exit stopped",
-                    )));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_sent {
-            return Poll::Ready(Ok(()));
-        }
-        match self.as_mut().poll_flush(cx) {
-            Poll::Ready(Ok(())) => {}
-            other => return other,
-        }
-        let this = self.get_mut();
-        // The FIN is queued after all admitted data; no further writes.
-        this.write_closed = true;
-        this.shutdown_sent = true;
-        let _ = this.ctl.send(Command::Shutdown { id: this.id });
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl Drop for WgStream {
-    fn drop(&mut self) {
-        let _ = self.ctl.send(Command::Close { id: self.id });
     }
 }
 
@@ -1756,7 +522,12 @@ impl Drop for WgStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tunnel::{Stack, POOL_CAP};
+    use smoltcp::socket::tcp::{self, Socket as TcpSocket, SocketBuffer};
+    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const WG_BUF: usize = PACKET_BUF;
 
     const PRIVATE: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
     const PEER: &str = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
@@ -1847,21 +618,6 @@ mod tests {
                 "address {address} unexpectedly accepted or wrong error: {err}"
             );
         }
-    }
-
-    #[test]
-    fn port_allocator_is_bounded_and_wraps() {
-        assert_eq!(pick_free_port(PORT_RANGE_START, |_| true), None);
-        assert_eq!(
-            pick_free_port(PORT_RANGE_START, |port| port != PORT_RANGE_START + 1),
-            Some(PORT_RANGE_START + 1)
-        );
-        let last = PORT_RANGE_START + (PORT_COUNT as u16 - 1);
-        assert_eq!(
-            pick_free_port(last, |port| port != PORT_RANGE_START),
-            Some(PORT_RANGE_START)
-        );
-        assert_eq!(pick_free_port(last, |_| true), None);
     }
 
     #[test]
@@ -2019,7 +775,7 @@ mod tests {
         }
     }
 
-    async fn start_pair(mode: PeerMode) -> (WgExit, tokio::task::JoinHandle<()>) {
+    async fn start_pair(mode: PeerMode) -> (TunnelExit, tokio::task::JoinHandle<()>) {
         let (server_secret, server_public) = keypair(7);
         let (client_secret, client_public) = keypair(9);
         let server_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind server");
@@ -2038,7 +794,7 @@ mod tests {
             Ipv4Addr::new(10, 66, 0, 1),
             server_addr,
         );
-        let server_stack = Stack::new(&server_cfg);
+        let server_stack = Stack::new(server_cfg.address_v4, None, MTU);
         let server_tunn = Tunn::new(
             server_cfg.private_key.clone(),
             server_cfg.peer_public_key,
@@ -2083,7 +839,7 @@ mod tests {
             server_addr,
         );
 
-        let server_stack = Stack::new(&server_cfg);
+        let server_stack = Stack::new(server_cfg.address_v4, None, MTU);
         let server_tunn = Tunn::new(
             server_cfg.private_key.clone(),
             server_cfg.peer_public_key,
@@ -2244,57 +1000,32 @@ mod tests {
         let peer_addr = peer_udp.local_addr().expect("peer addr");
         let client_udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
         let cfg = test_config(secret, public, Ipv4Addr::new(10, 2, 0, 1), peer_addr);
-        let status = Arc::new(Mutex::new(WgStatus::connecting()));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (up_tx, _up_rx) = watch::channel(false);
-        let mut pump = Pump::new(
-            cfg,
-            client_udp,
-            ctl_rx,
-            shutdown_rx,
-            status.clone(),
-            stopped,
-            ctl_tx,
-            up_tx,
-        )
-        .expect("build pump");
+        let mut link = WgLink::new(cfg, client_udp);
 
         // Oversized datagram triggers EMSGSIZE on send_to, setting a UDP-send error.
         let oversized = vec![0u8; 65536];
-        pump.send_udp(&oversized).await;
-        pump.refresh_status();
-        {
-            let st = status.lock().unwrap();
-            assert_eq!(st.state, "error");
-            assert!(
-                st.error.as_deref().is_some_and(|m| m.starts_with("WireGuard UDP send:")),
-                "unexpected error: {:?}",
-                st.error
-            );
-        }
+        link.send_udp(&oversized).await;
+        let (st, _) = link.refresh();
+        assert_eq!(st.state, "error");
+        assert!(
+            st.error.as_deref().is_some_and(|m| m.starts_with("WireGuard UDP send:")),
+            "unexpected error: {:?}",
+            st.error
+        );
 
         // Next successful UDP send clears the send error.
-        pump.send_udp(b"ok").await;
-        pump.refresh_status();
-        {
-            let st = status.lock().unwrap();
-            assert_eq!(st.state, "connecting");
-            assert!(st.error.is_none(), "send error should have cleared: {:?}", st.error);
-        }
+        link.send_udp(b"ok").await;
+        let (st, _) = link.refresh();
+        assert_eq!(st.state, "connecting");
+        assert!(st.error.is_none(), "send error should have cleared: {:?}", st.error);
 
         // Non-send (protocol) errors must NOT be cleared by a subsequent UDP send.
-        pump.record_error("WireGuard: InvalidState".to_string());
-        pump.refresh_status();
-        assert_eq!(status.lock().unwrap().state, "error");
-        pump.send_udp(b"ok").await;
-        pump.refresh_status();
-        {
-            let st = status.lock().unwrap();
-            assert_eq!(st.state, "error");
-            assert_eq!(st.error.as_deref(), Some("WireGuard: InvalidState"));
-        }
+        link.record_error("WireGuard: InvalidState".to_string());
+        assert_eq!(link.refresh().0.state, "error");
+        link.send_udp(b"ok").await;
+        let (st, _) = link.refresh();
+        assert_eq!(st.state, "error");
+        assert_eq!(st.error.as_deref(), Some("WireGuard: InvalidState"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2336,7 +1067,7 @@ mod tests {
             .expect("SAETGIL_WG_CONF must point at a WireGuard config");
         let text = std::fs::read_to_string(&path).expect("read WireGuard config");
         let cfg = WgConfig::parse(&text).expect("parse WireGuard config");
-        let exit = WgExit::start(cfg).expect("start WireGuard exit");
+        let exit = TunnelExit::start_wg(cfg).expect("start WireGuard exit");
 
         let mut stream = tokio::time::timeout(
             Duration::from_secs(25),

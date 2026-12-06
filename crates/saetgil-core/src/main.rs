@@ -12,6 +12,7 @@ mod recovery_log;
 mod session451;
 mod status;
 mod tls;
+mod tunnel;
 mod vpngate;
 mod watchdog;
 mod wg;
@@ -348,10 +349,10 @@ async fn handle_ipc_line(
                 None => {
                     return (simple_resp(st, false, Some("no external proxy".into())), false);
                 }
-                Some(Exit::Wg(wg)) if wg.status().state != "up" => {
+                Some(Exit::Tunnel(wg)) if wg.status().state != "up" => {
                     return (simple_resp(st, false, Some("exit unavailable".into())), false);
                 }
-                Some(Exit::Wg(_) | Exit::Proxy(_)) => {}
+                Some(Exit::Tunnel(_) | Exit::Proxy(_)) => {}
             }
             guard.proxy_config.session451.register(host, req.ttl_secs);
             (simple_resp(st, true, None), false)
@@ -373,7 +374,7 @@ async fn handle_ipc_line(
             // user about; a WireGuard tunnel that is not up does not count.
             let no_exit = match guard.proxy_config.exit() {
                 None => true,
-                Some(Exit::Wg(wg)) => wg.status().state != "up",
+                Some(Exit::Tunnel(wg)) => wg.status().state != "up",
                 Some(Exit::Proxy(_)) => false,
             };
             r.failure = req.host.as_deref().filter(|_| no_exit).and_then(|host| {
