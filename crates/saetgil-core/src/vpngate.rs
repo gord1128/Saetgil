@@ -44,8 +44,6 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MONITOR_EVERY: Duration = Duration::from_secs(1);
 /// A session that lasted this long was a good server; losing it is not the server's fault.
 const STABLE_SESSION: Duration = Duration::from_secs(10 * 60);
-/// Switch requests arriving this soon after a switch settled were sent before it and share it.
-const JOIN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VpnGateServer {
@@ -416,13 +414,6 @@ struct Manager {
     commands: mpsc::UnboundedSender<Command>,
 }
 
-/// A server switch `rotate` started: the up count it waits to pass, and when it settled.
-#[derive(Clone, Copy)]
-struct Switch {
-    ups: u64,
-    settled_at: Option<Instant>,
-}
-
 struct SlotState {
     /// Bumped on every start and stop; a manager only commits under its own generation.
     generation: u64,
@@ -431,15 +422,14 @@ struct SlotState {
     status: VpnGateStatus,
     /// Servers that came up so far.
     ups: u64,
-    switch: Option<Switch>,
+    /// While a switch `rotate` started is under way: the up count it waits to pass.
+    switching_from: Option<u64>,
 }
 
 impl SlotState {
-    /// The switch in progress, if any, has an outcome now (a server or an error).
+    /// The switch under way, if any, has an outcome now (a server or an error).
     fn settle_switch(&mut self) {
-        if let Some(switch) = self.switch.as_mut() {
-            switch.settled_at.get_or_insert_with(Instant::now);
-        }
+        self.switching_from = None;
     }
 }
 
@@ -500,7 +490,7 @@ impl VpnGateSlot {
                     running: None,
                     status: VpnGateStatus::with_state("off"),
                     ups: 0,
-                    switch: None,
+                    switching_from: None,
                 }),
                 progress: watch::channel((0, "off")).0,
             }),
@@ -515,7 +505,7 @@ impl VpnGateSlot {
             return;
         }
         st.generation += 1;
-        st.switch = None;
+        st.switching_from = None;
         if let Some((tunnel, _)) = st.running.take() {
             tunnel.shutdown();
         }
@@ -567,22 +557,17 @@ impl VpnGateSlot {
 
     /// Drops the current server because a site still refused it, and starts connecting to
     /// the next. Returns the up count [`Self::wait_until_up_after`] waits past, or `None`
-    /// when no VPN Gate server is in use. Requests made while a switch is under way, or
-    /// within a few seconds after it settled (sent before it), share that switch.
+    /// when no VPN Gate server is in use. Requests made while a switch is under way (other
+    /// tabs refused by the same server) share it; a refusal by the new server starts another.
     pub fn rotate(&self, kind: FailureKind) -> Option<u64> {
         let mut st = self.shared.lock();
-        if let Some(switch) = st.switch {
-            if switch.settled_at.is_none_or(|at| at.elapsed() < JOIN_GRACE) {
-                return Some(switch.ups);
-            }
+        if let Some(ups) = st.switching_from {
+            return Some(ups);
         }
         let (tunnel, server) = st.running.take()?;
         tunnel.shutdown();
         let ups = st.ups;
-        st.switch = Some(Switch {
-            ups,
-            settled_at: None,
-        });
+        st.switching_from = Some(ups);
         st.status = VpnGateStatus::with_state("connecting");
         if let Some(manager) = &st.manager {
             let _ = manager.commands.send(Command::Rotate {
@@ -1171,9 +1156,6 @@ pub(crate) mod tests {
 
         settle_for_test(&slot, VpnGateStatus::with_state("up"));
         assert!(slot.wait_until_up_after(0, Duration::from_millis(50)).await);
-        // A request sent before the new server came up still joins the finished switch.
-        assert_eq!(slot.rotate(FailureKind::Blocked), Some(0));
-        assert!(slot.wait_until_up_after(0, Duration::from_millis(50)).await);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1185,8 +1167,6 @@ pub(crate) mod tests {
         assert_eq!(slot.rotate(FailureKind::Blocked), Some(0));
         connect_for_test(&slot, idle_tunnel());
         settle_for_test(&slot, VpnGateStatus::with_state("up"));
-        slot.shared.lock().switch.as_mut().unwrap().settled_at =
-            Some(Instant::now() - JOIN_GRACE - Duration::from_secs(1));
 
         assert_eq!(
             slot.rotate(FailureKind::Blocked),
