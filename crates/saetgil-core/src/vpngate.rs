@@ -689,7 +689,8 @@ impl VpnGateSlot {
     }
 
     /// Tries the user's pick again now, even while it rests after a failure. `false` when
-    /// there is no listed pick to go back to, or it is already in use.
+    /// there is no listed pick to go back to (a home-line pick does not count while university
+    /// servers only is on), or it is already in use.
     pub fn retry_pick(&self) -> bool {
         let st = self.shared.lock();
         let pick = st.chosen.as_str();
@@ -697,7 +698,11 @@ impl VpnGateSlot {
             .running
             .as_ref()
             .is_some_and(|(_, s)| s.host_name == pick);
-        if pick.is_empty() || in_use || !st.listed.iter().any(|s| s.host == pick) {
+        let usable = st
+            .listed
+            .iter()
+            .any(|s| s.host == pick && (s.academic || !st.academic_only));
+        if pick.is_empty() || in_use || !usable {
             return false;
         }
         st.manager
@@ -1167,14 +1172,14 @@ pub(crate) mod tests {
         let url = format!("http://{}/", closed.local_addr().unwrap());
         drop(closed);
         let slot = VpnGateSlot::with_list_url(&dir.join("config.json"), &url);
-        let info = |host: &str| VpnGateServerInfo {
+        let info = |host: &str, academic: bool| VpnGateServerInfo {
             host: host.into(),
-            academic: true,
+            academic,
             speed_bps: 0,
             sessions: 0,
             ping_ms: None,
         };
-        slot.shared.lock().listed = vec![info("uni")];
+        slot.shared.lock().listed = vec![info("uni", true), info("home", false)];
         slot.prefer("uni");
         assert!(!slot.retry_pick(), "VPN Gate is off: nothing to reconnect");
         slot.sync(true);
@@ -1184,6 +1189,16 @@ pub(crate) mod tests {
         );
         connect_for_test(&slot, idle_tunnel());
         assert!(!slot.retry_pick(), "the pick is already in use");
+        slot.prefer("home");
+        assert!(
+            slot.retry_pick(),
+            "a home-line pick while home-line servers are allowed"
+        );
+        slot.set_academic_only(true);
+        assert!(
+            !slot.retry_pick(),
+            "a home-line pick while university servers only is on"
+        );
         slot.prefer("gone");
         assert!(!slot.retry_pick(), "a pick the list no longer has");
         slot.prefer("");
