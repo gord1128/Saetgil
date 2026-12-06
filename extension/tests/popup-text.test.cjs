@@ -86,27 +86,30 @@ test('a missing status reply is an error', () => {
   assert.equal(block.title, '응답 없음');
 });
 
-test('an IP-blocked site warns with the host and server guidance', () => {
+test('an IP-blocked site warns with the host and offers to turn on a server', () => {
   assert.deepEqual(plain(siteBlock('libgen.is', { ipBlock: true, geo451: false }, base)), {
     tone: 'warn',
     title: '이 사이트: IP 차단',
     subtitle: 'libgen.is · 서버 경유 필요',
+    needsServer: true,
   });
 });
 
-test('a 451 site warns with its own title and the same guidance', () => {
+test('a 451 site warns with its own title and the same offer', () => {
   assert.deepEqual(plain(siteBlock('libgen.is', { ipBlock: false, geo451: true }, base)), {
     tone: 'warn',
     title: '이 사이트: 접속 제한',
     subtitle: 'libgen.is · 서버 경유 필요',
+    needsServer: true,
   });
 });
 
-test('a healthy site shows the host and no warning', () => {
+test('a healthy site shows the host, no warning and no server offer', () => {
   assert.deepEqual(plain(siteBlock('example.com', { ipBlock: false, geo451: false }, base)), {
     tone: 'ok',
     title: '이 사이트: 정상',
     subtitle: 'example.com',
+    needsServer: false,
   });
 });
 

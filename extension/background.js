@@ -996,7 +996,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg && msg.type === "saetgil_open_app") {
     const target = msg.target;
-    if (target !== "main" && target !== "settings") {
+    if (target !== "main" && target !== "settings" && target !== "connection") {
       sendResponse({ ok: false });
       return false;
     }

@@ -157,6 +157,17 @@
       border-radius: 0 6px 6px 0;
     }
     .actions .primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .site-action {
+      margin: 8px 0 0 30px;
+      padding: 0;
+      border: 0;
+      background: none;
+      color: var(--accent);
+      font: 500 13.5px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+      cursor: pointer;
+    }
+    .site-action:hover { color: var(--accent-hover); text-decoration: underline; }
+    .site-action:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
     .feedback {
       padding: 0 16px 12px;
       text-align: center;
@@ -201,6 +212,7 @@
         <h2 id="site-title"></h2>
       </div>
       <p id="site-subtitle" class="subtitle"></p>
+      <button id="server-btn" class="site-action" type="button" data-i18n="turnOnServer" hidden>Turn On a Server…</button>
     </section>
   </main>
 

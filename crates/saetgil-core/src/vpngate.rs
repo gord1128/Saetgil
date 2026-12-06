@@ -286,6 +286,25 @@ fn chosen_first(mut ranked: Vec<VpnGateServer>, chosen: &str) -> Vec<VpnGateServ
     ranked
 }
 
+/// The servers one round tries, in order: [`rank`]ed, home-line ones dropped when the user
+/// wants university servers only, the pick first.
+fn candidates(
+    servers: &[VpnGateServer],
+    book: &FailureBook,
+    last_good: Option<Ipv4Addr>,
+    chosen: &str,
+    academic_only: bool,
+    now: Instant,
+) -> Vec<VpnGateServer> {
+    let mut ranked = rank(servers, book, last_good, now);
+    if academic_only {
+        ranked.retain(|s| s.academic);
+    }
+    let mut picked = chosen_first(ranked, chosen);
+    picked.truncate(TRIES_PER_ROUND);
+    picked
+}
+
 /// Tries `candidates` in order until one connects; every failure goes into `book`.
 pub async fn connect_first<T, F, Fut>(
     candidates: Vec<VpnGateServer>,
@@ -495,6 +514,8 @@ struct SlotState {
     switching_from: Option<u64>,
     /// The user's pick (host name); empty lets the daemon choose.
     chosen: String,
+    /// The user wants university servers only.
+    academic_only: bool,
     /// The last list loaded, in display order.
     listed: Vec<VpnGateServerInfo>,
 }
@@ -565,6 +586,7 @@ impl VpnGateSlot {
                     ups: 0,
                     switching_from: None,
                     chosen: String::new(),
+                    academic_only: false,
                     listed: Vec::new(),
                 }),
                 progress: watch::channel((0, "off")).0,
@@ -648,6 +670,39 @@ impl VpnGateSlot {
         if let Some(manager) = &st.manager {
             let _ = manager.commands.send(Command::Reselect);
         }
+    }
+
+    /// University servers only, or home-line servers as the fallback. Turning it on while a
+    /// home-line server is in use moves to a university server now.
+    pub fn set_academic_only(&self, on: bool) {
+        let mut st = self.shared.lock();
+        if st.academic_only == on {
+            return;
+        }
+        st.academic_only = on;
+        let on_home_line = st.running.as_ref().is_some_and(|(_, s)| !s.academic);
+        if on && on_home_line {
+            if let Some(manager) = &st.manager {
+                let _ = manager.commands.send(Command::Reselect);
+            }
+        }
+    }
+
+    /// Tries the user's pick again now, even while it rests after a failure. `false` when
+    /// there is no listed pick to go back to, or it is already in use.
+    pub fn retry_pick(&self) -> bool {
+        let st = self.shared.lock();
+        let pick = st.chosen.as_str();
+        let in_use = st
+            .running
+            .as_ref()
+            .is_some_and(|(_, s)| s.host_name == pick);
+        if pick.is_empty() || in_use || !st.listed.iter().any(|s| s.host == pick) {
+            return false;
+        }
+        st.manager
+            .as_ref()
+            .is_some_and(|manager| manager.commands.send(Command::Reselect).is_ok())
     }
 
     /// Servers the user can pick, from the last list loaded, else from the cached list.
@@ -811,17 +866,23 @@ async fn manage(
                 continue;
             }
         };
-        let chosen = shared.lock().chosen.clone();
+        let (chosen, academic_only) = {
+            let st = shared.lock();
+            (st.chosen.clone(), st.academic_only)
+        };
         if std::mem::take(&mut round.reselected) {
             if let Some(pick) = servers.iter().find(|s| s.host_name == chosen) {
                 round.book.forgive(pick.ip);
             }
         }
-        let ranked = rank(&servers, &round.book, round.last_good, Instant::now());
-        let candidates: Vec<VpnGateServer> = chosen_first(ranked, &chosen)
-            .into_iter()
-            .take(TRIES_PER_ROUND)
-            .collect();
+        let candidates = candidates(
+            &servers,
+            &round.book,
+            round.last_good,
+            &chosen,
+            academic_only,
+            Instant::now(),
+        );
         let step = tokio::select! {
             result = connect_first(candidates, &mut round.book, try_server) => Ok(result),
             command = commands.recv() => Err(command),
@@ -1068,6 +1129,67 @@ pub(crate) mod tests {
         let mut book = FailureBook::default();
         book.note_failure(home.ip, FailureKind::Blocked, now);
         assert_eq!(hosts(&rank(&list, &book, None, now)), ["uni"]);
+    }
+
+    #[test]
+    fn university_only_never_tries_a_home_line_server() {
+        let now = Instant::now();
+        let uni = server("uni", [219, 100, 37, 1], 10);
+        let home = server("home", [126, 0, 0, 1], 900);
+        let list = [home.clone(), uni.clone()];
+        let mut book = FailureBook::default();
+        assert_eq!(
+            hosts(&candidates(&list, &book, None, "", false, now)),
+            ["uni", "home"]
+        );
+        assert_eq!(
+            hosts(&candidates(&list, &book, None, "", true, now)),
+            ["uni"]
+        );
+        // A home-line pick does not get in through the back door.
+        assert_eq!(
+            hosts(&candidates(&list, &book, None, "home", true, now)),
+            ["uni"]
+        );
+        // Nor does a site blocking the university range: it stays university or nothing.
+        book.note_failure(uni.ip, FailureKind::Blocked, now);
+        assert!(candidates(&list, &book, None, "", true, now).is_empty());
+        assert_eq!(
+            hosts(&candidates(&list, &book, None, "", false, now)),
+            ["home"]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_goes_back_only_to_a_listed_pick_not_in_use() {
+        let dir = temp_dir("vg-retry");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+        let slot = VpnGateSlot::with_list_url(&dir.join("config.json"), &url);
+        let info = |host: &str| VpnGateServerInfo {
+            host: host.into(),
+            academic: true,
+            speed_bps: 0,
+            sessions: 0,
+            ping_ms: None,
+        };
+        slot.shared.lock().listed = vec![info("uni")];
+        slot.prefer("uni");
+        assert!(!slot.retry_pick(), "VPN Gate is off: nothing to reconnect");
+        slot.sync(true);
+        assert!(
+            slot.retry_pick(),
+            "a listed pick another server stands in for"
+        );
+        connect_for_test(&slot, idle_tunnel());
+        assert!(!slot.retry_pick(), "the pick is already in use");
+        slot.prefer("gone");
+        assert!(!slot.retry_pick(), "a pick the list no longer has");
+        slot.prefer("");
+        assert!(!slot.retry_pick(), "automatic has no pick");
+        slot.sync(false);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

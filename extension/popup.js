@@ -63,6 +63,7 @@ function renderSite(host, site, status) {
   setIcon(document.getElementById("site-icon"), block.tone);
   document.getElementById("site-title").textContent = block.title;
   document.getElementById("site-subtitle").textContent = block.subtitle;
+  document.getElementById("server-btn").hidden = !block.needsServer;
   el.hidden = false;
 }
 
@@ -126,6 +127,8 @@ function openApp(target) {
 
 document.getElementById("settings-btn").addEventListener("click", () => openApp("settings"));
 document.getElementById("open-btn").addEventListener("click", () => openApp("main"));
+// Opens Settings › Connection: the server is chosen (and VPN Gate's notice read) in the app.
+document.getElementById("server-btn").addEventListener("click", () => openApp("connection"));
 
 document.getElementById("sync-btn").addEventListener("click", () => {
   const btn = document.getElementById("sync-btn");

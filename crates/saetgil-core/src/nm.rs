@@ -70,6 +70,7 @@ pub fn open_app_url(target: Option<&str>) -> Option<&'static str> {
     match target {
         Some("main") => Some("saetgil://main"),
         Some("settings") => Some("saetgil://settings"),
+        Some("connection") => Some("saetgil://settings/connection"),
         _ => None,
     }
 }
@@ -317,6 +318,7 @@ mod tests {
     fn open_app_url_maps_known_targets() {
         assert_eq!(open_app_url(Some("main")), Some("saetgil://main"));
         assert_eq!(open_app_url(Some("settings")), Some("saetgil://settings"));
+        assert_eq!(open_app_url(Some("connection")), Some("saetgil://settings/connection"));
     }
 
     #[test]

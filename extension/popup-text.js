@@ -41,12 +41,12 @@ globalThis.SaetgilPopupText = (() => {
       if (!host || connectionBlock(status).tone !== "ok") return null;
       const subtitle = t("siteNeedsServer", [host]);
       if (site && site.ipBlock) {
-        return { tone: "warn", title: t("siteIpBlock"), subtitle };
+        return { tone: "warn", title: t("siteIpBlock"), subtitle, needsServer: true };
       }
       if (site && site.geo451) {
-        return { tone: "warn", title: t("siteGeo451"), subtitle };
+        return { tone: "warn", title: t("siteGeo451"), subtitle, needsServer: true };
       }
-      return { tone: "ok", title: t("siteOk"), subtitle: host };
+      return { tone: "ok", title: t("siteOk"), subtitle: host, needsServer: false };
     }
 
     return Object.freeze({ connectionBlock, siteBlock });

@@ -133,6 +133,7 @@ test('SaetgilPopupText renders English copy with singular/plural excluded counts
     tone: 'warn',
     title: 'This Site: IP Blocked',
     subtitle: 'libgen.is · Server required',
+    needsServer: true,
   });
 
   assert.equal(hangulRe.test(JSON.stringify({ single, zero, site })), false);

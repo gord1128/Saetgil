@@ -969,6 +969,9 @@ test('saetgil_open_app forwards a settings target to the native host', { timeout
   const resp = await ext.message({ type: 'saetgil_open_app', target: 'settings' });
   assert.equal(resp.ok, true);
   assert.ok(ext.sentPayloads.some((p) => p.cmd === 'open_app' && p.target === 'settings'));
+  const connection = await ext.message({ type: 'saetgil_open_app', target: 'connection' });
+  assert.equal(connection.ok, true);
+  assert.ok(ext.sentPayloads.some((p) => p.cmd === 'open_app' && p.target === 'connection'));
   const before = ext.sentPayloads.length;
   const rejected = await ext.message({ type: 'saetgil_open_app', target: 'quit' });
   assert.equal(rejected.ok, false);

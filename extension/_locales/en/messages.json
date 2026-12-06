@@ -92,6 +92,9 @@
   "siteOk": {
     "message": "This Site: OK"
   },
+  "turnOnServer": {
+    "message": "Turn On a Server…"
+  },
   "badgeTitleIpBlock": {
     "message": "Saetgil: This site is IP-blocked (Server required)"
   },

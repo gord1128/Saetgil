@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub vpngate_exit_enabled: bool,
     /// VPN Gate server the user picked (host name), tried first; empty lets the daemon pick.
     pub vpngate_server: String,
+    /// VPN Gate uses university servers only, never home-line ones.
+    pub vpngate_academic_only: bool,
     pub sinkhole_ips: Vec<IpAddr>,
     pub extra_split_suffixes: Vec<String>,
     pub onboarding_done: bool,
@@ -50,6 +52,7 @@ impl Default for AppConfig {
             wireguard_exit_enabled: false,
             vpngate_exit_enabled: false,
             vpngate_server: String::new(),
+            vpngate_academic_only: false,
             sinkhole_ips: Vec::new(),
             extra_split_suffixes: Vec::new(),
             onboarding_done: false,

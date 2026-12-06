@@ -92,6 +92,9 @@
   "siteOk": {
     "message": "이 사이트: 정상"
   },
+  "turnOnServer": {
+    "message": "서버 켜기…"
+  },
   "badgeTitleIpBlock": {
     "message": "샛길: 이 사이트는 IP 차단으로 연결되지 않습니다 (서버 필요)"
   },
