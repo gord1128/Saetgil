@@ -13,6 +13,7 @@ struct AppConfig: Codable, Equatable {
     var wireguard_exit_enabled: Bool = false
     var vpngate_exit_enabled: Bool = false
     var vpngate_server: String = ""
+    var vpngate_academic_only: Bool = false
     var recovery_log_enabled: Bool = true
 
     init() {}
@@ -31,6 +32,7 @@ struct AppConfig: Codable, Equatable {
         wireguard_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .wireguard_exit_enabled) ?? false
         vpngate_exit_enabled = try c.decodeIfPresent(Bool.self, forKey: .vpngate_exit_enabled) ?? false
         vpngate_server = try c.decodeIfPresent(String.self, forKey: .vpngate_server) ?? ""
+        vpngate_academic_only = try c.decodeIfPresent(Bool.self, forKey: .vpngate_academic_only) ?? false
         recovery_log_enabled = try c.decodeIfPresent(Bool.self, forKey: .recovery_log_enabled) ?? true
     }
 }

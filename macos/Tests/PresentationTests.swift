@@ -164,21 +164,33 @@ func testServerCardText() {
 }
 
 func testVpnGateModelDecoding() {
+    let defaultCfg = AppConfig()
+    checkEqual(defaultCfg.vpngate_academic_only, false, "AppConfig() default vpngate_academic_only")
+
     let emptyCfg = try! JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
     checkEqual(emptyCfg.vpngate_exit_enabled, false, "default vpngate_exit_enabled")
     checkEqual(emptyCfg.vpngate_server, "", "default vpngate_server")
-    let enabledCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(#"{"vpngate_exit_enabled":true,"vpngate_server":"public-vpn-65"}"#.utf8))
+    checkEqual(emptyCfg.vpngate_academic_only, false, "default vpngate_academic_only")
+    let enabledCfg = try! JSONDecoder().decode(AppConfig.self, from: Data(#"{"vpngate_exit_enabled":true,"vpngate_server":"public-vpn-65","vpngate_academic_only":true}"#.utf8))
     checkEqual(enabledCfg.vpngate_exit_enabled, true, "decodes vpngate_exit_enabled")
     checkEqual(enabledCfg.vpngate_server, "public-vpn-65", "decodes vpngate_server")
+    checkEqual(enabledCfg.vpngate_academic_only, true, "decodes vpngate_academic_only")
+    let roundTripped = try! JSONDecoder().decode(AppConfig.self, from: JSONEncoder().encode(enabledCfg))
+    checkEqual(roundTripped.vpngate_academic_only, true, "round-trips vpngate_academic_only")
 
-    // Switching server choice away from VPN Gate preserves vpngate_server.
+    // Switching server choice away from VPN Gate preserves vpngate_server and vpngate_academic_only.
     var withPicked = enabledCfg
     withPicked = ServerChoice.off.applied(to: withPicked)
     checkEqual(withPicked.vpngate_server, "public-vpn-65", "off preserves vpngate_server")
+    checkEqual(withPicked.vpngate_academic_only, true, "off preserves vpngate_academic_only")
     withPicked = ServerChoice.wireGuard.applied(to: withPicked)
     checkEqual(withPicked.vpngate_server, "public-vpn-65", "wireGuard preserves vpngate_server")
+    checkEqual(withPicked.vpngate_academic_only, true, "wireGuard preserves vpngate_academic_only")
     withPicked = ServerChoice.proxy.applied(to: withPicked)
     checkEqual(withPicked.vpngate_server, "public-vpn-65", "proxy preserves vpngate_server")
+    checkEqual(withPicked.vpngate_academic_only, true, "proxy preserves vpngate_academic_only")
+    withPicked = ServerChoice.vpnGate.applied(to: withPicked)
+    checkEqual(withPicked.vpngate_academic_only, true, "vpnGate preserves vpngate_academic_only")
 
     let withPing = try! JSONDecoder().decode(
         VpnGateServerInfo.self,
@@ -210,9 +222,18 @@ func testVpnGateModelDecoding() {
 
 func testAppRoute() {
     checkEqual(AppRoute(url: URL(string: "saetgil://main")!), .main, "main")
-    checkEqual(AppRoute(url: URL(string: "saetgil://settings")!), .settings, "settings")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings")!), .settings(nil), "settings")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/")!), .settings(nil), "settings trailing slash")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/general")!), .settings(.general), "settings general")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/connection")!), .settings(.connection), "settings connection")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/CONNECTION")!), .settings(.connection), "settings connection case-insensitive")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/advanced")!), .settings(.advanced), "settings advanced")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/history")!), .settings(.history), "settings history")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/unknown")!), .settings(nil), "settings unknown tab")
+    checkEqual(AppRoute(url: URL(string: "saetgil://settings/connection/extra")!), .settings(nil), "settings extra path")
     checkEqual(AppRoute(url: URL(string: "saetgil://quit")!) == nil, true, "unknown host")
     checkEqual(AppRoute(url: URL(string: "https://settings")!) == nil, true, "other scheme")
+    checkEqual(AppRoute(url: URL(string: "https://settings/connection")!) == nil, true, "other scheme with tab")
 }
 
 func testRecoveryCounts() {
@@ -337,6 +358,57 @@ func testVpnGateServerPicker() {
     )
     checkEqual(populatedMatchingSelected.count, 3, "no duplicate unlisted entry when selected is in list")
 
+    // academicOnly: automatic label changes, home-line servers are filtered unless selected.
+    checkEqual(VpnGateServerPicker.automaticTitle(academicOnly: false), "자동 (대학 우선)", "automatic title default")
+    checkEqual(VpnGateServerPicker.automaticTitle(academicOnly: true), "자동", "automatic title academicOnly")
+
+    let otherHomeLine = VpnGateServerInfo(host: "public-vpn-204", academic: false, speed_bps: 2_000_000, sessions: 5, ping_ms: nil)
+    let academicOnlyAuto = VpnGateServerPicker.options(
+        servers: [academic, homeLine, otherHomeLine],
+        selectedHost: "",
+        connectedHost: "public-vpn-65",
+        state: "up",
+        academicOnly: true
+    )
+    checkEqual(academicOnlyAuto, [
+        VpnGateServerPicker.Option(value: "", label: "자동"),
+        VpnGateServerPicker.Option(
+            value: "public-vpn-65",
+            label: "public-vpn-65 · 대학 · 12 Mbps · 접속 40명 · 사용 중",
+            shortLabel: "public-vpn-65 · 대학"
+        ),
+    ], "academicOnly excludes non-selected home-line servers")
+
+    let academicOnlySelectedHome = VpnGateServerPicker.options(
+        servers: [academic, homeLine, otherHomeLine],
+        selectedHost: "public-vpn-102",
+        connectedHost: "public-vpn-65",
+        state: "up",
+        academicOnly: true
+    )
+    checkEqual(academicOnlySelectedHome, [
+        VpnGateServerPicker.Option(value: "", label: "자동"),
+        VpnGateServerPicker.Option(
+            value: "public-vpn-65",
+            label: "public-vpn-65 · 대학 · 12 Mbps · 접속 40명 · 사용 중",
+            shortLabel: "public-vpn-65 · 대학"
+        ),
+        VpnGateServerPicker.Option(
+            value: "public-vpn-102",
+            label: "public-vpn-102 · 개인 회선 · <1 Mbps · 접속 3명",
+            shortLabel: "public-vpn-102 · 개인 회선"
+        ),
+    ], "academicOnly preserves selected home-line server and excludes other home-line servers")
+
+    let academicOnlyUnlisted = VpnGateServerPicker.options(
+        servers: [academic, homeLine],
+        selectedHost: "vpn123",
+        connectedHost: "public-vpn-65",
+        state: "up",
+        academicOnly: true
+    )
+    checkEqual(academicOnlyUnlisted.last, VpnGateServerPicker.Option(value: "vpn123", label: "vpn123 (목록에 없음)"), "academicOnly keeps unlisted selected host")
+
     // Fallback notice conditions.
     checkEqual(VpnGateServerPicker.fallbackNotice(selectedHost: "", connectedHost: "public-vpn-65", state: "up"), nil, "auto never shows fallback")
     checkEqual(VpnGateServerPicker.fallbackNotice(selectedHost: "public-vpn-65", connectedHost: "public-vpn-65", state: "up"), nil, "matching host never shows fallback")
@@ -353,4 +425,10 @@ func testVpnGateServerPicker() {
         )
     }
     checkEqual(VpnGateServerPicker.fallbackNotice(selectedHost: "vpn123", connectedHost: "", state: "up"), nil, "fallback hidden when connected host empty")
+
+    // "Try Again" only where the daemon would actually go back to the pick.
+    checkEqual(VpnGateServerPicker.canRetry(selectedHost: "public-vpn-102", servers: [academic, homeLine], academicOnly: false), true, "listed pick can retry")
+    checkEqual(VpnGateServerPicker.canRetry(selectedHost: "vpn123", servers: [academic, homeLine], academicOnly: false), false, "unlisted pick cannot retry")
+    checkEqual(VpnGateServerPicker.canRetry(selectedHost: "public-vpn-102", servers: [academic, homeLine], academicOnly: true), false, "home-line pick cannot retry while university only")
+    checkEqual(VpnGateServerPicker.canRetry(selectedHost: "public-vpn-65", servers: [academic, homeLine], academicOnly: true), true, "university pick can retry while university only")
 }

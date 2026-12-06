@@ -94,6 +94,9 @@
 "저장됨" = "Saved";
 "VPN Gate 서버" = "VPN Gate server";
 "자동 (대학 우선)" = "Automatic (university first)";
+"자동" = "Automatic";
+"대학 서버만" = "University servers only";
+"다시 시도" = "Try Again";
 "대학" = "University";
 "개인 회선" = "Home line";
 "접속 %lld명" = "%lld users";

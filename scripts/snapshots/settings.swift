@@ -33,7 +33,9 @@ func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil,
            vpnGateState: String = "off", vpnGateServer: String = "",
            vpnGateAcademic: Bool = false, vpnGateError: String = "",
            vpnGateSelectedServer: String = "",
-           vpnGateServers: [VpnGateServerInfo] = []) -> SettingsModel {
+           vpnGateServers: [VpnGateServerInfo] = [],
+           vpnGateAcademicOnly: Bool = false,
+           vpnGateRetrying: Bool = false) -> SettingsModel {
     SettingsModel(
         launchAtLogin: true,
         launchAtLoginBusy: false,
@@ -65,7 +67,9 @@ func model(server: ServerChoice = .wireGuard, errorMessage: String? = nil,
         vpnGateAcademic: vpnGateAcademic,
         vpnGateError: vpnGateError,
         vpnGateSelectedServer: vpnGateSelectedServer,
-        vpnGateServers: vpnGateServers
+        vpnGateServers: vpnGateServers,
+        vpnGateAcademicOnly: vpnGateAcademicOnly,
+        vpnGateRetrying: vpnGateRetrying
     )
 }
 
@@ -74,7 +78,9 @@ func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
                   hasWireGuardConfig: Bool = true, vpnGateState: String = "off",
                   vpnGateServer: String = "", vpnGateAcademic: Bool = false,
                   vpnGateError: String = "", vpnGateSelectedServer: String = "",
-                  vpnGateServers: [VpnGateServerInfo] = []) -> SettingsView {
+                  vpnGateServers: [VpnGateServerInfo] = [],
+                  vpnGateAcademicOnly: Bool = false,
+                  vpnGateRetrying: Bool = false) -> SettingsView {
     SettingsView(
         tab: tab,
         model: model(
@@ -87,7 +93,9 @@ func settingsView(_ tab: SettingsTab, server: ServerChoice = .wireGuard,
             vpnGateAcademic: vpnGateAcademic,
             vpnGateError: vpnGateError,
             vpnGateSelectedServer: vpnGateSelectedServer,
-            vpnGateServers: vpnGateServers
+            vpnGateServers: vpnGateServers,
+            vpnGateAcademicOnly: vpnGateAcademicOnly,
+            vpnGateRetrying: vpnGateRetrying
         ),
         actions: actions()
     )
@@ -137,7 +145,19 @@ let variants: [(name: String, view: SettingsView, appearance: NSAppearance.Name)
     ("settings-connection-vpngate-fallback-light.png",
      settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
                   vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true,
-                  vpnGateSelectedServer: "vpn123", vpnGateServers: sampleVpnGateServers),
+                  vpnGateSelectedServer: "public-vpn-102", vpnGateServers: sampleVpnGateServers),
+     .aqua),
+    ("settings-connection-vpngate-fallback-retrying-light.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true,
+                  vpnGateSelectedServer: "public-vpn-102", vpnGateServers: sampleVpnGateServers,
+                  vpnGateRetrying: true),
+     .aqua),
+    ("settings-connection-vpngate-academic-only-light.png",
+     settingsView(.connection, server: .vpnGate, hasWireGuardConfig: false,
+                  vpnGateState: "up", vpnGateServer: "public-vpn-65", vpnGateAcademic: true,
+                  vpnGateSelectedServer: "", vpnGateServers: sampleVpnGateServers,
+                  vpnGateAcademicOnly: true),
      .aqua),
     ("settings-advanced-light.png", settingsView(.advanced), .aqua),
     ("settings-history-light.png", settingsView(.history), .aqua),

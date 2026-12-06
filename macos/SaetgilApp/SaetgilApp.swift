@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    /// `saetgil://main` / `saetgil://settings` from the native messaging host or a browser.
+    /// `saetgil://main` / `saetgil://settings[/tab]` from the native messaging host or a browser.
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !isInvalidLocation else { return }
         for url in urls {
@@ -64,8 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch route {
             case .main:
                 WindowCoordinator.shared.showMainWindow(client: DaemonClient.shared)
-            case .settings:
-                WindowCoordinator.shared.showSettings(client: DaemonClient.shared)
+            case .settings(let tab):
+                WindowCoordinator.shared.showSettings(client: DaemonClient.shared, tab: tab)
             }
         }
     }

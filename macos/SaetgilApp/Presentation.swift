@@ -176,8 +176,8 @@ enum VpnGateServerPicker {
         }
     }
 
-    static var automaticTitle: String {
-        String(localized: "자동 (대학 우선)")
+    static func automaticTitle(academicOnly: Bool = false) -> String {
+        academicOnly ? String(localized: "자동") : String(localized: "자동 (대학 우선)")
     }
 
     static func speedText(bps: UInt64) -> String {
@@ -214,11 +214,12 @@ enum VpnGateServerPicker {
         servers: [VpnGateServerInfo],
         selectedHost: String,
         connectedHost: String,
-        state: String
+        state: String,
+        academicOnly: Bool = false
     ) -> [Option] {
-        var result: [Option] = [Option(value: "", label: automaticTitle)]
+        var result: [Option] = [Option(value: "", label: automaticTitle(academicOnly: academicOnly))]
         var seenHosts: Set<String> = [""]
-        for server in servers where seenHosts.insert(server.host).inserted {
+        for server in servers where (!academicOnly || server.academic || server.host == selectedHost) && seenHosts.insert(server.host).inserted {
             result.append(Option(
                 value: server.host,
                 label: serverLabel(server, connectedHost: connectedHost, state: state),
@@ -243,6 +244,12 @@ enum VpnGateServerPicker {
             return nil
         }
         return String(localized: "고른 서버를 쓸 수 없어 \(connectedHost) 서버로 연결했습니다.")
+    }
+
+    /// Whether "Try Again" can bring the pick back: the daemon only retries a listed server,
+    /// and never a home-line one while university servers only is on.
+    static func canRetry(selectedHost: String, servers: [VpnGateServerInfo], academicOnly: Bool) -> Bool {
+        servers.contains { $0.host == selectedHost && (!academicOnly || $0.academic) }
     }
 }
 
@@ -455,16 +462,46 @@ enum MenuBarGlyph: String, Equatable {
 
 // MARK: - Routes
 
+enum SettingsTab: String, CaseIterable {
+    case general
+    case connection
+    case advanced
+    case history
+
+    var title: String {
+        switch self {
+        case .general: return String(localized: "일반")
+        case .connection: return String(localized: "연결")
+        case .advanced: return String(localized: "고급")
+        case .history: return String(localized: "기록")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: return "gearshape"
+        case .connection: return "network"
+        case .advanced: return "slider.horizontal.3"
+        case .history: return "clock"
+        }
+    }
+}
+
 enum AppRoute: Equatable {
     case main
-    case settings
+    case settings(SettingsTab? = nil)
 
     init?(url: URL) {
         guard url.scheme?.lowercased() == "saetgil" else { return nil }
         switch url.host?.lowercased() {
-        case "main": self = .main
-        case "settings": self = .settings
-        default: return nil
+        case "main":
+            self = .main
+        case "settings":
+            let segments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+            let tab = segments.count == 1 ? SettingsTab(rawValue: segments[0].lowercased()) : nil
+            self = .settings(tab)
+        default:
+            return nil
         }
     }
 }

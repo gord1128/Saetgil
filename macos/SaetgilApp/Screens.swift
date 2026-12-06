@@ -99,7 +99,9 @@ struct SettingsScreen: View {
             vpnGateAcademic: client.metrics.vpngate_academic,
             vpnGateError: client.localizedVpnGateError,
             vpnGateSelectedServer: client.config.vpngate_server,
-            vpnGateServers: client.vpnGateServers
+            vpnGateServers: client.vpnGateServers,
+            vpnGateAcademicOnly: client.config.vpngate_academic_only,
+            vpnGateRetrying: client.isRetryingVpnGate
         )
     }
 
@@ -115,6 +117,8 @@ struct SettingsScreen: View {
             },
             chooseServer: { client.chooseServer($0) },
             chooseVpnGateServer: { client.chooseVpnGateServer($0) },
+            setVpnGateAcademicOnly: { client.setVpnGateAcademicOnly($0) },
+            retryVpnGate: { client.retryVpnGate() },
             importWireGuard: { client.importWireGuardExitConfig() },
             testProxy: { url, username, password in
                 client.testExternalProxy(

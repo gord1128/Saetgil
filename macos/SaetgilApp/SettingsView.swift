@@ -1,32 +1,5 @@
 import SwiftUI
 
-// MARK: - Tabs
-
-enum SettingsTab: String, CaseIterable {
-    case general
-    case connection
-    case advanced
-    case history
-
-    var title: String {
-        switch self {
-        case .general: return String(localized: "일반")
-        case .connection: return String(localized: "연결")
-        case .advanced: return String(localized: "고급")
-        case .history: return String(localized: "기록")
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .general: return "gearshape"
-        case .connection: return "network"
-        case .advanced: return "slider.horizontal.3"
-        case .history: return "clock"
-        }
-    }
-}
-
 // MARK: - Model and actions
 
 struct SettingsModel: Equatable {
@@ -73,6 +46,8 @@ struct SettingsModel: Equatable {
     var vpnGateError: String = ""
     var vpnGateSelectedServer: String = ""
     var vpnGateServers: [VpnGateServerInfo] = []
+    var vpnGateAcademicOnly: Bool = false
+    var vpnGateRetrying: Bool = false
 }
 
 struct SettingsActions {
@@ -83,6 +58,8 @@ struct SettingsActions {
     var setAutoRecover: (Bool) -> Void
     var chooseServer: (ServerChoice) -> Void
     var chooseVpnGateServer: (String) -> Void = { _ in }
+    var setVpnGateAcademicOnly: (Bool) -> Void = { _ in }
+    var retryVpnGate: () -> Void = {}
     var importWireGuard: () -> Void
     var testProxy: (String, String, String) -> Void
     var saveProxy: (String, String, String) -> Void
@@ -379,11 +356,28 @@ struct SettingsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         }
                         if let fallback = vpnGateFallbackNotice {
-                            Text(fallback)
-                                .font(.caption)
-                                .foregroundStyle(Color.orange)
-                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(alignment: .center, spacing: 8) {
+                                Text(fallback)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                if vpnGateCanRetry {
+                                    Button("다시 시도") { actions.retryVpnGate() }
+                                        .controlSize(.small)
+                                        .fixedSize()
+                                        .disabled(model.vpnGateRetrying)
+                                }
+                            }
                         }
+                    }
+                    SettingsRow("대학 서버만") {
+                        Toggle("대학 서버만", isOn: Binding(
+                            get: { model.vpnGateAcademicOnly },
+                            set: { actions.setVpnGateAcademicOnly($0) }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
                     }
                 }
 
@@ -476,7 +470,8 @@ struct SettingsView: View {
             servers: model.vpnGateServers,
             selectedHost: model.vpnGateSelectedServer,
             connectedHost: model.vpnGateServer,
-            state: model.vpnGateState
+            state: model.vpnGateState,
+            academicOnly: model.vpnGateAcademicOnly
         )
     }
 
@@ -485,6 +480,14 @@ struct SettingsView: View {
             selectedHost: model.vpnGateSelectedServer,
             connectedHost: model.vpnGateServer,
             state: model.vpnGateState
+        )
+    }
+
+    private var vpnGateCanRetry: Bool {
+        VpnGateServerPicker.canRetry(
+            selectedHost: model.vpnGateSelectedServer,
+            servers: model.vpnGateServers,
+            academicOnly: model.vpnGateAcademicOnly
         )
     }
 

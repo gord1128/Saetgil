@@ -59,6 +59,7 @@ final class DaemonClient: ObservableObject {
     @Published var wireGuardImportFeedback: String? = nil
     @Published var wireGuardImportIsError: Bool = false
     @Published var vpnGateServers: [VpnGateServerInfo] = []
+    @Published private(set) var isRetryingVpnGate: Bool = false
     let bundledExtensionVersion: String?
 
     private var timer: Timer?
@@ -567,6 +568,40 @@ final class DaemonClient: ObservableObject {
         saveConfig(next) { [weak self] result in
             if case .success = result {
                 self?.refreshStatusAndMetrics()
+            }
+        }
+    }
+
+    func setVpnGateAcademicOnly(_ academicOnly: Bool) {
+        guard config.vpngate_academic_only != academicOnly else { return }
+        var next = config
+        next.vpngate_academic_only = academicOnly
+        saveConfig(next) { [weak self] result in
+            if case .success = result {
+                self?.refreshStatusAndMetrics()
+            }
+        }
+    }
+
+    func retryVpnGate() {
+        guard !isRetryingVpnGate else { return }
+        isRetryingVpnGate = true
+        ipcQueue.async { [weak self] in
+            guard let self else { return }
+            let res = self.send(IpcRequest(cmd: "vpngate_retry"))
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isRetryingVpnGate = false
+                switch res {
+                case .success(let reply):
+                    if reply.ok {
+                        self.refreshStatusAndMetrics()
+                    } else if let error = reply.error {
+                        self.lastErrorMessage = Self.localizeDaemonError(error)
+                    }
+                case .failure:
+                    self.lastErrorMessage = Self.unreachableProxyMessage
+                }
             }
         }
     }
@@ -1397,6 +1432,7 @@ final class DaemonClient: ObservableObject {
             "wireguard: \(m.wg_exit_state), handshake \(handshake), error \(wgError)",
             "vpngate: \(m.vpngate_state), tier \(vgTier), error \(vgError)",
             "vpngate pick: \(vgPick)",
+            "vpngate academic only: \(onOff(config.vpngate_academic_only))",
             "settings: auto recover \(onOff(config.auto_recover)), recovery log \(onOff(config.recovery_log_enabled)), open at login \(onOff(launchAtLogin))",
             session,
             "update: \(update)",
