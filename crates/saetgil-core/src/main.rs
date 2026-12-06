@@ -12,6 +12,7 @@ mod recovery_log;
 mod session451;
 mod status;
 mod tls;
+mod vpngate;
 mod watchdog;
 mod wg;
 
