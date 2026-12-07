@@ -386,4 +386,4 @@ func testRecoveryCounts() {
 - [ ] **Step 3: 확장 다시 불러오기** — Aside `chrome://extensions`에서 확장 새로고침(`mcp__aside_repl`), 확장 이름이 "샛길"인지 확인.
 - [ ] **Step 4: 아이콘 확인** — `ictool`로 설치된 `Saetgil.icon` 6가지 스타일 렌더, `NSWorkspace.shared.icon(forFile: "/Applications/Saetgil.app")`를 화면 밖에서 그려 지금 아이콘 스타일(투명 라이트)에서 Y자 아이콘이 보이는지 확인.
 - [ ] **Step 5: bench** — `cargo run -p freedns-bench --release`의 앱 관련 항목(T3-4b 포함) PASS.
-- [ ] **Step 6: 핸드오프 문서** — `~/Desktop/FreeDNS-이어서-할-작업.md`에 8차 섹션(샛길 리디자인 완료, 새 경로, 남은 일) 추가.
+- [ ] **Step 6: 핸드오프 문서** — `docs/FreeDNS-이어서-할-작업.md`에 8차 섹션(샛길 리디자인 완료, 새 경로, 남은 일) 추가.

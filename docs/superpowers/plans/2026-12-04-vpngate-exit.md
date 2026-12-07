@@ -8,7 +8,7 @@ Architecture: `ovpn.rs`(시제품, 커밋 4201771)의 OpenVPN 핸드셰이크·�
 
 Tech Stack: Rust (tokio, smoltcp 0.14, rustls 0.21, aes/cbc/hmac/sha1/md-5), SwiftUI/AppKit (`swiftc`, Xcode 프로젝트 없음), Chromium MV3 확장 (plain JS, `node --test`).
 
-Spec: 별도 문서 없음. 근거는 `~/Desktop/FreeDNS-이어서-할-작업.md` 13차 항목과 2026-12-04 대화의 결정(아래 Global Constraints에 옮겨 적음).
+Spec: 별도 문서 없음. 근거는 `docs/FreeDNS-이어서-할-작업.md` 13차 항목과 2026-12-04 대화의 결정(아래 Global Constraints에 옮겨 적음).
 
 ## Global Constraints
 
