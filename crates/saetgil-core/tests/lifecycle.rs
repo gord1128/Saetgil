@@ -69,7 +69,7 @@ impl Scratch {
             }
         });
         let line = rx.recv_timeout(TIMEOUT).expect("daemon readiness deadline");
-        assert!(line.starts_with("saetgild ready:"), "{line:?}");
+        assert!(line.contains("saetgild ready:"), "{line:?}");
         p
     }
 }

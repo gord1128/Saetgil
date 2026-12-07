@@ -15,7 +15,7 @@ use base64::Engine;
 use tokio::sync::{mpsc, watch};
 
 use crate::ovpn::{self, OvpnConfig};
-use crate::tunnel::TunnelExit;
+use crate::tunnel::{TunnelExit, TunnelStatus};
 
 pub const VPNGATE_COUNTRY: &str = "JP";
 pub const LIST_URL: &str = "https://www.vpngate.net/api/iphone/";
@@ -40,12 +40,18 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const LIST_MAX_BYTES: usize = 16 << 20;
 /// Wait after a round where nothing worked.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
-/// Servers tried per round, so a dead network reports an error in about a minute and a half.
+/// Servers tried per round, so a round where nothing works ends in about a minute and a half.
 const TRIES_PER_ROUND: usize = 8;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A server that connects but carries nothing is caught by dialling this through it.
 const HEALTH_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Dialled directly to tell a dead network from dead servers; two, so one address blocked
+/// on this network alone does not look like an outage.
+const NETWORK_PROBES: [SocketAddr; 2] = [
+    HEALTH_TARGET,
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+];
 const MONITOR_EVERY: Duration = Duration::from_secs(1);
 /// A session that lasted this long was a good server; losing it is not the server's fault.
 const STABLE_SESSION: Duration = Duration::from_secs(10 * 60);
@@ -305,23 +311,53 @@ fn candidates(
     picked
 }
 
-/// Tries `candidates` in order until one connects; every failure goes into `book`.
-pub async fn connect_first<T, F, Fut>(
+/// Tries `candidates` in order until one connects; every failure goes into `book`. A server
+/// that could not be reached is only blamed while `network_up` says this Mac is online: with
+/// the network down every server times out, and resting them all would keep the good ones
+/// out for half an hour after it comes back.
+pub async fn connect_first<T, F, Fut, N, NFut>(
     candidates: Vec<VpnGateServer>,
     book: &mut FailureBook,
     mut connect: F,
+    mut network_up: N,
 ) -> Result<(VpnGateServer, T), String>
 where
     F: FnMut(VpnGateServer) -> Fut,
     Fut: Future<Output = Result<T, FailureKind>>,
+    N: FnMut() -> NFut,
+    NFut: Future<Output = bool>,
 {
     for server in candidates {
         match connect(server.clone()).await {
             Ok(value) => return Ok((server, value)),
-            Err(kind) => book.note_failure(server.ip, kind, Instant::now()),
+            Err(kind) => {
+                let unreachable = matches!(kind, FailureKind::Unreachable | FailureKind::NoTraffic);
+                if unreachable && !network_up().await {
+                    log_line!("saetgild: VPN Gate round stopped: this Mac is offline");
+                    return Err(NO_SERVER.to_string());
+                }
+                book.note_failure(server.ip, kind, Instant::now());
+            }
         }
     }
     Err(NO_SERVER.to_string())
+}
+
+/// Whether this Mac reaches the internet directly: a TCP handshake with either probe, the
+/// first one to answer settles it.
+async fn network_up() -> bool {
+    let reach = |addr| async move {
+        matches!(
+            tokio::time::timeout(HEALTH_TIMEOUT, tokio::net::TcpStream::connect(addr)).await,
+            Ok(Ok(_))
+        )
+    };
+    let (first, second) = (reach(NETWORK_PROBES[0]), reach(NETWORK_PROBES[1]));
+    tokio::pin!(first, second);
+    tokio::select! {
+        up = &mut first => up || second.await,
+        up = &mut second => up || first.await,
+    }
 }
 
 /// Handshake, start the tunnel, then prove it carries traffic. Each outcome goes to the
@@ -329,13 +365,15 @@ where
 async fn try_server(server: VpnGateServer) -> Result<TunnelExit, FailureKind> {
     let result = connect_and_check(&server).await;
     match &result {
-        Ok(_) => eprintln!(
+        Ok(_) => log_line!(
             "saetgild: VPN Gate {} ({}) connected",
-            server.host_name, server.ip
+            server.host_name,
+            server.ip
         ),
-        Err((kind, reason)) => eprintln!(
+        Err((kind, reason)) => log_line!(
             "saetgild: VPN Gate {} ({}) failed, {kind:?}: {reason}",
-            server.host_name, server.ip
+            server.host_name,
+            server.ip
         ),
     }
     result.map_err(|(kind, _)| kind)
@@ -389,7 +427,7 @@ async fn load_servers(cache_path: &Path, url: &str) -> Option<Vec<VpnGateServer>
         let list = parse_server_list(&text);
         if !list.is_empty() {
             if let Err(err) = write_cache(cache_path, &text) {
-                eprintln!("saetgild: VPN Gate list cache not saved: {err}");
+                log_line!("saetgild: VPN Gate list cache not saved: {err}");
             }
             return Some(list);
         }
@@ -822,6 +860,82 @@ fn display_order(servers: &[VpnGateServer]) -> Vec<VpnGateServerInfo> {
         .collect()
 }
 
+/// Watches a live tunnel until it drops or a command ends it; `false` when the slot closed.
+/// A network change alone keeps a tunnel that still carries traffic: tearing it down cuts
+/// every connection through it, and the same server dialled straight back often refuses
+/// the login while it still holds the old session.
+async fn watch_tunnel<A, AFut>(
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    round: &mut Round,
+    server: &VpnGateServer,
+    status: impl Fn() -> TunnelStatus,
+    mut alive: A,
+) -> bool
+where
+    A: FnMut() -> AFut,
+    AFut: Future<Output = bool>,
+{
+    let connected_at = Instant::now();
+    loop {
+        match next_command(commands, MONITOR_EVERY).await {
+            Wake::Closed => return false,
+            Wake::Timeout => {
+                let status = status();
+                if status.state == "up" {
+                    continue;
+                }
+                let lasted = connected_at.elapsed();
+                log_line!(
+                    "saetgild: VPN Gate {} lost after {} s: {}",
+                    server.host_name,
+                    lasted.as_secs(),
+                    status.error.unwrap_or_default()
+                );
+                if lasted < STABLE_SESSION {
+                    round
+                        .book
+                        .note_failure(server.ip, FailureKind::NoTraffic, Instant::now());
+                }
+                return true;
+            }
+            Wake::Command(Command::NetworkChanged) => {
+                round.take(Command::NetworkChanged);
+                let probe = alive();
+                tokio::pin!(probe);
+                let works = loop {
+                    tokio::select! {
+                        works = &mut probe => break works,
+                        command = commands.recv() => match command {
+                            None => return false,
+                            Some(Command::NetworkChanged) => round.take(Command::NetworkChanged),
+                            // A new pick or a refusal does not wait for the probe.
+                            Some(command) => {
+                                round.take(command);
+                                return true;
+                            }
+                        },
+                    }
+                };
+                if works {
+                    continue;
+                }
+                // The old path is gone, not the server: it stays first for the next round.
+                log_line!(
+                    "saetgild: VPN Gate {} lost after {} s: no traffic after a network change",
+                    server.host_name,
+                    connected_at.elapsed().as_secs()
+                );
+                return true;
+            }
+            // A new pick or a refusal moves on.
+            Wake::Command(command) => {
+                round.take(command);
+                return true;
+            }
+        }
+    }
+}
+
 /// Connects, watches the server, and replaces it when it fails, until aborted.
 async fn manage(
     shared: Arc<Shared>,
@@ -889,7 +1003,7 @@ async fn manage(
             Instant::now(),
         );
         let step = tokio::select! {
-            result = connect_first(candidates, &mut round.book, try_server) => Ok(result),
+            result = connect_first(candidates, &mut round.book, try_server, network_up) => Ok(result),
             command = commands.recv() => Err(command),
         };
         let attempt = match step {
@@ -936,38 +1050,19 @@ async fn manage(
             tunnel.shutdown();
             return;
         }
-        let connected_at = Instant::now();
-        loop {
-            match next_command(&mut commands, MONITOR_EVERY).await {
-                Wake::Closed => {
-                    tunnel.shutdown();
-                    return;
-                }
-                Wake::Timeout => {
-                    let status = tunnel.status();
-                    if status.state == "up" {
-                        continue;
-                    }
-                    let lasted = connected_at.elapsed();
-                    eprintln!(
-                        "saetgild: VPN Gate {} lost after {} s: {}",
-                        server.host_name,
-                        lasted.as_secs(),
-                        status.error.unwrap_or_default()
-                    );
-                    if lasted < STABLE_SESSION {
-                        round
-                            .book
-                            .note_failure(server.ip, FailureKind::NoTraffic, Instant::now());
-                    }
-                }
-                // Same server first after a network change: the old path is gone, not the
-                // server. A new pick or a refusal moves on.
-                Wake::Command(command) => round.take(command),
-            }
-            break;
-        }
+        let probe = &tunnel;
+        let open = watch_tunnel(
+            &mut commands,
+            &mut round,
+            &server,
+            || tunnel.status(),
+            || async move { probe.connect(HEALTH_TARGET, HEALTH_TIMEOUT).await.is_ok() },
+        )
+        .await;
         tunnel.shutdown();
+        if !open {
+            return;
+        }
         let still_ours = shared.commit(generation, |st| {
             if st.running.as_ref().is_some_and(|(_, s)| s.ip == server.ip) {
                 st.running = None;
@@ -1391,10 +1486,15 @@ pub(crate) mod tests {
             Ok(7),
         ]
         .into_iter();
-        let (found, value) = connect_first(list.clone(), &mut book, |_| {
-            let answer = answers.next().unwrap();
-            async move { answer }
-        })
+        let (found, value) = connect_first(
+            list.clone(),
+            &mut book,
+            |_| {
+                let answer = answers.next().unwrap();
+                async move { answer }
+            },
+            || async { true },
+        )
         .await
         .unwrap();
         assert_eq!((found.host_name.as_str(), value), ("c", 7));
@@ -1408,11 +1508,110 @@ pub(crate) mod tests {
             server("b", [126, 0, 0, 1], 2),
         ];
         let mut book = FailureBook::default();
-        let result = connect_first(list, &mut book, |_| async {
-            Err::<(), _>(FailureKind::NoTraffic)
-        })
+        let result = connect_first(
+            list,
+            &mut book,
+            |_| async { Err::<(), _>(FailureKind::NoTraffic) },
+            || async { true },
+        )
         .await;
         assert_eq!(result.unwrap_err(), NO_SERVER);
+    }
+
+    #[tokio::test]
+    async fn an_offline_round_rests_no_server_it_could_not_reach() {
+        let list = vec![
+            server("a", [219, 100, 37, 1], 3),
+            server("b", [219, 100, 37, 2], 2),
+            server("c", [219, 100, 37, 3], 1),
+        ];
+        let mut book = FailureBook::default();
+        let mut tried = 0;
+        // "a" is down while the Mac is online; the network drops before "b" answers.
+        let mut online = [true, false].into_iter();
+        let result = connect_first(
+            list.clone(),
+            &mut book,
+            |_| {
+                tried += 1;
+                async { Err::<(), _>(FailureKind::Unreachable) }
+            },
+            || {
+                let up = online.next().unwrap();
+                async move { up }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), NO_SERVER);
+        assert_eq!(tried, 2, "the round stops once the network is down");
+        assert_eq!(hosts(&rank(&list, &book, None, Instant::now())), ["b", "c"]);
+    }
+
+    fn up() -> TunnelStatus {
+        TunnelStatus {
+            state: "up",
+            last_handshake_secs_ago: Some(0),
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_network_change_keeps_a_tunnel_that_still_works() {
+        let mut round = Round::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Command::NetworkChanged).unwrap();
+        drop(tx);
+        let mut probes = 0;
+        let open = watch_tunnel(
+            &mut rx,
+            &mut round,
+            &server("a", [219, 100, 37, 1], 1),
+            up,
+            || {
+                probes += 1;
+                async { true }
+            },
+        )
+        .await;
+        assert_eq!(probes, 1);
+        assert!(
+            !open,
+            "kept watching until the slot closed instead of reconnecting"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_network_change_replaces_a_tunnel_that_stopped_working() {
+        let mut round = Round::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Command::NetworkChanged).unwrap();
+        let open = watch_tunnel(
+            &mut rx,
+            &mut round,
+            &server("a", [219, 100, 37, 1], 1),
+            up,
+            || async { false },
+        )
+        .await;
+        assert!(open, "reconnects while the slot is still open");
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_during_the_network_change_probe_moves_on_at_once() {
+        let a = server("a", [219, 100, 37, 1], 1);
+        let mut round = Round::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Command::NetworkChanged).unwrap();
+        tx.send(Command::Rotate {
+            ip: a.ip,
+            kind: FailureKind::Blocked,
+        })
+        .unwrap();
+        let open = watch_tunnel(&mut rx, &mut round, &a, up, std::future::pending::<bool>).await;
+        assert!(open, "reconnects while the slot is still open");
+        assert!(rank(&[a], &round.book, None, Instant::now()).is_empty());
+        drop(tx);
     }
 
     #[tokio::test]
@@ -1552,7 +1751,7 @@ pub(crate) mod tests {
             .into_iter()
             .take(5)
             .collect();
-        let (server, exit) = connect_first(candidates, &mut book, try_server)
+        let (server, exit) = connect_first(candidates, &mut book, try_server, network_up)
             .await
             .expect("one of the first five servers connects");
         let trace = ovpn::fetch(&exit, "https://www.cloudflare.com/cdn-cgi/trace")

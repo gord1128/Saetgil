@@ -85,7 +85,7 @@ pub async fn run_watchdog(
             consecutive_failures += 1;
             if consecutive_failures >= max_failures {
                 if is_saetgild_process(pid) {
-                    eprintln!(
+                    log_line!(
                         "[watchdog] daemon pid={pid} missed {consecutive_failures} probes; sending SIGKILL"
                     );
                     unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -112,7 +112,7 @@ async fn kickstart_launchd_job(label: &str) {
     })
     .await;
     if !matches!(res, Ok(Ok(status)) if status.success()) {
-        eprintln!("[watchdog] launchctl kickstart {label} failed: {res:?}");
+        log_line!("[watchdog] launchctl kickstart {label} failed: {res:?}");
     }
 }
 

@@ -87,7 +87,7 @@ pub fn load_config(path: &Path) -> AppConfig {
         Err(err) => {
             // The file exists but cannot be read: never treat it as a fresh install,
             // and leave the unreadable file in place for inspection.
-            eprintln!(
+            log_line!(
                 "[config] failed to read {}: {err}; starting disabled",
                 path.display()
             );
@@ -104,7 +104,7 @@ pub fn load_config(path: &Path) -> AppConfig {
     match serde_json::from_slice(&bytes) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!(
+            log_line!(
                 "[config] failed to parse {}: {err}; backing up and starting disabled",
                 path.display()
             );

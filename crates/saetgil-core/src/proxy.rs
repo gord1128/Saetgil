@@ -220,7 +220,7 @@ pub fn spawn_accept_loop(
                             });
                         }
                         Err(err) => {
-                            eprintln!("[proxy] accept error: {err}");
+                            log_line!("[proxy] accept error: {err}");
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }

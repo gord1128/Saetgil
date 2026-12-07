@@ -1,3 +1,11 @@
+/// One line for the launchd log (stderr), local time first so the log reads as a timeline.
+/// Defined before the modules so every one of them can use it.
+macro_rules! log_line {
+    ($($arg:tt)*) => {
+        eprintln!("{} {}", $crate::log_time(), format_args!($($arg)*))
+    };
+}
+
 mod config;
 mod doh;
 mod egress;
@@ -52,6 +60,27 @@ static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Serializes "read the saved exit settings, then start/stop the exits" between concurrent
 /// set_config requests, so the last one to sync acts on the latest saved settings.
 static EXIT_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Local wall-clock time as `2026-12-07 10:01:02`, for [`log_line!`].
+fn log_time() -> String {
+    // SAFETY: `time` with a null pointer only returns the time; `localtime_r` writes into
+    // the zeroed `tm` we own.
+    let tm = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        tm
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
 
 /// Longest `exit_blocked` wait for the next VPN Gate server.
 const EXIT_BLOCKED_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -219,7 +248,7 @@ fn spawn_ipc_listener(
             let quit_tx = quit_tx.clone();
             tokio::spawn(async move {
                 if let Err(err) = verify_peer(&stream, role, &self_cdhash, app_bundle.as_deref()) {
-                    eprintln!("[ipc:{role:?}] rejected peer: {err}");
+                    log_line!("[ipc:{role:?}] rejected peer: {err}");
                     return;
                 }
                 let (read_half, mut write_half) = stream.into_split();
@@ -725,7 +754,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
             // Another daemon owns the run dir. Exit 0 so launchd (KeepAlive SuccessfulExit=false)
             // does not respawn us every 10s while the app-started daemon keeps running.
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                eprintln!("saetgild: {err}; exiting");
+                log_line!("saetgild: {err}; exiting");
                 return Ok(());
             }
             Err(err) => return Err(err),
@@ -737,7 +766,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let start_enabled = cfg.enabled_on_startup && !opts.start_disabled;
     let wg_exit = Arc::new(WgSlot::for_config(&opts.config_path));
     if let Err(err) = wg_exit.sync(cfg.wireguard_exit_enabled) {
-        eprintln!("saetgild: WireGuard exit not started: {err}");
+        log_line!("saetgild: WireGuard exit not started: {err}");
     }
     let vpngate = Arc::new(VpnGateSlot::for_config(&opts.config_path));
     vpngate.prefer(&cfg.vpngate_server);
@@ -864,7 +893,8 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     );
 
     println!(
-        "saetgild ready: pid={} status_port={} proxy_port={} enabled={}",
+        "{} saetgild ready: pid={} status_port={} proxy_port={} enabled={}",
+        log_time(),
         std::process::id(),
         status_port,
         st.proxy_port,

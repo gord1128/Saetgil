@@ -1046,7 +1046,7 @@ async fn read_data_channel(mut reader: OwnedReadHalf, opener: Opener, tx: mpsc::
             // (a key renegotiation, say) is worth a line in the log, once per opcode.
             if control_logged & (1 << opcode) == 0 {
                 control_logged |= 1 << opcode;
-                eprintln!("saetgild: OpenVPN control packet {opcode} after the handshake ignored");
+                log_line!("saetgild: OpenVPN control packet {opcode} after the handshake ignored");
             }
             continue;
         }
