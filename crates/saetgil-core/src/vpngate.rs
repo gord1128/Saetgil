@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use tokio::sync::{mpsc, watch};
@@ -860,6 +860,13 @@ fn display_order(servers: &[VpnGateServer]) -> Vec<VpnGateServerInfo> {
         .collect()
 }
 
+/// How long a session lasted. `Instant` stops while macOS sleeps, so a session that spanned
+/// a sleep reads as seconds and its server would rest for a drop the sleep caused; the wall
+/// clock counts the sleep. A wall clock that stepped back falls back to the awake time.
+fn session_length(awake: Duration, wall: Option<Duration>) -> Duration {
+    wall.map_or(awake, |wall| wall.max(awake))
+}
+
 /// Watches a live tunnel until it drops or a command ends it; `false` when the slot closed.
 /// A network change alone keeps a tunnel that still carries traffic: tearing it down cuts
 /// every connection through it, and the same server dialled straight back often refuses
@@ -876,6 +883,8 @@ where
     AFut: Future<Output = bool>,
 {
     let connected_at = Instant::now();
+    let connected_wall = SystemTime::now();
+    let lasted = || session_length(connected_at.elapsed(), connected_wall.elapsed().ok());
     loop {
         match next_command(commands, MONITOR_EVERY).await {
             Wake::Closed => return false,
@@ -884,7 +893,7 @@ where
                 if status.state == "up" {
                     continue;
                 }
-                let lasted = connected_at.elapsed();
+                let lasted = lasted();
                 log_line!(
                     "saetgild: VPN Gate {} lost after {} s: {}",
                     server.host_name,
@@ -923,7 +932,7 @@ where
                 log_line!(
                     "saetgild: VPN Gate {} lost after {} s: no traffic after a network change",
                     server.host_name,
-                    connected_at.elapsed().as_secs()
+                    lasted().as_secs()
                 );
                 return true;
             }
@@ -1612,6 +1621,15 @@ pub(crate) mod tests {
         assert!(open, "reconnects while the slot is still open");
         assert!(rank(&[a], &round.book, None, Instant::now()).is_empty());
         drop(tx);
+    }
+
+    #[test]
+    fn a_session_that_spanned_a_sleep_counts_the_sleep() {
+        // Seen on a closed lid: 15 s awake between two dark wakes, 15 min on the wall.
+        let slept = session_length(Duration::from_secs(15), Some(Duration::from_secs(15 * 60)));
+        assert!(slept >= STABLE_SESSION, "the server would rest for the sleep");
+        let stepped_back = session_length(Duration::from_secs(90), None);
+        assert_eq!(stepped_back, Duration::from_secs(90));
     }
 
     #[tokio::test]
