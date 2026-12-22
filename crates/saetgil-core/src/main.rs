@@ -37,6 +37,7 @@ use crate::netwatch::{refresh_network_state, spawn_netwatch};
 use crate::nm::{run_nm_host, should_run_as_nm_host};
 use crate::proxy::{
     bind_ephemeral_listener, spawn_accept_loop, HostMemory, ProxyConfig, ProxyState,
+    SplitHostCache,
 };
 use crate::recovery_log::RecoveryLog;
 use crate::session451::Session451Table;
@@ -494,6 +495,7 @@ async fn handle_ipc_line(
                 session451,
                 known_split_hosts,
                 ip_blocked_hosts,
+                stage2_fail_hosts,
                 wg_exit,
                 vpngate,
                 state_tx,
@@ -517,6 +519,7 @@ async fn handle_ipc_line(
                     guard.proxy_config.session451.clone(),
                     guard.proxy_config.known_split_hosts.clone(),
                     guard.proxy_config.ip_blocked_hosts.clone(),
+                    guard.proxy_config.stage2_fail_hosts.clone(),
                     guard.proxy_config.wg_exit.clone(),
                     guard.proxy_config.vpngate.clone(),
                     guard.state_tx.clone(),
@@ -551,7 +554,8 @@ async fn handle_ipc_line(
                     &doh,
                     &negative_cache,
                     &session451,
-                    &[&known_split_hosts, &ip_blocked_hosts],
+                    &known_split_hosts,
+                    &[&ip_blocked_hosts, &stage2_fail_hosts],
                     &metrics_c,
                     &state_tx_c,
                     true,
@@ -630,6 +634,7 @@ async fn handle_ipc_line(
             guard.proxy_config.session451.clear_all();
             guard.proxy_config.known_split_hosts.clear();
             guard.proxy_config.ip_blocked_hosts.clear();
+            guard.proxy_config.stage2_fail_hosts.clear();
             crate::egress::reset_circuit_breaker();
             metrics.reset_counters();
             (simple_resp(st, true, None), false)
@@ -802,8 +807,9 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
     let _reaper = session451.spawn_reaper();
     let metrics = Arc::new(SessionMetrics::default());
     let doh = Arc::new(DohClient::new(opts.allow_test_loopback, opts.test_doh_resolve));
-    let known_split_hosts = Arc::new(HostMemory::known_split());
+    let known_split_hosts = Arc::new(SplitHostCache::new());
     let ip_blocked_hosts = Arc::new(HostMemory::ip_blocked());
+    let stage2_fail_hosts = Arc::new(HostMemory::stage2_fail());
 
     spawn_netwatch(
         split_suffixes.clone(),
@@ -814,6 +820,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         session451.clone(),
         known_split_hosts.clone(),
         ip_blocked_hosts.clone(),
+        stage2_fail_hosts.clone(),
         metrics.clone(),
         state_tx.clone(),
         wg_exit.clone(),
@@ -832,6 +839,7 @@ async fn run_daemon(opts: DaemonOptions) -> io::Result<()> {
         allow_test_loopback: opts.allow_test_loopback,
         known_split_hosts,
         ip_blocked_hosts,
+        stage2_fail_hosts,
         // Only the real daemon logs; scratch run dirs (tests, bench) stay out of the user's log.
         recovery_log: (opts.run_dir == default_run_dir())
             .then(|| RecoveryLog::new(RecoveryLog::default_path())),
@@ -1152,8 +1160,9 @@ mod tests {
             cli_sinkhole_ips: Vec::new(),
             test_resolve: HashMap::new(),
             allow_test_loopback: true,
-            known_split_hosts: Arc::new(HostMemory::known_split()),
+            known_split_hosts: Arc::new(SplitHostCache::new()),
             ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            stage2_fail_hosts: Arc::new(HostMemory::stage2_fail()),
             recovery_log: None,
             wg_exit,
             vpngate,

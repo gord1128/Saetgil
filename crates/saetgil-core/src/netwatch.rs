@@ -2,7 +2,7 @@ use crate::doh::{DohClient, NegativeDnsCache};
 use crate::egress::WgSlot;
 use crate::guard::parse_scutil_dns_output;
 use crate::metrics::SessionMetrics;
-use crate::proxy::{HostMemory, ProxyState};
+use crate::proxy::{HostMemory, ProxyState, SplitHostCache};
 use crate::session451::Session451Table;
 use crate::vpngate::VpnGateSlot;
 use std::ffi::{c_char, c_void, CString};
@@ -165,8 +165,9 @@ pub fn spawn_netwatch(
     doh: Arc<DohClient>,
     negative_cache: Arc<NegativeDnsCache>,
     session451: Arc<Session451Table>,
-    known_split_hosts: Arc<HostMemory>,
+    known_split_hosts: Arc<SplitHostCache>,
     ip_blocked_hosts: Arc<HostMemory>,
+    stage2_fail_hosts: Arc<HostMemory>,
     metrics: Arc<SessionMetrics>,
     state_tx: watch::Sender<ProxyState>,
     wg_exit: Arc<WgSlot>,
@@ -179,7 +180,8 @@ pub fn spawn_netwatch(
         &doh,
         &negative_cache,
         &session451,
-        &[&known_split_hosts, &ip_blocked_hosts],
+        &known_split_hosts,
+        &[&ip_blocked_hosts, &stage2_fail_hosts],
         &metrics,
         &state_tx,
         false,
@@ -265,6 +267,7 @@ pub fn spawn_netwatch(
             let session451 = session451.clone();
             let known_split_hosts = known_split_hosts.clone();
             let ip_blocked_hosts = ip_blocked_hosts.clone();
+            let stage2_fail_hosts = stage2_fail_hosts.clone();
             let metrics = metrics.clone();
             let state_tx = state_tx.clone();
             let wg_exit = wg_exit.clone();
@@ -276,7 +279,8 @@ pub fn spawn_netwatch(
                     &doh,
                     &negative_cache,
                     &session451,
-                    &[&known_split_hosts, &ip_blocked_hosts],
+                    &known_split_hosts,
+                    &[&ip_blocked_hosts, &stage2_fail_hosts],
                     &metrics,
                     &state_tx,
                     true,
@@ -297,7 +301,9 @@ pub fn refresh_network_state(
     doh: &DohClient,
     negative_cache: &Arc<NegativeDnsCache>,
     session451: &Arc<Session451Table>,
-    // Per-network host memories (known split hosts, IP-blocked hosts): stale after a change.
+    // Per-network host memories (known split hosts, IP-blocked hosts, Stage-2 skip cache):
+    // stale after a change.
+    known_split_hosts: &SplitHostCache,
     host_memories: &[&HostMemory],
     metrics: &Arc<SessionMetrics>,
     state_tx: &watch::Sender<ProxyState>,
@@ -331,6 +337,7 @@ pub fn refresh_network_state(
     metrics.exit_node_active.store(exit_active, Ordering::Relaxed);
     doh.flush_cache();
     negative_cache.flush_all();
+    known_split_hosts.clear();
     for memory in host_memories {
         memory.clear();
     }

@@ -94,9 +94,9 @@ bash /Applications/Saetgil.app/Contents/Resources/uninstall.sh --purge  # 설정
 
 연결을 시작할 때 ClientHello를 `tee_buf`에 담아 둡니다. RST가 오면 같은 IP에 SNI 기준 2-레코드 분할(`LOCAL_SPLIT`), DoH로 찾은 새 IP에 분할 ClientHello, 외부 서버(`Stage-2`, DoH 주소 우선) 순서로 복구합니다. 완전한 ClientHello에 4초 동안 응답이 없으면(blackhole) 원래 연결은 그대로 두고 같은 IP에 분할 ClientHello 연결을 하나 더 열어, 5초 안에 먼저 답하는 쪽을 씁니다. 원래 연결이 이기면 느린 서버였을 뿐이므로 분할 호스트로 기억하지 않습니다(`recovery.log` `blackhole origin`). 0-RTT `early_data`는 복구하지 않습니다.
 
-분할로 열린 호스트는 20분 동안 기억해(`known_split_hosts`, 최대 512개) 다음 연결부터 처음부터 분할해 보냅니다. 네트워크가 바뀌거나 세션을 초기화하면 비웁니다.
+분할로 열린 호스트는 `known_split_hosts`(최대 512개)에 기억해 다음 연결부터 처음부터 분할해 보냅니다. RST로 복구된 호스트는 6시간(진행 중 중복 RST 방지용 임시 표시는 30초), blackhole 레이스로 열린 호스트는 20분 기억하며, 같은 등록 도메인에서 서로 다른 호스트 2개 이상이 RST 분할을 쓰면(공용 CDN/호스팅과 `co.kr` 같은 다단 ccSLD 제외) 해당 도메인을 함께 승격해 하위 호스트도 첫 연결부터 분할합니다. 분할 연결이 실패하면 해당 호스트와 승격된 도메인 기억을 지우고, 네트워크가 바뀌거나 세션을 초기화하면 비웁니다.
 
-후보 주소가 모두 ECONNREFUSED면(라우팅할 수 없는 주소 계열은 무시) DoH 재조회, Stage-2 순서로 복구합니다. 연결 시간 초과(IP 차단)는 외부 서버가 있으면 같은 IP로 서버를 거쳐 연결하고, 서버로 열리면 10분 동안 기억해 그다음 연결은 시간 초과를 기다리지 않고 바로 서버로 보냅니다(`known_ip_block`, 80/443이 아닌 포트는 `호스트:포트`로 따로 기억). 서버가 없으면 502로 끝나고, 확장 팝업이 같은 기억을 써서 그 사이트에 "IP 차단, 외부 서버 필요"를 표시합니다(`host_failure` IPC).
+후보 주소가 모두 ECONNREFUSED면(라우팅할 수 없는 주소 계열은 무시) DoH 재조회, Stage-2 순서로 복구합니다. 연결 시간 초과(IP 차단)는 외부 서버가 있으면 같은 IP로 서버를 거쳐 연결하고(서버 터널 연결 제한 5초), 서버로 열리면 10분 동안 기억해 그다음 연결은 시간 초과를 기다리지 않고 바로 서버로 보냅니다(`known_ip_block`, 80/443이 아닌 포트는 `호스트:포트`로 따로 기억). 서버 연결도 실패하면 같은 호스트는 30초 동안 Stage-2 재시도를 쉬어 원서버 장애 때 연결마다 길게 묶이지 않게 합니다. 서버가 없으면 502로 끝나고, 확장 팝업이 같은 기억을 써서 그 사이트에 "IP 차단, 외부 서버 필요"를 표시합니다(`host_failure` IPC).
 
 복구할 때마다 `~/Library/Logs/Saetgil/recovery.log`에 `ts host trigger result ms` 한 줄을 남깁니다(0600, 512KB를 넘으면 `.1`로 한 세대만 보관). `config.json`의 `recovery_log_enabled`가 `false`면(설정 › 기록 › 복구 기록 남기기) 남기지 않고, `clear_recovery_log` IPC는 두 세대를 모두 지웁니다.
 
@@ -104,7 +104,7 @@ bash /Applications/Saetgil.app/Contents/Resources/uninstall.sh --purge  # 설정
 
 확장이 `main_frame` GET 451을 보거나, 같은 사이트 안의 지역 제한 안내 페이지(`/unavailable`, `/geo-blocked`, `/region-restricted` 등)로 가는 `main_frame` GET 리디렉션을 보면 `register_451`을 보냅니다. 그러면 그 호스트를 기본 10분(600초, 쓸 때마다 연장) 동안 외부 서버로 보냅니다. 451이면 탭을 새로 고치고, 리디렉션이면 탭을 원래 주소로 다시 보냅니다. 다른 사이트로 가는 리디렉션은 무시합니다. 첫 복구 연결은 `recovery.log`에 남깁니다(`trigger=http_451 result=stage2`).
 
-외부 서버가 없으면 등록을 거부하고(`no external proxy`, 5분 쿨다운), WireGuard 터널이 연결 중이거나 끊겨 있어도 거부하며(`exit unavailable`, 60초 쿨다운) 팝업에 "이 사이트: 접속 제한"을 표시합니다. 서버를 거쳐도 다시 막히면(서버가 있는 나라도 막는 사이트) 등록을 풀고 5분 쉽니다.
+외부 서버가 없으면 등록을 거부하고(`no external proxy`, 5분 쿨다운), WireGuard 터널이 연결 중이거나 끊겨 있어도 거부하며(`exit unavailable`, 60초 쿨다운) 팝업에 "이 사이트: 접속 제한"을 표시합니다. 서버 경유 연결에 실패하면 `recovery.log`에 `trigger=http_451 result=fail`을 남기고, 서버를 거쳐도 다시 막히면(서버가 있는 나라도 막는 사이트) 등록을 풀고 5분 쉽니다.
 
 #### 5. 평문 HTTP 경고 리다이렉트
 

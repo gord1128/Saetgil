@@ -15,7 +15,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
@@ -38,9 +38,12 @@ pub struct ProxyConfig {
     pub cli_sinkhole_ips: Vec<IpAddr>,
     pub test_resolve: HashMap<String, Vec<IpAddr>>,
     pub allow_test_loopback: bool,
-    pub known_split_hosts: Arc<HostMemory>,
+    pub known_split_hosts: Arc<SplitHostCache>,
     /// Hosts whose TCP connect recently timed out (IP block); the extension shows it per site.
     pub ip_blocked_hosts: Arc<HostMemory>,
+    /// Hosts whose Stage-2 fallback after a connect timeout recently failed; skip retrying
+    /// Stage-2 briefly so origin outages do not stall every connection for 15s+.
+    pub stage2_fail_hosts: Arc<HostMemory>,
     pub recovery_log: Option<RecoveryLog>,
     pub wg_exit: Arc<WgSlot>,
     pub vpngate: Arc<VpnGateSlot>,
@@ -99,10 +102,371 @@ impl ProxyConfig {
     }
 }
 
-const KNOWN_SPLIT_TTL: Duration = Duration::from_secs(20 * 60);
+const KNOWN_SPLIT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const BLACKHOLE_SPLIT_TTL: Duration = Duration::from_secs(20 * 60);
+const PROVISIONAL_SPLIT_TTL: Duration = Duration::from_secs(30);
 const MAX_KNOWN_SPLIT_HOSTS: usize = 512;
+const MAX_PROMOTED_ZONES: usize = 64;
+const ZONE_PROMOTE_THRESHOLD: usize = 2;
 const IP_BLOCK_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_IP_BLOCKED_HOSTS: usize = 64;
+const STAGE2_FAIL_SKIP_TTL: Duration = Duration::from_secs(30);
+const MAX_STAGE2_FAIL_HOSTS: usize = 64;
+
+/// Multi-part country-code second-level labels where a registrable zone takes three labels
+/// (e.g. `example.co.kr` rather than `co.kr`).
+const MULTI_PART_CC_SLDS: &[&str] = &[
+    "co", "or", "go", "ac", "ne", "re", "pe", "hs", "ms", "es", "sc", "kg",
+    "com", "net", "org", "edu", "gov", "mil", "nom", "gen", "biz", "info",
+    "web", "ltd", "plc", "me", "tv", "nic",
+];
+
+/// Shared hosting, CDN, and major multi-tenant domains that must never be zone-promoted.
+const SHARED_HOSTING_SUFFIXES: &[&str] = &[
+    "googleapis.com",
+    "googleusercontent.com",
+    "gstatic.com",
+    "cloudfront.net",
+    "amazonaws.com",
+    "akamaized.net",
+    "fastly.net",
+    "azurewebsites.net",
+    "azureedge.net",
+    "herokuapp.com",
+    "github.io",
+    "pages.dev",
+    "workers.dev",
+    "netlify.app",
+    "vercel.app",
+    "appspot.com",
+    "firebaseapp.com",
+    "daumcdn.net",
+    "naver.net",
+    "kakao.com",
+    "cloudflare.com",
+    "cloudflare.net",
+];
+
+fn normalize_host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_multi_part_cc_sld(sld: &str, tld: &str) -> bool {
+    tld.len() == 2 && MULTI_PART_CC_SLDS.contains(&sld)
+}
+
+/// Returns the registrable zone eligible for subdomain split promotion, or `None` for IP
+/// literals, single labels, bare multi-part ccSLDs, and shared hosting/CDN domains.
+pub(crate) fn promotable_zone(host: &str) -> Option<String> {
+    let key = normalize_host_key(host);
+    if key.is_empty() || key.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = key.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) {
+        return None;
+    }
+    let candidate = if labels.len() == 2 {
+        if is_multi_part_cc_sld(labels[0], labels[1]) {
+            return None;
+        }
+        key
+    } else {
+        let len = labels.len();
+        if is_multi_part_cc_sld(labels[len - 2], labels[len - 1]) {
+            format!("{}.{}.{}", labels[len - 3], labels[len - 2], labels[len - 1])
+        } else {
+            format!("{}.{}", labels[len - 2], labels[len - 1])
+        }
+    };
+    if SHARED_HOSTING_SUFFIXES.contains(&candidate.as_str()) {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn is_active_at(expires_at: SystemTime, ttl: Duration, now: SystemTime) -> bool {
+    expires_at
+        .duration_since(now)
+        .is_ok_and(|rem| rem > Duration::ZERO && rem <= ttl)
+}
+
+#[derive(Clone, Copy)]
+struct SplitHostEntry {
+    expires_at: SystemTime,
+    ttl: Duration,
+    provisional: bool,
+}
+
+#[derive(Default)]
+struct SplitHostState {
+    hosts: HashMap<String, SplitHostEntry>,
+    zone_hosts: HashMap<String, HashMap<String, SystemTime>>,
+    promoted_zones: HashMap<String, SystemTime>,
+}
+
+/// Hosts and safe registrable zones whose TLS handshake needed a split ClientHello.
+/// Uses wall-clock expiry with backward-jump protection so entries expire cleanly across
+/// sleep and never lock permanently after clock steps.
+pub struct SplitHostCache {
+    state: Mutex<SplitHostState>,
+    cap_hosts: usize,
+    cap_zones: usize,
+}
+
+impl Default for SplitHostCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SplitHostCache {
+    pub fn new() -> Self {
+        Self::with_caps(MAX_KNOWN_SPLIT_HOSTS, MAX_PROMOTED_ZONES)
+    }
+
+    fn with_caps(cap_hosts: usize, cap_zones: usize) -> Self {
+        Self {
+            state: Mutex::new(SplitHostState::default()),
+            cap_hosts,
+            cap_zones,
+        }
+    }
+
+    pub fn contains(&self, host: &str) -> bool {
+        self.contains_at(host, SystemTime::now())
+    }
+
+    fn contains_at(&self, host: &str, now: SystemTime) -> bool {
+        let key = normalize_host_key(host);
+        let mut st = self.state.lock().unwrap();
+        if let Some(entry) = st.hosts.get(&key).copied() {
+            if is_active_at(entry.expires_at, entry.ttl, now) {
+                return true;
+            }
+            st.hosts.remove(&key);
+        }
+        if let Some(zone) = promotable_zone(&key) {
+            if let Some(expires_at) = st.promoted_zones.get(&zone).copied() {
+                if is_active_at(expires_at, KNOWN_SPLIT_TTL, now) {
+                    return true;
+                }
+                st.promoted_zones.remove(&zone);
+            }
+        }
+        false
+    }
+
+    /// Temporarily marks `host` while an RST split recovery is in flight so sibling
+    /// connections opened in parallel avoid eating the same RST. Never overwrites a
+    /// confirmed entry.
+    pub fn insert_provisional(&self, host: &str) {
+        self.insert_provisional_at(host, SystemTime::now());
+    }
+
+    fn insert_provisional_at(&self, host: &str, now: SystemTime) {
+        let key = normalize_host_key(host);
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = st.hosts.get(&key).copied() {
+            if !existing.provisional && is_active_at(existing.expires_at, existing.ttl, now) {
+                return;
+            }
+        }
+        Self::evict_host_if_full(&mut st.hosts, &key, self.cap_hosts, now);
+        st.hosts.insert(
+            key,
+            SplitHostEntry {
+                expires_at: now + PROVISIONAL_SPLIT_TTL,
+                ttl: PROVISIONAL_SPLIT_TTL,
+                provisional: true,
+            },
+        );
+    }
+
+    /// Removes a provisional entry when the in-flight split attempt fails.
+    pub fn clear_provisional(&self, host: &str) {
+        let key = normalize_host_key(host);
+        let mut st = self.state.lock().unwrap();
+        if st.hosts.get(&key).is_some_and(|e| e.provisional) {
+            st.hosts.remove(&key);
+        }
+    }
+
+    /// Records a host confirmed by an RST split recovery (6h TTL) and promotes its safe
+    /// registrable zone once two distinct hosts in that zone have needed RST splitting.
+    pub fn insert_rst(&self, host: &str) {
+        self.insert_rst_at(host, SystemTime::now());
+    }
+
+    fn insert_rst_at(&self, host: &str, now: SystemTime) {
+        let key = normalize_host_key(host);
+        let mut st = self.state.lock().unwrap();
+        Self::insert_rst_locked(&mut st, &key, self.cap_hosts, self.cap_zones, now);
+    }
+
+    fn insert_rst_locked(
+        st: &mut SplitHostState,
+        key: &str,
+        cap_hosts: usize,
+        cap_zones: usize,
+        now: SystemTime,
+    ) {
+        Self::evict_host_if_full(&mut st.hosts, key, cap_hosts, now);
+        st.hosts.insert(
+            key.to_string(),
+            SplitHostEntry {
+                expires_at: now + KNOWN_SPLIT_TTL,
+                ttl: KNOWN_SPLIT_TTL,
+                provisional: false,
+            },
+        );
+        if let Some(zone) = promotable_zone(key) {
+            let distinct = {
+                let members = st.zone_hosts.entry(zone.clone()).or_default();
+                members.retain(|_, exp| is_active_at(*exp, KNOWN_SPLIT_TTL, now));
+                members.insert(key.to_string(), now + KNOWN_SPLIT_TTL);
+                members.len()
+            };
+            if distinct >= ZONE_PROMOTE_THRESHOLD {
+                Self::evict_zone_if_full(&mut st.promoted_zones, &zone, cap_zones, now);
+                st.promoted_zones.insert(zone, now + KNOWN_SPLIT_TTL);
+            }
+        }
+    }
+
+    /// Records a host that won a blackhole split race (20m TTL). Never promotes a zone
+    /// and never shortens a longer confirmed RST entry.
+    pub fn insert_blackhole(&self, host: &str) {
+        self.insert_blackhole_at(host, SystemTime::now());
+    }
+
+    fn insert_blackhole_at(&self, host: &str, now: SystemTime) {
+        let key = normalize_host_key(host);
+        let expires_at = now + BLACKHOLE_SPLIT_TTL;
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = st.hosts.get(&key).copied() {
+            if !existing.provisional
+                && is_active_at(existing.expires_at, existing.ttl, now)
+                && existing.expires_at >= expires_at
+            {
+                return;
+            }
+        }
+        Self::evict_host_if_full(&mut st.hosts, &key, self.cap_hosts, now);
+        st.hosts.insert(
+            key,
+            SplitHostEntry {
+                expires_at,
+                ttl: BLACKHOLE_SPLIT_TTL,
+                provisional: false,
+            },
+        );
+    }
+
+    /// Called when an up-front split ClientHello succeeded. Promotes a provisional entry
+    /// to a confirmed RST entry, or slides the existing host/zone expiry forward.
+    pub fn refresh_confirmed(&self, host: &str) {
+        self.refresh_confirmed_at(host, SystemTime::now());
+    }
+
+    fn refresh_confirmed_at(&self, host: &str, now: SystemTime) {
+        let key = normalize_host_key(host);
+        let mut st = self.state.lock().unwrap();
+        if let Some(entry) = st.hosts.get(&key).copied() {
+            if is_active_at(entry.expires_at, entry.ttl, now) {
+                if entry.provisional {
+                    Self::insert_rst_locked(&mut st, &key, self.cap_hosts, self.cap_zones, now);
+                } else {
+                    st.hosts.insert(
+                        key,
+                        SplitHostEntry {
+                            expires_at: now + entry.ttl,
+                            ttl: entry.ttl,
+                            provisional: false,
+                        },
+                    );
+                }
+                return;
+            }
+            st.hosts.remove(&key);
+        }
+        if let Some(zone) = promotable_zone(&key) {
+            if let Some(expires_at) = st.promoted_zones.get(&zone).copied() {
+                if is_active_at(expires_at, KNOWN_SPLIT_TTL, now) {
+                    st.promoted_zones.insert(zone, now + KNOWN_SPLIT_TTL);
+                } else {
+                    st.promoted_zones.remove(&zone);
+                }
+            }
+        }
+    }
+
+    /// Forgets `host` and clears any promoted zone it belongs to so a bad promotion
+    /// recovers immediately on the next failure.
+    pub fn remove(&self, host: &str) {
+        let key = normalize_host_key(host);
+        let mut st = self.state.lock().unwrap();
+        st.hosts.remove(&key);
+        if let Some(zone) = promotable_zone(&key) {
+            st.promoted_zones.remove(&zone);
+            if let Some(members) = st.zone_hosts.get_mut(&zone) {
+                members.remove(&key);
+                if members.is_empty() {
+                    st.zone_hosts.remove(&zone);
+                }
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.hosts.clear();
+        st.zone_hosts.clear();
+        st.promoted_zones.clear();
+    }
+
+    fn evict_host_if_full(
+        hosts: &mut HashMap<String, SplitHostEntry>,
+        key: &str,
+        cap: usize,
+        now: SystemTime,
+    ) {
+        if hosts.contains_key(key) || hosts.len() < cap {
+            return;
+        }
+        hosts.retain(|_, e| is_active_at(e.expires_at, e.ttl, now));
+        if hosts.len() >= cap {
+            if let Some(oldest) = hosts
+                .iter()
+                .min_by_key(|(_, e)| e.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                hosts.remove(&oldest);
+            }
+        }
+    }
+
+    fn evict_zone_if_full(
+        zones: &mut HashMap<String, SystemTime>,
+        zone: &str,
+        cap: usize,
+        now: SystemTime,
+    ) {
+        if zones.contains_key(zone) || zones.len() < cap {
+            return;
+        }
+        zones.retain(|_, exp| is_active_at(*exp, KNOWN_SPLIT_TTL, now));
+        if zones.len() >= cap {
+            if let Some(oldest) = zones
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                zones.remove(&oldest);
+            }
+        }
+    }
+}
 
 /// Hosts remembered for a while, keyed case-insensitively without a trailing dot; the oldest
 /// entry is evicted at capacity.
@@ -113,14 +477,12 @@ pub struct HostMemory {
 }
 
 impl HostMemory {
-    /// Hosts whose TLS handshake recently needed a split ClientHello. New tunnels to them
-    /// send the split form up front instead of eating an RST first.
-    pub fn known_split() -> Self {
-        Self::new(KNOWN_SPLIT_TTL, MAX_KNOWN_SPLIT_HOSTS)
-    }
-
     pub fn ip_blocked() -> Self {
         Self::new(IP_BLOCK_TTL, MAX_IP_BLOCKED_HOSTS)
+    }
+
+    pub fn stage2_fail() -> Self {
+        Self::new(STAGE2_FAIL_SKIP_TTL, MAX_STAGE2_FAIL_HOSTS)
     }
 
     fn new(ttl: Duration, cap: usize) -> Self {
@@ -128,7 +490,7 @@ impl HostMemory {
     }
 
     fn key(host: &str) -> String {
-        host.trim_end_matches('.').to_ascii_lowercase()
+        normalize_host_key(host)
     }
 
     pub fn contains(&self, host: &str) -> bool {
@@ -417,16 +779,23 @@ async fn handle_inner(
                             }
                             return Ok(());
                         }
-                        Err(_) => {
+                        Err(err) => {
                             config.metrics.http_451_fail.fetch_add(1, Ordering::Relaxed);
+                            config.record_recovery(&host, "http_451", "fail", started);
+                            // Keep visited hosts and target IPs out of world-readable daemon.log.
+                            log_line!("saetgild: HTTP 451 exit failed: {err}");
                         }
                     }
+                } else {
+                    config.record_recovery(&host, "http_451", "fail", started);
                 }
             }
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 .await;
             return Ok(());
+        } else {
+            config.record_recovery(&host, "http_451", "fail", started);
         }
     }
 
@@ -664,16 +1033,23 @@ async fn handle_connect(
                             }
                             return Ok(());
                         }
-                        Err(_) => {
+                        Err(err) => {
                             config.metrics.http_451_fail.fetch_add(1, Ordering::Relaxed);
+                            config.record_recovery(&host, "http_451", "fail", started);
+                            // Keep visited hosts and target IPs out of world-readable daemon.log.
+                            log_line!("saetgild: HTTP 451 exit failed: {err}");
                         }
                     }
+                } else {
+                    config.record_recovery(&host, "http_451", "fail", started);
                 }
             }
             let _ = client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 .await;
             return Ok(());
+        } else {
+            config.record_recovery(&host, "http_451", "fail", started);
         }
     }
 
@@ -834,6 +1210,7 @@ async fn handle_connect(
     match connect_res {
         Ok((upstream, connected_addr)) => {
             config.ip_blocked_hosts.remove(&block_key);
+            config.stage2_fail_hosts.remove(&block_key);
             start_tunnel_with_tee(
                 client,
                 upstream,
@@ -901,19 +1278,21 @@ async fn handle_connect(
                 // remembered only once that worked, so a transient outage never pins a healthy
                 // site to the exit.
                 match config.exit() {
-                    Some(exit) if !exit_tried => {
+                    Some(exit) if !exit_tried && !config.stage2_fail_hosts.contains(&block_key) => {
                         let target = sys_addrs.iter().map(|a| a.ip()).find(|ip| exit.accepts(*ip));
                         if let Some(target) = target {
                             if let Some(exit_stream) = open_stage2(target, port, &exit, &config).await {
                                 // Remembered as soon as the exit answers: the browser opens its
                                 // next connections while this one is still in use.
+                                config.stage2_fail_hosts.remove(&block_key);
                                 config.ip_blocked_hosts.insert(&block_key);
                                 config.record_recovery(&host, "connect_fail", "stage2", connect_started);
                                 return relay_exit(client, exit_stream, &leftover).await;
                             }
+                            config.stage2_fail_hosts.insert(&block_key);
                         }
                     }
-                    // The exit already failed for this request: no second attempt.
+                    // The exit already failed for this request (or is cooling down): no retry.
                     Some(_) => {}
                     // Without an exit it is remembered for the extension's notice.
                     None => config.ip_blocked_hosts.insert(&block_key),
@@ -1077,7 +1456,7 @@ async fn start_tunnel_with_tee(
                         Ok(n) if n > 0 => {
                             if sent_split {
                                 config.metrics.local_split_ok.fetch_add(1, Ordering::Relaxed);
-                                config.known_split_hosts.insert(&host);
+                                config.known_split_hosts.refresh_confirmed(&host);
                             }
                             drop(tee_buf);
                             return relay_after_first_bytes(
@@ -1122,7 +1501,7 @@ async fn start_tunnel_with_tee(
                                 .metrics
                                 .recovery_total_ms
                                 .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            config.known_split_hosts.insert(&host);
+                            config.known_split_hosts.insert_blackhole(&host);
                             config.record_recovery(&host, "blackhole", "split", t0);
                             drop(tee_buf);
                             return relay_after_first_bytes(
@@ -1411,6 +1790,10 @@ async fn try_recover_after_rst(
     // 1. Split ClientHello on the same IP: defeats SNI DPI without any DNS round trip.
     if !split_already_tried {
         if let Some((rec1, rec2)) = split_client_hello_records(&tee_buf) {
+            let provisional = !trigger.ends_with("blackhole");
+            if provisional {
+                config.known_split_hosts.insert_provisional(&host);
+            }
             if let Ok(Ok(mut split_stream)) =
                 tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(connected_addr)).await
             {
@@ -1425,7 +1808,7 @@ async fn try_recover_after_rst(
                                 .metrics
                                 .recovery_total_ms
                                 .fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            config.known_split_hosts.insert(&host);
+                            config.known_split_hosts.insert_rst(&host);
                             config.record_recovery(&host, trigger, "split", t0);
                             let mut direct_kill = config.session451.subscribe_direct_kill(&host);
                             return relay_after_first_bytes(
@@ -1440,6 +1823,9 @@ async fn try_recover_after_rst(
                         }
                     }
                 }
+            }
+            if provisional {
+                config.known_split_hosts.clear_provisional(&host);
             }
             config.metrics.local_split_fail.fetch_add(1, Ordering::Relaxed);
         }
@@ -1844,7 +2230,7 @@ mod tests {
 
     #[test]
     fn test_host_memory_normalizes_and_evicts_oldest() {
-        let hosts = HostMemory::known_split();
+        let hosts = HostMemory::new(Duration::from_secs(60), 4);
         hosts.insert("Blocked.Example.");
         assert!(hosts.contains("blocked.example"));
         hosts.remove("BLOCKED.example");
@@ -1852,7 +2238,7 @@ mod tests {
 
         hosts.insert("h0.example");
         std::thread::sleep(Duration::from_millis(2));
-        for i in 1..MAX_KNOWN_SPLIT_HOSTS {
+        for i in 1..4 {
             hosts.insert(&format!("h{i}.example"));
         }
         hosts.insert("newest.example");
@@ -1860,6 +2246,153 @@ mod tests {
         assert!(hosts.contains("h1.example") && hosts.contains("newest.example"));
         hosts.clear();
         assert!(!hosts.contains("newest.example"));
+    }
+
+    #[test]
+    fn test_split_host_cache_ttls_provisional_and_eviction() {
+        let now = SystemTime::now();
+        let cache = SplitHostCache::with_caps(3, 2);
+
+        // Provisional lasts 30s and clears cleanly on failure.
+        cache.insert_provisional_at("race.example", now);
+        assert!(cache.contains_at("race.example", now));
+        assert!(!cache.contains_at("race.example", now + PROVISIONAL_SPLIT_TTL));
+        cache.clear_provisional("race.example");
+        assert!(!cache.contains_at("race.example", now));
+
+        // Confirmed RST entry lasts 6h, is never downgraded by provisional or blackhole,
+        // and clear_provisional never removes it.
+        cache.insert_rst_at("rst.example", now);
+        cache.insert_provisional_at("rst.example", now + Duration::from_secs(1));
+        cache.clear_provisional("rst.example");
+        assert!(cache.contains_at("rst.example", now + BLACKHOLE_SPLIT_TTL));
+        cache.insert_blackhole_at("rst.example", now + Duration::from_secs(1));
+        assert!(cache.contains_at("rst.example", now + KNOWN_SPLIT_TTL - Duration::from_secs(1)));
+        assert!(!cache.contains_at("rst.example", now + KNOWN_SPLIT_TTL));
+
+        // Backward clock jump treats entries as expired instead of pinning them forever.
+        assert!(!cache.contains_at("rst.example", now - Duration::from_secs(3600)));
+
+        // Refreshing a provisional entry promotes it to confirmed (6h).
+        cache.insert_provisional_at("promo.example", now);
+        cache.refresh_confirmed_at("promo.example", now + Duration::from_secs(1));
+        assert!(cache.contains_at("promo.example", now + KNOWN_SPLIT_TTL));
+
+        // Blackhole lasts 20m and never promotes a zone.
+        cache.insert_blackhole_at("a.slow.example", now);
+        cache.insert_blackhole_at("b.slow.example", now);
+        assert!(cache.contains_at("a.slow.example", now + BLACKHOLE_SPLIT_TTL - Duration::from_secs(1)));
+        assert!(!cache.contains_at("a.slow.example", now + BLACKHOLE_SPLIT_TTL));
+        assert!(!cache.contains_at("c.slow.example", now));
+
+        // Capacity eviction drops the earliest expiring entry first.
+        let ev = SplitHostCache::with_caps(2, 2);
+        ev.insert_blackhole_at("soon.example", now);
+        ev.insert_rst_at("later.example", now);
+        ev.insert_rst_at("new.example", now);
+        assert!(!ev.contains_at("soon.example", now));
+        assert!(ev.contains_at("later.example", now) && ev.contains_at("new.example", now));
+    }
+
+    #[test]
+    fn test_split_host_cache_promotes_safe_zones_only() {
+        let now = SystemTime::now();
+        let cache = SplitHostCache::new();
+
+        // Standard registrable zone promotion.
+        cache.insert_rst_at("www.tokyomotion.net", now);
+        assert!(!cache.contains_at("www33.tokyomotion.net", now));
+        cache.insert_rst_at("www49.tokyomotion.net", now);
+        assert!(cache.contains_at("www33.tokyomotion.net", now));
+
+        // Apex + subdomain promotes the same zone.
+        cache.insert_rst_at("hitomi.la", now);
+        cache.insert_rst_at("tagindex.hitomi.la", now);
+        assert!(cache.contains_at("master.hitomi.la", now));
+
+        // Failing on a promoted subdomain clears the zone promotion.
+        cache.remove("www33.tokyomotion.net");
+        assert!(!cache.contains_at("www40.tokyomotion.net", now));
+
+        // Multi-part ccSLD: bare `co.kr` is never promoted; `site.co.kr` is.
+        assert_eq!(promotable_zone("co.kr"), None);
+        cache.insert_rst_at("a.co.kr", now);
+        cache.insert_rst_at("b.co.kr", now);
+        assert!(!cache.contains_at("c.co.kr", now));
+        cache.insert_rst_at("a.site.co.kr", now);
+        cache.insert_rst_at("b.site.co.kr", now);
+        assert!(cache.contains_at("c.site.co.kr", now));
+
+        // Shared hosting, CDNs, and IP literals never promote.
+        cache.insert_rst_at("a.cloudfront.net", now);
+        cache.insert_rst_at("b.cloudfront.net", now);
+        assert!(!cache.contains_at("c.cloudfront.net", now));
+        cache.insert_rst_at("t1.daumcdn.net", now);
+        cache.insert_rst_at("t2.daumcdn.net", now);
+        assert!(!cache.contains_at("t3.daumcdn.net", now));
+        assert_eq!(promotable_zone("1.2.3.4"), None);
+        assert_eq!(promotable_zone("localhost"), None);
+    }
+
+    #[tokio::test]
+    async fn test_http_451_failure_writes_recovery_log() {
+        let dir = std::env::temp_dir().join(format!("saetgil-proxy-451-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("recovery.log");
+        let session451 = Session451Table::new();
+        session451.register("geo.example", Some(60));
+        let metrics = Arc::new(SessionMetrics::default());
+
+        let mut test_resolve = HashMap::new();
+        test_resolve.insert("geo.example".to_string(), vec![IpAddr::from([127, 0, 0, 1])]);
+
+        let (state_tx, state_rx) = watch::channel(ProxyState {
+            enabled: true,
+            proxy_port: 0,
+            generation: 1,
+            config_revision: 0,
+        });
+        // An idle WireGuard tunnel has no handshake, so open_exit_tunnel fails quickly.
+        let vpngate = Arc::new(VpnGateSlot::for_config(&dir.join("config.json")));
+        crate::vpngate::tests::connect_for_test(&vpngate, crate::vpngate::tests::idle_tunnel());
+
+        let cfg = Arc::new(ProxyConfig {
+            doh: Arc::new(DohClient::new(true, HashMap::new())),
+            negative_cache: Arc::new(NegativeDnsCache::new()),
+            session451,
+            metrics: metrics.clone(),
+            split_suffixes: Arc::new(RwLock::new(Vec::new())),
+            app_config: Arc::new(RwLock::new(AppConfig::default())),
+            cli_sinkhole_ips: Vec::new(),
+            test_resolve,
+            allow_test_loopback: true,
+            known_split_hosts: Arc::new(SplitHostCache::new()),
+            ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            stage2_fail_hosts: Arc::new(HostMemory::stage2_fail()),
+            recovery_log: Some(RecoveryLog::new(log_path.clone())),
+            wg_exit: Arc::new(WgSlot::for_config(&dir.join("config.json"))),
+            vpngate,
+        });
+
+        let (listener, proxy_port) = bind_ephemeral_listener().await.unwrap();
+        let task = spawn_accept_loop(listener, 1, state_rx, cfg);
+        let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        s.write_all(b"CONNECT geo.example:443 HTTP/1.1\r\nHost: geo.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.starts_with("HTTP/1.1 502"), "got {resp:?}");
+        assert_eq!(metrics.http_451_fail.load(Ordering::Relaxed), 1);
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            text.contains("host=geo.example trigger=http_451 result=fail"),
+            "unexpected recovery log: {text:?}"
+        );
+        task.abort();
+        drop(state_tx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1910,8 +2443,9 @@ mod tests {
                 cli_sinkhole_ips: Vec::new(),
                 test_resolve: test_resolve.clone(),
                 allow_test_loopback,
-                known_split_hosts: Arc::new(HostMemory::known_split()),
+                known_split_hosts: Arc::new(SplitHostCache::new()),
                 ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+                stage2_fail_hosts: Arc::new(HostMemory::stage2_fail()),
                 recovery_log: None,
                 wg_exit: Arc::new(WgSlot::for_config(&cfg_dir.join("config.json"))),
                 vpngate: Arc::new(VpnGateSlot::for_config(&cfg_dir.join("config.json"))),
@@ -1981,8 +2515,9 @@ mod tests {
             cli_sinkhole_ips: Vec::new(),
             test_resolve: HashMap::new(),
             allow_test_loopback: true,
-            known_split_hosts: Arc::new(HostMemory::known_split()),
+            known_split_hosts: Arc::new(SplitHostCache::new()),
             ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            stage2_fail_hosts: Arc::new(HostMemory::stage2_fail()),
             recovery_log: Some(RecoveryLog::new(path.clone())),
             wg_exit: Arc::new(WgSlot::for_config(&dir.join("config.json"))),
             vpngate: Arc::new(VpnGateSlot::for_config(&dir.join("config.json"))),
@@ -2025,8 +2560,9 @@ mod tests {
             cli_sinkhole_ips: Vec::new(),
             test_resolve: HashMap::new(),
             allow_test_loopback: true,
-            known_split_hosts: Arc::new(HostMemory::known_split()),
+            known_split_hosts: Arc::new(SplitHostCache::new()),
             ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            stage2_fail_hosts: Arc::new(HostMemory::stage2_fail()),
             recovery_log: None,
             wg_exit: Arc::new(WgSlot::for_config(&dir.join("config.json"))),
             vpngate: Arc::new(VpnGateSlot::with_list_url(&dir.join("config.json"), &list_url)),

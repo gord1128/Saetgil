@@ -85,7 +85,7 @@ impl Exit {
     }
 }
 
-const WG_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const WG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Owns the embedded WireGuard exit: started from `wireguard/exit.conf` next to config.json
 /// while `wireguard_exit_enabled` is on, restarted only when that file's content changes.

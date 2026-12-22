@@ -197,35 +197,49 @@ fn decode_server(host_name: &str, score: u64, config_b64: &str) -> Option<VpnGat
 pub enum FailureKind {
     /// The server refused the login; with VPN Gate usually a session it still holds.
     AuthFailed,
+    /// A working tunnel just dropped; give the server's hub a moment before dialling back.
+    RecentDrop,
     Unreachable,
     NoTraffic,
     /// The site still refused us through this server.
     Blocked,
 }
 
-/// Which servers are resting after a failure, and until when.
+impl FailureKind {
+    fn cooldown(self) -> Duration {
+        match self {
+            FailureKind::Blocked => BLOCKED_COOLDOWN,
+            FailureKind::AuthFailed | FailureKind::RecentDrop => BUSY_COOLDOWN,
+            FailureKind::Unreachable | FailureKind::NoTraffic => SHORT_COOLDOWN,
+        }
+    }
+}
+
+/// Which servers are resting after a failure, and until when (wall clock, so rests elapse
+/// while macOS sleeps).
 #[derive(Default)]
 pub struct FailureBook {
-    resting: HashMap<Ipv4Addr, (Instant, FailureKind)>,
+    resting: HashMap<Ipv4Addr, (SystemTime, FailureKind)>,
     /// A site refused an academic server: it may block the whole university range, so
     /// home-line servers go first until then.
-    academic_demoted_until: Option<Instant>,
+    academic_demoted_until: Option<SystemTime>,
 }
 
 impl FailureBook {
-    pub fn note_failure(&mut self, ip: Ipv4Addr, kind: FailureKind, now: Instant) {
-        let rest = match kind {
-            FailureKind::Blocked => BLOCKED_COOLDOWN,
-            FailureKind::AuthFailed => BUSY_COOLDOWN,
-            FailureKind::Unreachable | FailureKind::NoTraffic => SHORT_COOLDOWN,
-        };
-        let until = now + rest;
-        // A short failure never cuts a longer rest short.
-        if self
+    pub fn note_failure(&mut self, ip: Ipv4Addr, kind: FailureKind, now: SystemTime) {
+        let until = now + kind.cooldown();
+        // A short failure never cuts a longer active rest short; an expired or
+        // backward-clocked entry is always replaced.
+        let keep_existing = self
             .resting
             .get(&ip)
-            .is_none_or(|(known, _)| *known < until)
-        {
+            .is_some_and(|(known, existing_kind)| {
+                known
+                    .duration_since(now)
+                    .is_ok_and(|rem| rem > Duration::ZERO && rem <= existing_kind.cooldown())
+                    && *known >= until
+            });
+        if !keep_existing {
             self.resting.insert(ip, (until, kind));
         }
         if kind == FailureKind::Blocked && is_academic(ip) {
@@ -246,16 +260,27 @@ impl FailureBook {
     /// A new network may reach servers the old one could not.
     fn forget_network_failures(&mut self) {
         self.resting.retain(|_, (_, kind)| {
-            !matches!(kind, FailureKind::Unreachable | FailureKind::NoTraffic)
+            !matches!(
+                kind,
+                FailureKind::Unreachable | FailureKind::NoTraffic | FailureKind::RecentDrop
+            )
         });
     }
 
-    fn is_resting(&self, ip: Ipv4Addr, now: Instant) -> bool {
-        self.resting.get(&ip).is_some_and(|(until, _)| now < *until)
+    fn is_resting(&self, ip: Ipv4Addr, now: SystemTime) -> bool {
+        self.resting.get(&ip).is_some_and(|(until, kind)| {
+            until
+                .duration_since(now)
+                .is_ok_and(|rem| rem > Duration::ZERO && rem <= kind.cooldown())
+        })
     }
 
-    fn academic_demoted(&self, now: Instant) -> bool {
-        self.academic_demoted_until.is_some_and(|until| now < until)
+    fn academic_demoted(&self, now: SystemTime) -> bool {
+        self.academic_demoted_until.is_some_and(|until| {
+            until
+                .duration_since(now)
+                .is_ok_and(|rem| rem > Duration::ZERO && rem <= BLOCKED_COOLDOWN)
+        })
     }
 }
 
@@ -265,7 +290,7 @@ pub fn rank(
     servers: &[VpnGateServer],
     book: &FailureBook,
     last_good: Option<Ipv4Addr>,
-    now: Instant,
+    now: SystemTime,
 ) -> Vec<VpnGateServer> {
     let academic_first = !book.academic_demoted(now);
     let mut ranked: Vec<VpnGateServer> = servers
@@ -300,7 +325,7 @@ fn candidates(
     last_good: Option<Ipv4Addr>,
     chosen: &str,
     academic_only: bool,
-    now: Instant,
+    now: SystemTime,
 ) -> Vec<VpnGateServer> {
     let mut ranked = rank(servers, book, last_good, now);
     if academic_only {
@@ -336,7 +361,7 @@ where
                     log_line!("saetgild: VPN Gate round stopped: this Mac is offline");
                     return Err(NO_SERVER.to_string());
                 }
-                book.note_failure(server.ip, kind, Instant::now());
+                book.note_failure(server.ip, kind, SystemTime::now());
             }
         }
     }
@@ -825,9 +850,24 @@ fn note_refused(
     ip: Ipv4Addr,
     kind: FailureKind,
 ) {
-    book.note_failure(ip, kind, Instant::now());
+    book.note_failure(ip, kind, SystemTime::now());
     if *last_good == Some(ip) {
         *last_good = None;
+    }
+}
+
+/// Records a tunnel drop: short-lived tunnels rest as `NoTraffic`, while stable ones get a
+/// brief `RecentDrop` rest so the next round does not immediately slam into `AUTH_FAILED`
+/// while the server still holds the old session.
+fn note_tunnel_drop(round: &mut Round, ip: Ipv4Addr, lasted: Duration, now: SystemTime) {
+    let kind = if lasted < STABLE_SESSION {
+        FailureKind::NoTraffic
+    } else {
+        FailureKind::RecentDrop
+    };
+    round.book.note_failure(ip, kind, now);
+    if round.last_good == Some(ip) {
+        round.last_good = None;
     }
 }
 
@@ -854,7 +894,7 @@ impl Round {
 
 /// The list as the settings window shows it: academic first, then by score.
 fn display_order(servers: &[VpnGateServer]) -> Vec<VpnGateServerInfo> {
-    rank(servers, &FailureBook::default(), None, Instant::now())
+    rank(servers, &FailureBook::default(), None, SystemTime::now())
         .iter()
         .map(VpnGateServerInfo::from)
         .collect()
@@ -900,11 +940,7 @@ where
                     lasted.as_secs(),
                     status.error.unwrap_or_default()
                 );
-                if lasted < STABLE_SESSION {
-                    round
-                        .book
-                        .note_failure(server.ip, FailureKind::NoTraffic, Instant::now());
-                }
+                note_tunnel_drop(round, server.ip, lasted, SystemTime::now());
                 return true;
             }
             Wake::Command(Command::NetworkChanged) => {
@@ -1009,7 +1045,7 @@ async fn manage(
             round.last_good,
             &chosen,
             academic_only,
-            Instant::now(),
+            SystemTime::now(),
         );
         let step = tokio::select! {
             result = connect_first(candidates, &mut round.book, try_server, network_up) => Ok(result),
@@ -1188,13 +1224,13 @@ pub(crate) mod tests {
             server("home", [126, 0, 0, 1], 900),
             server("uni", [219, 100, 37, 1], 10),
         ];
-        let ranked = rank(&list, &FailureBook::default(), None, Instant::now());
+        let ranked = rank(&list, &FailureBook::default(), None, SystemTime::now());
         assert_eq!(hosts(&ranked), ["uni", "home"]);
     }
 
     #[test]
     fn rank_skips_cooldown_and_prefers_last_good() {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let a = server("a", [219, 100, 37, 1], 5);
         let b = server("b", [219, 100, 37, 2], 50);
         let c = server("c", [219, 100, 37, 3], 500);
@@ -1218,7 +1254,7 @@ pub(crate) mod tests {
 
     #[test]
     fn blocked_on_academic_demotes_whole_academic_tier() {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let a = server("a", [219, 100, 37, 1], 50);
         let b = server("b", [219, 100, 37, 2], 40);
         let home = server("home", [126, 0, 0, 1], 10);
@@ -1232,7 +1268,7 @@ pub(crate) mod tests {
 
     #[test]
     fn blocked_on_home_line_does_not_demote_academic() {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let home = server("home", [126, 0, 0, 1], 900);
         let list = [home.clone(), server("uni", [219, 100, 37, 1], 1)];
         let mut book = FailureBook::default();
@@ -1242,7 +1278,7 @@ pub(crate) mod tests {
 
     #[test]
     fn university_only_never_tries_a_home_line_server() {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let uni = server("uni", [219, 100, 37, 1], 10);
         let home = server("home", [126, 0, 0, 1], 900);
         let list = [home.clone(), uni.clone()];
@@ -1337,7 +1373,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_pick_goes_first_unless_it_is_resting() {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let uni = server("uni", [219, 100, 37, 1], 10);
         let home = server("home", [126, 0, 0, 1], 900);
         let other = server("other", [126, 0, 0, 2], 5);
@@ -1454,7 +1490,7 @@ pub(crate) mod tests {
 
     #[test]
     fn short_failure_does_not_shorten_a_block() {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let a = server("a", [126, 0, 0, 1], 5);
         let mut book = FailureBook::default();
         book.note_failure(a.ip, FailureKind::Blocked, now);
@@ -1465,20 +1501,81 @@ pub(crate) mod tests {
 
     #[test]
     fn network_change_forgets_only_network_failures() {
-        let now = Instant::now();
+        let now = SystemTime::now();
         let list = [
             server("auth", [126, 0, 0, 1], 1),
             server("gone", [126, 0, 0, 2], 2),
             server("silent", [126, 0, 0, 3], 3),
             server("blocked", [126, 0, 0, 4], 4),
+            server("dropped", [126, 0, 0, 5], 5),
         ];
         let mut book = FailureBook::default();
         book.note_failure(list[0].ip, FailureKind::AuthFailed, now);
         book.note_failure(list[1].ip, FailureKind::Unreachable, now);
         book.note_failure(list[2].ip, FailureKind::NoTraffic, now);
         book.note_failure(list[3].ip, FailureKind::Blocked, now);
+        book.note_failure(list[4].ip, FailureKind::RecentDrop, now);
         book.forget_network_failures();
-        assert_eq!(hosts(&rank(&list, &book, None, now)), ["silent", "gone"]);
+        assert_eq!(
+            hosts(&rank(&list, &book, None, now)),
+            ["dropped", "silent", "gone"]
+        );
+    }
+
+    #[test]
+    fn wall_clock_cooldown_expires_and_ignores_backward_clock_jump() {
+        let now = SystemTime::now();
+        let a = server("a", [219, 100, 37, 1], 10);
+        let mut book = FailureBook::default();
+        book.note_failure(a.ip, FailureKind::RecentDrop, now);
+        assert!(book.is_resting(a.ip, now));
+        assert!(book.is_resting(a.ip, now + BUSY_COOLDOWN - Duration::from_secs(1)));
+        assert!(!book.is_resting(a.ip, now + BUSY_COOLDOWN));
+        assert!(!book.is_resting(a.ip, now - Duration::from_secs(3600)));
+
+        // A backward clock jump also unblocks academic demotion and lets a new failure replace it.
+        book.note_failure(a.ip, FailureKind::Blocked, now);
+        assert!(book.academic_demoted(now));
+        assert!(!book.academic_demoted(now - Duration::from_secs(3600)));
+        assert!(!book.is_resting(a.ip, now - Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn stable_drop_rests_server_briefly_and_clears_last_good() {
+        let now = SystemTime::now();
+        let a = server("a", [219, 100, 37, 1], 10);
+        let b = server("b", [219, 100, 37, 2], 5);
+        let mut round = Round {
+            last_good: Some(a.ip),
+            ..Round::default()
+        };
+        note_tunnel_drop(&mut round, a.ip, STABLE_SESSION, now);
+        assert_eq!(round.last_good, None);
+        assert_eq!(
+            hosts(&rank(&[a.clone(), b.clone()], &round.book, round.last_good, now)),
+            ["b"]
+        );
+        assert_eq!(
+            hosts(&rank(
+                &[a.clone(), b.clone()],
+                &round.book,
+                round.last_good,
+                now + BUSY_COOLDOWN
+            )),
+            ["a", "b"]
+        );
+
+        let mut short_round = Round {
+            last_good: Some(a.ip),
+            ..Round::default()
+        };
+        note_tunnel_drop(&mut short_round, a.ip, STABLE_SESSION - Duration::from_secs(1), now);
+        assert_eq!(short_round.last_good, None);
+        assert!(short_round.book.is_resting(a.ip, now + BUSY_COOLDOWN));
+        assert!(!short_round.book.is_resting(a.ip, now + SHORT_COOLDOWN));
+
+        round.book.forget_network_failures();
+        assert!(!round.book.is_resting(a.ip, now));
     }
 
     #[tokio::test]
@@ -1507,7 +1604,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!((found.host_name.as_str(), value), ("c", 7));
-        assert_eq!(hosts(&rank(&list, &book, None, Instant::now())), ["c"]);
+        assert_eq!(hosts(&rank(&list, &book, None, SystemTime::now())), ["c"]);
     }
 
     #[tokio::test]
@@ -1553,7 +1650,10 @@ pub(crate) mod tests {
         .await;
         assert_eq!(result.unwrap_err(), NO_SERVER);
         assert_eq!(tried, 2, "the round stops once the network is down");
-        assert_eq!(hosts(&rank(&list, &book, None, Instant::now())), ["b", "c"]);
+        assert_eq!(
+            hosts(&rank(&list, &book, None, SystemTime::now())),
+            ["b", "c"]
+        );
     }
 
     fn up() -> TunnelStatus {
@@ -1619,7 +1719,7 @@ pub(crate) mod tests {
         .unwrap();
         let open = watch_tunnel(&mut rx, &mut round, &a, up, std::future::pending::<bool>).await;
         assert!(open, "reconnects while the slot is still open");
-        assert!(rank(&[a], &round.book, None, Instant::now()).is_empty());
+        assert!(rank(&[a], &round.book, None, SystemTime::now()).is_empty());
         drop(tx);
     }
 
@@ -1765,7 +1865,7 @@ pub(crate) mod tests {
         let text = fetch_list(LIST_URL).await.expect("download server list");
         let servers = parse_server_list(&text);
         let mut book = FailureBook::default();
-        let candidates: Vec<_> = rank(&servers, &book, None, Instant::now())
+        let candidates: Vec<_> = rank(&servers, &book, None, SystemTime::now())
             .into_iter()
             .take(5)
             .collect();
