@@ -343,31 +343,6 @@ fn spawn_watchdog(bin: &Path, run_dir: &Path) -> io::Result<Child> {
         .spawn()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn benchmark_daemon_uses_a_scratch_config() {
-        let dir = std::env::temp_dir().join(format!("fd-bench-test-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let helper = dir.join("capture-args");
-        fs::write(
-            &helper,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-        let status = spawn_daemon(&helper, &dir, 0, None).unwrap().wait().unwrap();
-        let args = fs::read_to_string(dir.join("args")).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(status.success());
-        assert!(args.lines().collect::<Vec<_>>().windows(2).any(|pair| {
-            pair[0] == "--config" && Path::new(pair[1]) == dir.join("config.json")
-        }));
-    }
-}
-
 fn run_ctl(bin: &Path, run_dir: &Path, cmd: &str) -> io::Result<CtlReply> {
     let out = Command::new(bin)
         .arg("ctl")
@@ -4142,4 +4117,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = st;
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_daemon_uses_a_scratch_config() {
+        let dir = std::env::temp_dir().join(format!("fd-bench-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("capture-args");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = spawn_daemon(&helper, &dir, 0, None).unwrap().wait().unwrap();
+        let args = fs::read_to_string(dir.join("args")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(status.success());
+        assert!(args.lines().collect::<Vec<_>>().windows(2).any(|pair| {
+            pair[0] == "--config" && Path::new(pair[1]) == dir.join("config.json")
+        }));
+    }
 }
