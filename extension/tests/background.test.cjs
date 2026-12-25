@@ -33,7 +33,16 @@ const noTab = () => Promise.reject(new Error(`No tab with id: ${CLOSED_TAB}.`));
 
 function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = null, respond = () => null, pingReply, nmReply, setError = false, throwOnSetOnce = false, manifestVersion = '1.0.4', buildHash = null } = {}) {
   levelOfControl = levelOfControl ?? (value?.mode === 'pac_script' ? 'controlled_by_this_extension' : 'controllable_by_this_extension');
-  const event = () => ({ addListener(fn) { this.fire = fn; } });
+  const event = () => {
+    const listeners = [];
+    return {
+      addListener(fn) { listeners.push(fn); },
+      fire(...args) {
+        const results = listeners.map((fn) => fn(...args));
+        return results.length === 1 ? results[0] : Promise.all(results);
+      },
+    };
+  };
   const messages = [];
   const sentPayloads = [];
   const timers = new Map();
@@ -138,6 +147,15 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
   const mutations = [];
   const webRequest = { onBeforeRequest: event(), onBeforeRedirect: event(), onCompleted: event(), onHeadersReceived: event(), onErrorOccurred: event() };
   const tabUpdates = [];
+  // What the page in the tab says, for chrome.scripting; null rejects as on a browser error page.
+  let pageText = null;
+  const scripting = {
+    async executeScript({ target, func }) {
+      if (pageText === null) throw new Error('Cannot access contents of the page');
+      const scope = { location: { hostname: pageText.host }, document: { title: pageText.title ?? '', body: { innerText: pageText.text } } };
+      return [{ frameId: 0, tabId: target.tabId, result: vm.runInNewContext(`(${func})()`, scope) }];
+    },
+  };
   const tabs = {
     onRemoved: event(),
     onUpdated: event(),
@@ -197,6 +215,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
       alarms: { create() {}, onAlarm: event() },
       tabs,
       webRequest,
+      scripting,
     },
     fetch: async (url, init) => {
       if (buildHash !== null && url === 'chrome-extension://test/build.json') {
@@ -246,6 +265,20 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
       await new Promise(setImmediate);
     },
     tabUpdates,
+    // A main-frame GET whose page (status and text) has loaded.
+    loadPage: async (tabId, url, statusCode, text) => {
+      pageText = { host: new URL(url).hostname, text };
+      await webRequest.onCompleted.fire({ requestId: `req-${Math.random()}`, tabId, type: 'main_frame', method: 'GET', statusCode, url });
+    },
+    // The tab settles on `url`, e.g. after a script changed the fragment.
+    settleTab: async (tabId, url) => {
+      await tabs.onUpdated.fire(tabId, { status: 'complete' }, { status: 'complete', url });
+    },
+    triggerXhr: async (tabId, url, statusCode, initiator) => {
+      const request = { requestId: `req-${Math.random()}`, tabId, type: 'xmlhttprequest', method: 'GET', statusCode, url, initiator };
+      webRequest.onHeadersReceived.fire(request);
+      await webRequest.onCompleted.fire(request);
+    },
     completeMainFrame: async (tabId, url, statusCode = 200) => {
       await webRequest.onCompleted.fire({ requestId: `req-${Math.random()}`, tabId, type: 'main_frame', statusCode, url });
     },
@@ -1154,6 +1187,99 @@ test('a same-site redirect to an "unavailable in your region" page goes through 
   assert.equal(ext.sentPayloads.filter((p) => p.cmd === 'register_451').length, 1);
   assert.ok(ext.sentPayloads.some((p) => p.cmd === 'unregister_451' && p.host === 'www.peacocktv.com'));
   assert.equal(ext.tabUpdates.length, 1);
+});
+
+const countOf = (ext, cmd) => ext.sentPayloads.filter((p) => p.cmd === cmd).length;
+// A daemon that answers register_451 with `register` and never has a spare server.
+const bootGeo = async (register) => {
+  const ext = boot({
+    statusToken: 'test-token',
+    respond: () => on(60501),
+    nmReply: (m) => {
+      if (m.cmd === 'register_451') return register;
+      if (m.cmd === 'exit_blocked') return { ok: true, rotated: false };
+      return m.cmd === 'unregister_451' || m.cmd === 'host_failure' ? { ok: true } : undefined;
+    },
+  });
+  await ext.sync();
+  return ext;
+};
+const NO_SERVER = { ok: false, error: 'no external proxy' };
+
+test('403 and 412 pages that refuse the country are reloaded through the server', async () => {
+  // Wording as served to a Korean address on 2026-12-25.
+  const pages = [
+    ['https://www.ktv.jp/', 403, 'Access restricted This page is not available in your region.'],
+    ['https://recochoku.jp/', 403, 'このサイトは日本国内からのアクセスに限定しています。'],
+    ['https://manga.line.me/', 412, '本サービスは日本国内でのみご利用いただけます。'],
+    ['https://www.animate-onlineshop.jp/', 403, '海外からのお買い物をご希望のお客様は、以下のリンクより'],
+    ['https://pc.animelo.jp/', 403, "Request blocked. We can't connect to the server for this app or website at this time."],
+  ];
+  for (const [url, status, text] of pages) {
+    const ext = await bootGeo({ ok: true });
+    await ext.loadPage(3, url, status, text);
+    assert.deepEqual(ext.sentPayloads.filter((p) => p.cmd === 'register_451').map((p) => p.host), [new URL(url).hostname]);
+    assert.equal(ext.reloadCount(), 1, url);
+  }
+});
+
+test('other pages are never sent through the server', async () => {
+  const ext = await bootGeo({ ok: true });
+  await ext.loadPage(3, 'https://news.example.com/', 200, 'This video is not available in your country');
+  await ext.loadPage(3, 'https://shop.example.jp/gone', 404, '海外からのご注文はこちら');
+  await ext.loadPage(3, 'https://app.example.com/', 403, 'You do not have permission to view this page.');
+  await ext.loadPage(3, 'https://www.example.com/', 403, "Request blocked. We can't connect to the server for this app or website at this time.");
+  await ext.loadPage(3, 'http://nas.local/', 403, 'not available in your region');
+  assert.equal(countOf(ext, 'register_451'), 0);
+  assert.equal(ext.reloadCount(), 0);
+});
+
+test('a page that still refuses through the server is not reloaded again', async () => {
+  const ext = await bootGeo({ ok: true });
+  const load = () => ext.loadPage(3, 'https://www.ktv.jp/', 403, 'not available in your region');
+  await load();
+  await load();
+  assert.equal(countOf(ext, 'unregister_451'), 1);
+  await load();
+  assert.equal(ext.reloadCount(), 1);
+  assert.equal(countOf(ext, 'register_451'), 1);
+});
+
+test('a radiko tab stuck on its abroad page starts over, but does not bounce', async () => {
+  const ext = await bootGeo({ ok: true });
+  const out = 'https://radiko.jp/#!/out';
+  await ext.settleTab(4, 'https://radiko.jp/#!/top');
+  assert.equal(countOf(ext, 'register_451'), 0);
+  await ext.settleTab(4, out);
+  await ext.settleTab(4, out);
+  assert.deepEqual(ext.sentPayloads.filter((p) => p.cmd === 'register_451').map((p) => p.host), ['api.radiko.jp']);
+  assert.deepEqual(ext.tabUpdates, [{ tabId: 4, url: 'https://radiko.jp/' }]);
+  // radiko refuses the server too.
+  await ext.loadPage(4, 'https://radiko.jp/', 200, '');
+  await ext.settleTab(4, out);
+  await ext.settleTab(4, out);
+  assert.equal(ext.tabUpdates.length, 1);
+});
+
+test('without a server radiko is flagged, and works once the server is on', async () => {
+  const reply = { ...NO_SERVER };
+  const ext = await bootGeo(reply);
+  await ext.settleTab(4, 'https://radiko.jp/#!/out');
+  assert.deepEqual(ext.tabUpdates, []);
+  assert.equal(await ext.badgeText(4), '!');
+  assert.equal((await ext.siteStatus('radiko.jp')).geo451, true);
+  Object.assign(reply, { ok: true, error: undefined });
+  await ext.settleTab(4, 'https://radiko.jp/#!/out');
+  assert.deepEqual(ext.tabUpdates, [{ tabId: 4, url: 'https://radiko.jp/' }]);
+});
+
+test('a refused TVer player flags the page, other 403 requests do not', async () => {
+  const ext = await bootGeo(NO_SERVER);
+  await ext.triggerXhr(5, 'https://api.example.com/v1', 403, 'https://example.com');
+  assert.equal(countOf(ext, 'register_451'), 0);
+  await ext.triggerXhr(5, 'https://playback.api.streaks.jp/v1/projects/tver-cx/medias/ref:a', 403, 'https://tver.jp');
+  assert.equal(await ext.badgeText(5), '!');
+  assert.equal((await ext.siteStatus('tver.jp')).geo451, true);
 });
 
 test('ordinary and cross-site redirects are not treated as region blocks', async () => {

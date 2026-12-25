@@ -33,7 +33,7 @@ xattr -dr com.apple.quarantine /Applications/Saetgil.app
 
 ## 서버 설정 (선택)
 
-DNS 오염, SNI 분할, 경고 페이지 우회는 서버 없이 이 Mac 안에서 처리합니다. 서버가 필요한 건 IP가 막혔거나 HTTP 451(한국 접속 제한)을 돌려주는 사이트뿐입니다. 그런 사이트를 쓰려면 메뉴 막대나 설정 › 연결에서 VPN Gate를 고르거나, 본인의 WireGuard `.conf` 파일을 가져오거나 HTTPS/Tailnet 프록시를 등록하세요.
+DNS 오염, SNI 분할, 경고 페이지 우회는 서버 없이 이 Mac 안에서 처리합니다. 서버가 필요한 건 IP가 막혔거나 한국 접속을 제한하는 사이트(HTTP 451, "일본에서만 이용 가능" 안내, radiko·TVer 등)뿐입니다. 그런 사이트를 쓰려면 메뉴 막대나 설정 › 연결에서 VPN Gate를 고르거나, 본인의 WireGuard `.conf` 파일을 가져오거나 HTTPS/Tailnet 프록시를 등록하세요.
 
 VPN Gate는 쓰쿠바대 연구용 무료 서버로, 가입이나 별도 설정 파일 없이 쓸 수 있습니다. 일본 대학 서버를 먼저 쓰고 모두 실패하면 일본 개인 회선 서버로 넘어가며, 지금 어느 쪽에 연결됐는지 앱 화면과 메뉴에 표시됩니다. 특정 서버를 쓰고 싶으면 설정 › 연결의 "VPN Gate 서버"에서 고르세요. 고른 서버에 연결할 수 없으면 다른 서버로 넘어가고 그 사실을 같은 곳에 표시하며, "다시 시도"로 고른 서버에 다시 붙어 볼 수 있습니다. 개인 회선 서버를 쓰고 싶지 않으면 "대학 서버만"을 켜세요. 이때 대학 서버가 모두 안 되면 서버 없이 지냅니다. 다만 VPN Gate 서버 운영자는 접속 기록을 남기고, 개인 회선 서버의 운영자는 접속한 사이트 주소를 볼 수 있습니다.
 
@@ -105,6 +105,14 @@ bash /Applications/Saetgil.app/Contents/Resources/uninstall.sh --purge  # 설정
 확장이 `main_frame` GET 451을 보거나, 같은 사이트 안의 지역 제한 안내 페이지(`/unavailable`, `/geo-blocked`, `/region-restricted` 등)로 가는 `main_frame` GET 리디렉션을 보면 `register_451`을 보냅니다. 그러면 그 호스트를 기본 10분(600초, 쓸 때마다 연장) 동안 외부 서버로 보냅니다. 451이면 탭을 새로 고치고, 리디렉션이면 탭을 원래 주소로 다시 보냅니다. 다른 사이트로 가는 리디렉션은 무시합니다. 첫 복구 연결은 `recovery.log`에 남깁니다(`trigger=http_451 result=stage2`).
 
 외부 서버가 없으면 등록을 거부하고(`no external proxy`, 5분 쿨다운), WireGuard 터널이 연결 중이거나 끊겨 있어도 거부하며(`exit unavailable`, 60초 쿨다운) 팝업에 "이 사이트: 접속 제한"을 표시합니다. 서버 경유 연결에 실패하면 `recovery.log`에 `trigger=http_451 result=fail`을 남기고, 서버를 거쳐도 다시 막히면(서버가 있는 나라도 막는 사이트) 등록을 풀고 5분 쉽니다.
+
+451을 주지 않는 지역 제한은 세 가지로 잡습니다.
+
+- 페이지는 200으로 열리고 뒤의 API가 나라를 가리는 서비스는 그 API 호스트(`GEO_GATE_HOSTS`: radiko `api.radiko.jp`, TVer·Locipo `playback.api.streaks.jp`, TELASA `www.telasa.jp`)만 처음부터 서버로 보냅니다. 음성·영상은 직통입니다. 서버가 없거나 연결에 실패하면 직통으로 넘어갑니다(`recovery.log` `trigger=geo_gate result=stage2`).
+- `main_frame` GET이 403이나 412면 확장이 그 페이지의 제목과 본문 앞 4,000자를 읽어, 지역 제한 문구가 있으면 451과 같은 절차로 서버를 거쳐 다시 엽니다. 읽은 내용은 저장하거나 보내지 않습니다. `.jp` 사이트는 이유를 밝히지 않는 CloudFront 차단 페이지도 지역 제한으로 봅니다.
+- radiko의 해외 안내 화면(`#!/out`)에 있는 탭은 서버가 켜져 있으면 첫 화면으로 다시 엽니다.
+
+VPN Gate는 일본 서버만 쓰므로 일본에서 열리는 사이트만 풀립니다. VPN을 따로 막는 서비스(예: ABEMA)는 열리지 않습니다.
 
 #### 5. 평문 HTTP 경고 리다이렉트
 

@@ -712,10 +712,12 @@ chrome.webRequest.onHeadersReceived.addListener(
     ) {
       return;
     }
-    if (details.statusCode !== 451) return;
+    if (details.statusCode !== 451 && details.statusCode !== 403) return;
     try {
       const u = new URL(details.url);
       if (u.protocol !== "http:" && u.protocol !== "https:") return;
+      const isGeoApi = GEO_API_HOSTS.has(normalizeHost(u.hostname));
+      if (details.statusCode === 403 && !isGeoApi) return;
       if (isLocalOrExcluded(u.hostname)) return;
       if (isHostInCooling(u.hostname)) return;
       pending451.set(details.requestId, {
@@ -723,11 +725,15 @@ chrome.webRequest.onHeadersReceived.addListener(
         type: details.type,
         url: details.url,
         host: normalizeHost(u.hostname),
+        page: isGeoApi && details.initiator ? new URL(details.initiator).hostname : undefined,
       });
     } catch {}
   },
   REQUEST_FILTER
 );
+
+// Players that answer 403 to other countries: the block belongs to the page that embeds them.
+const GEO_API_HOSTS = new Set(["playback.api.streaks.jp"]);
 
 // Takes one of the host's server switches, if it has one left in the window.
 function takeServerSwitch(host) {
@@ -743,7 +749,9 @@ function takeServerSwitch(host) {
 // Routes a geo-blocked host through the exit and lets `resume` load the page again. A block
 // after that first asks the daemon for another VPN Gate server (twice per host at most), then
 // gives up (cooldown + unregister), so a site that also blocks the server's country cannot
-// loop.
+// loop. `entry.page` is set when the block was read from the page: the host the user sees, which
+// is the one to flag. A refusal then sets no cooldown, as those pages ask once per load and should
+// work as soon as the server is turned on.
 async function retryViaExit(entry, resume) {
   const key = `${entry.tabId}|${entry.url}`;
   if (retriedKeys.has(key)) {
@@ -778,9 +786,9 @@ async function retryViaExit(entry, resume) {
         ack.error === "exit unavailable"
           ? EXIT_UNAVAILABLE_451_COOLDOWN_MS
           : FAIL_451_COOLDOWN_MS;
-      failed451Cooldown.set(normalizeHost(entry.host), Date.now() + cooldownMs);
-      markGeoBlocked(entry.host);
-      if (entry.type === "main_frame") markTabBlocked(entry.tabId, "geo451");
+      if (!entry.page) failed451Cooldown.set(normalizeHost(entry.host), Date.now() + cooldownMs);
+      markGeoBlocked(entry.page || entry.host);
+      if (entry.type === "main_frame" || entry.page) markTabBlocked(entry.tabId, "geo451");
     }
   }
 }
@@ -840,6 +848,69 @@ if (chrome.webRequest?.onBeforeRedirect?.addListener) {
   );
 }
 
+// What pages say when they refuse a country. Only read when the page itself was refused (403, or
+// 412 as LINE Manga answers): an article, or a shop's "not found" page, may use the same words.
+const GEO_BLOCK_STATUSES = new Set([403, 412]);
+const GEO_BLOCK_TEXT = new RegExp(
+  [
+    "(not |un)available in your (country|region|location|area)",
+    "block access from your country",
+    "(country|region) your IP address",
+    "(within|outside( of)?) Japan\\b",
+    "only [^.]{0,40}(from|in) Japan\\b",
+    "日本国内(から|で)?のみ",
+    "日本国内からのアクセス",
+    "日本でのみ",
+    "(海外|国外)から",
+  ].join("|"),
+  "i"
+);
+// CloudFront's generic refusal does not name the reason; on a Japanese site it is the country.
+const CLOUDFRONT_REFUSAL = /Request blocked\.\s+We can't connect to the server/;
+
+async function isGeoBlockPage(details) {
+  const { statusCode, tabId } = details;
+  if (!GEO_BLOCK_STATUSES.has(statusCode) || details.method !== "GET" || !appliedPac) return false;
+  try {
+    const host = new URL(details.url).hostname;
+    if (isLocalOrExcluded(host) || isHostInCooling(host)) return false;
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => ({
+        host: location.hostname,
+        text: `${document.title}\n${(document.body?.innerText || "").slice(0, 4000)}`,
+      }),
+    });
+    const page = frame?.result;
+    // The tab may have moved on while the script waited for the page.
+    if (!page || page.host !== host) return false;
+    return GEO_BLOCK_TEXT.test(page.text) || (host.endsWith(".jp") && CLOUDFRONT_REFUSAL.test(page.text));
+  } catch {
+    return false;
+  }
+}
+
+// radiko answers 200 and then sends itself to "#!/out" once its area API says "abroad". The daemon
+// already routes that API through the server, but a tab that is on the page stays there, so start
+// it over from the front page.
+const RADIKO_OUT = /^https:\/\/radiko\.jp\/(\?[^#]*)?#!\/out\b/;
+// Tabs being taken off that page. The front page loading must not clear the retry mark, or a
+// server that radiko also refuses would bounce forever.
+const leavingRadikoOut = new Set();
+
+chrome.tabs.onUpdated?.addListener(async (tabId, _changeInfo, tab) => {
+  if (!appliedPac || tab?.status !== "complete" || !RADIKO_OUT.test(tab.url || "")) return;
+  const host = "api.radiko.jp";
+  if (leavingRadikoOut.has(tabId) || isLocalOrExcluded(host) || isHostInCooling(host)) return;
+  leavingRadikoOut.add(tabId);
+  let left = false;
+  await retryViaExit({ tabId, type: "main_frame", url: "https://radiko.jp/#!/out", host, page: "radiko.jp" }, () => {
+    left = true;
+    chrome.tabs.update(tabId, { url: "https://radiko.jp/" }).catch(() => {});
+  });
+  if (!left) leavingRadikoOut.delete(tabId);
+});
+
 chrome.webRequest.onCompleted.addListener(
   async (details) => {
     if (
@@ -854,6 +925,14 @@ chrome.webRequest.onCompleted.addListener(
 
     if (!entry) {
       if (details.type === "main_frame" && details.statusCode !== 451) {
+        if (leavingRadikoOut.delete(details.tabId)) return;
+        if (await isGeoBlockPage(details)) {
+          const host = normalizeHost(new URL(details.url).hostname);
+          await retryViaExit({ tabId: details.tabId, type: "main_frame", url: details.url, host, page: host }, () =>
+            chrome.tabs.reload(details.tabId, { bypassCache: true }).catch(() => {})
+          );
+          return;
+        }
         clearTabRetriedKeys(details.tabId);
         if (geoBlocked451.size > 0) {
           try {
@@ -886,6 +965,7 @@ chrome.webRequest.onErrorOccurred.addListener(
       } catch {}
     }
     // A main-frame failure may be the proxy exit refusing the host outright.
+    if (details.type === "main_frame") leavingRadikoOut.delete(details.tabId);
     if (details.type === "main_frame" && details.tabId >= 0 && appliedPac) {
       try {
         const host = normalizeHost(new URL(details.url).hostname);
@@ -901,6 +981,7 @@ chrome.webRequest.onErrorOccurred.addListener(
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   pendingTabMarks.delete(tabId);
+  leavingRadikoOut.delete(tabId);
   const removedHosts = clearTabRetriedKeys(tabId);
   for (const host of removedHosts) {
     let stillActiveElsewhere = false;

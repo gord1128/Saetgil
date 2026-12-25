@@ -10,6 +10,7 @@
     "alarms",
     "webRequest",
     "nativeMessaging",
+    "scripting",
     "tabs",
     "storage"
   ],

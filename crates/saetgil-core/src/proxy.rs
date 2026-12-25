@@ -102,6 +102,21 @@ impl ProxyConfig {
     }
 }
 
+/// Japan-only services whose page answers 200 while one host behind it refuses other countries,
+/// so no status code gives the block away. Only that deciding host goes through the exit: the
+/// media hosts accept what it hands out from any address and stay direct.
+/// Listed only after checking both sides: refused from Korea, accepted through VPN Gate.
+const GEO_GATE_HOSTS: [&str; 3] = [
+    "api.radiko.jp",           // radiko: area check and auth token
+    "playback.api.streaks.jp", // TVer, Locipo: 403 GEO_RESTRICTED
+    "www.telasa.jp",           // TELASA: 403 without a word about the country
+];
+
+fn is_geo_gate(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    GEO_GATE_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
 const KNOWN_SPLIT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 const BLACKHOLE_SPLIT_TTL: Duration = Duration::from_secs(20 * 60);
 const PROVISIONAL_SPLIT_TTL: Duration = Duration::from_secs(30);
@@ -1193,13 +1208,17 @@ async fn handle_connect(
     // so a firewalled side port never sends the site's web traffic to the exit.
     let block_key = if port == 443 || port == 80 { host.clone() } else { format!("{host}:{port}") };
     let mut exit_tried = false;
-    if config.ip_blocked_hosts.contains(&block_key) {
-        if let Some(exit) = config.exit() {
+    let ip_blocked = config.ip_blocked_hosts.contains(&block_key);
+    if ip_blocked || is_geo_gate(&host) {
+        // A geo gate still answers directly, so a tunnel that is down is not worth waiting for.
+        let usable = |exit: &Exit| ip_blocked || !matches!(exit, Exit::Tunnel(t) if t.status().state != "up");
+        if let Some(exit) = config.exit().filter(usable) {
             if let Some(target) = sys_addrs.iter().map(|a| a.ip()).find(|ip| exit.accepts(*ip)) {
                 exit_tried = true;
                 let t0 = Instant::now();
                 if let Some(exit_stream) = open_stage2(target, port, &exit, &config).await {
-                    config.record_recovery(&host, "known_ip_block", "stage2", t0);
+                    let trigger = if ip_blocked { "known_ip_block" } else { "geo_gate" };
+                    config.record_recovery(&host, trigger, "stage2", t0);
                     return relay_exit(client, exit_stream, &leftover).await;
                 }
             }
@@ -2393,6 +2412,88 @@ mod tests {
         task.abort();
         drop(state_tx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn geo_gate_hosts_use_the_exit_and_fall_back_to_direct() {
+        // Stands in for both the CONNECT proxy and the origin, and names the role it played.
+        async fn serve(listener: TcpListener, name: &'static [u8], is_proxy: bool) {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                if is_proxy {
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                }
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(name).await;
+            }
+        }
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let exit = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let exit_port = exit.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(serve(origin, b"direct", false));
+        let exit_task = tokio::spawn(serve(exit, b"exit", true));
+
+        let dir = std::env::temp_dir().join(format!("saetgil-proxy-geo-gate-{}", std::process::id()));
+        let loopback = vec![IpAddr::from([127, 0, 0, 1])];
+        let app_config = Arc::new(RwLock::new(AppConfig {
+            external_proxy_enabled: true,
+            external_proxy_url: format!("http://127.0.0.1:{exit_port}"),
+            ..AppConfig::default()
+        }));
+        let cfg = Arc::new(ProxyConfig {
+            doh: Arc::new(DohClient::new(true, HashMap::new())),
+            negative_cache: Arc::new(NegativeDnsCache::new()),
+            session451: Session451Table::new(),
+            metrics: Arc::new(SessionMetrics::default()),
+            split_suffixes: Arc::new(RwLock::new(Vec::new())),
+            app_config: app_config.clone(),
+            cli_sinkhole_ips: Vec::new(),
+            test_resolve: HashMap::from([
+                ("api.radiko.jp".to_string(), loopback.clone()),
+                ("radiko.jp".to_string(), loopback),
+            ]),
+            allow_test_loopback: true,
+            known_split_hosts: Arc::new(SplitHostCache::new()),
+            ip_blocked_hosts: Arc::new(HostMemory::ip_blocked()),
+            stage2_fail_hosts: Arc::new(HostMemory::stage2_fail()),
+            recovery_log: None,
+            wg_exit: Arc::new(WgSlot::for_config(&dir.join("config.json"))),
+            vpngate: Arc::new(VpnGateSlot::for_config(&dir.join("config.json"))),
+        });
+        let (_state_tx, state_rx) = watch::channel(ProxyState {
+            enabled: true,
+            proxy_port: 0,
+            generation: 1,
+            config_revision: 0,
+        });
+        let (listener, proxy_port) = bind_ephemeral_listener().await.unwrap();
+        let task = spawn_accept_loop(listener, 1, state_rx, cfg);
+        let route = |host: &'static str| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            s.write_all(format!("CONNECT {host}:{origin_port} HTTP/1.1\r\n\r\nhi").as_bytes()).await.unwrap();
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut got)).await.unwrap().unwrap();
+            String::from_utf8(got).unwrap().rsplit("\r\n").next().unwrap().to_string()
+        };
+
+        assert_eq!(route("api.radiko.jp").await, "exit");
+        assert_eq!(route("API.radiko.jp").await, "exit");
+        assert_eq!(route("radiko.jp").await, "direct", "only the deciding host leaves through the exit");
+
+        app_config.write().unwrap().external_proxy_enabled = false;
+        assert_eq!(route("api.radiko.jp").await, "direct", "no exit: as before");
+
+        // An exit that refuses connections must not take the site down with it.
+        exit_task.abort();
+        let _ = exit_task.await;
+        app_config.write().unwrap().external_proxy_enabled = true;
+        assert_eq!(route("api.radiko.jp").await, "direct");
+
+        task.abort();
+        origin_task.abort();
+        crate::egress::reset_circuit_breaker();
     }
 
     #[test]
