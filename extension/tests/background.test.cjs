@@ -149,8 +149,12 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
   const tabUpdates = [];
   // What the page in the tab says, for chrome.scripting; null rejects as on a browser error page.
   let pageText = null;
+  // window.areaId of the radiko page in the tab, and the URL the tab shows.
+  let radikoArea;
+  let tabUrl;
   const scripting = {
-    async executeScript({ target, func }) {
+    async executeScript({ target, func, world }) {
+      if (world === 'MAIN') return [{ frameId: 0, result: vm.runInNewContext(`(${func})()`, { window: { areaId: radikoArea } }) }];
       if (pageText === null) throw new Error('Cannot access contents of the page');
       const scope = { location: { hostname: pageText.host }, document: { title: pageText.title ?? '', body: { innerText: pageText.text } } };
       return [{ frameId: 0, tabId: target.tabId, result: vm.runInNewContext(`(${func})()`, scope) }];
@@ -160,6 +164,7 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
     onRemoved: event(),
     onUpdated: event(),
     reload: async () => { reloadCount++; },
+    get: async (id) => ({ id, url: tabUrl }),
     update: async (tabId, props) => { tabUpdates.push({ tabId, ...props }); },
   };
   const context = vm.createContext({
@@ -271,9 +276,12 @@ function boot({ value = null, levelOfControl, sessionInit = {}, statusToken = nu
       await webRequest.onCompleted.fire({ requestId: `req-${Math.random()}`, tabId, type: 'main_frame', method: 'GET', statusCode, url });
     },
     // The tab settles on `url`, e.g. after a script changed the fragment.
-    settleTab: async (tabId, url) => {
+    settleTab: async (tabId, url, area) => {
+      tabUrl = url;
+      radikoArea = area;
       await tabs.onUpdated.fire(tabId, { status: 'complete' }, { status: 'complete', url });
     },
+    moveTab: (url) => { tabUrl = url; },
     triggerXhr: async (tabId, url, statusCode, initiator) => {
       const request = { requestId: `req-${Math.random()}`, tabId, type: 'xmlhttprequest', method: 'GET', statusCode, url, initiator };
       webRequest.onHeadersReceived.fire(request);
@@ -1240,9 +1248,10 @@ test('a page that still refuses through the server is not reloaded again', async
   await load();
   await load();
   assert.equal(countOf(ext, 'unregister_451'), 1);
+  const asked = countOf(ext, 'register_451');
   await load();
   assert.equal(ext.reloadCount(), 1);
-  assert.equal(countOf(ext, 'register_451'), 1);
+  assert.equal(countOf(ext, 'register_451'), asked, 'cooling down');
 });
 
 test('a radiko tab stuck on its abroad page starts over, but does not bounce', async () => {
@@ -1259,6 +1268,63 @@ test('a radiko tab stuck on its abroad page starts over, but does not bounce', a
   await ext.settleTab(4, out);
   await ext.settleTab(4, out);
   assert.equal(ext.tabUpdates.length, 1);
+});
+
+test('a radiko tab opened at its abroad page with a Japanese area leaves it, even while cooling', async () => {
+  const ext = await bootGeo({ ok: true });
+  const out = 'https://radiko.jp/#!/out';
+  // Two refusals in a row: given up and cooling.
+  await ext.settleTab(4, out, 'OUT');
+  await ext.loadPage(4, 'https://radiko.jp/', 200, '');
+  await ext.settleTab(4, out, 'OUT');
+  assert.equal(ext.tabUpdates.length, 1);
+  await ext.settleTab(4, out, 'OUT');
+  assert.equal(ext.tabUpdates.length, 1);
+  await ext.settleTab(4, out, 'JP13');
+  assert.equal(ext.tabUpdates.length, 2);
+});
+
+// Lets a pending server wait take its next step.
+const step = async (ext) => {
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  ext.fireTimer(5000);
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+};
+
+test('radiko recovers by itself when the next server takes long to come up', async () => {
+  const reply = { ok: true };
+  const ext = await bootGeo(reply);
+  const out = 'https://radiko.jp/#!/out';
+  await ext.settleTab(4, out);
+  await ext.loadPage(4, 'https://radiko.jp/', 200, '');
+  // The switch the second refusal asks for is still running when the daemon stops waiting.
+  Object.assign(reply, { ok: false, error: 'exit unavailable' });
+  const settled = ext.settleTab(4, out);
+  await step(ext);
+  await step(ext);
+  assert.equal(ext.tabUpdates.length, 1);
+  Object.assign(reply, { ok: true, error: undefined });
+  await step(ext);
+  await settled;
+  assert.equal(ext.tabUpdates.length, 2);
+  assert.equal(countOf(ext, 'unregister_451'), 0);
+});
+
+test('a page refused while the server is still connecting reopens, unless the tab moved on', async () => {
+  for (const moved of [false, true]) {
+    const reply = { ok: false, error: 'exit unavailable' };
+    const ext = await bootGeo(reply);
+    const url = 'https://www.ktv.jp/';
+    ext.moveTab(url);
+    const settled = ext.loadPage(3, url, 403, 'not available in your region');
+    await step(ext);
+    assert.equal(ext.reloadCount(), 0);
+    if (moved) ext.moveTab('https://example.com/');
+    Object.assign(reply, { ok: true, error: undefined });
+    await step(ext);
+    await settled;
+    assert.equal(ext.reloadCount(), moved ? 0 : 1);
+  }
 });
 
 test('without a server radiko is flagged, and works once the server is on', async () => {

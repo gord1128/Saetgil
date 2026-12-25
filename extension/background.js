@@ -746,6 +746,27 @@ function takeServerSwitch(host) {
   return allowed;
 }
 
+// Finding a VPN Gate server can outlast the daemon's own wait, and says nothing about the site.
+// While the daemon reports it is still looking, asks again until a server is up; true once
+// `entry.host` is registered with it and the tab is still on the refused page.
+const SERVER_WAIT_STEP_MS = 5000;
+const SERVER_WAIT_STEPS = 12;
+
+async function serverCameUp(entry) {
+  for (let step = 0; step <= SERVER_WAIT_STEPS; step++) {
+    const ack = await sendNmRequest({ cmd: "register_451", host: entry.host });
+    if (ack?.ok) {
+      // Up from the start: no server was being looked for, so the refusal stands.
+      if (step === 0) return false;
+      const tab = await chrome.tabs.get(entry.tabId).catch(() => null);
+      return tab?.url === entry.url;
+    }
+    if (ack?.error !== "exit unavailable") return false;
+    await new Promise((resolve) => setTimeout(resolve, SERVER_WAIT_STEP_MS));
+  }
+  return false;
+}
+
 // Routes a geo-blocked host through the exit and lets `resume` load the page again. A block
 // after that first asks the daemon for another VPN Gate server (twice per host at most), then
 // gives up (cooldown + unregister), so a site that also blocks the server's country cannot
@@ -762,6 +783,10 @@ async function retryViaExit(entry, resume) {
       );
       if (reply && reply.ok && reply.rotated) {
         if (entry.type === "main_frame") resume();
+        return;
+      }
+      if (entry.page && entry.type === "main_frame" && (await serverCameUp(entry))) {
+        resume();
         return;
       }
     }
@@ -789,6 +814,15 @@ async function retryViaExit(entry, resume) {
       if (!entry.page) failed451Cooldown.set(normalizeHost(entry.host), Date.now() + cooldownMs);
       markGeoBlocked(entry.page || entry.host);
       if (entry.type === "main_frame" || entry.page) markTabBlocked(entry.tabId, "geo451");
+      if (
+        entry.page &&
+        entry.type === "main_frame" &&
+        ack.error === "exit unavailable" &&
+        (await serverCameUp(entry))
+      ) {
+        retriedKeys.add(key);
+        resume();
+      }
     }
   }
 }
@@ -898,16 +932,37 @@ const RADIKO_OUT = /^https:\/\/radiko\.jp\/(\?[^#]*)?#!\/out\b/;
 // server that radiko also refuses would bounce forever.
 const leavingRadikoOut = new Set();
 
+// The area radiko gave this page load: "JP13", "OUT", or nothing when the check itself failed.
+async function radikoArea(tabId) {
+  try {
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: () => window.areaId,
+    });
+    return String(frame?.result || "");
+  } catch {
+    return "";
+  }
+}
+
 chrome.tabs.onUpdated?.addListener(async (tabId, _changeInfo, tab) => {
   if (!appliedPac || tab?.status !== "complete" || !RADIKO_OUT.test(tab.url || "")) return;
   const host = "api.radiko.jp";
-  if (leavingRadikoOut.has(tabId) || isLocalOrExcluded(host) || isHostInCooling(host)) return;
+  if (leavingRadikoOut.has(tabId) || isLocalOrExcluded(host)) return;
   leavingRadikoOut.add(tabId);
   let left = false;
-  await retryViaExit({ tabId, type: "main_frame", url: "https://radiko.jp/#!/out", host, page: "radiko.jp" }, () => {
+  const leave = () => {
     left = true;
     chrome.tabs.update(tabId, { url: "https://radiko.jp/" }).catch(() => {});
-  });
+  };
+  // Opened straight at "#!/out" (a bookmark, a reload) with a Japanese area: radiko only sends
+  // refused visitors there, so leaving cannot bounce, and no cooldown applies.
+  if ((await radikoArea(tabId)).startsWith("JP")) {
+    leave();
+  } else if (!isHostInCooling(host)) {
+    await retryViaExit({ tabId, type: "main_frame", url: tab.url, host, page: "radiko.jp" }, leave);
+  }
   if (!left) leavingRadikoOut.delete(tabId);
 });
 

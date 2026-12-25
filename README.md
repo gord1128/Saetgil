@@ -110,7 +110,9 @@ bash /Applications/Saetgil.app/Contents/Resources/uninstall.sh --purge  # 설정
 
 - 페이지는 200으로 열리고 뒤의 API가 나라를 가리는 서비스는 그 API 호스트(`GEO_GATE_HOSTS`: radiko `api.radiko.jp`, TVer·Locipo `playback.api.streaks.jp`, TELASA `www.telasa.jp`)만 처음부터 서버로 보냅니다. 음성·영상은 직통입니다. 서버가 없거나 연결에 실패하면 직통으로 넘어갑니다(`recovery.log` `trigger=geo_gate result=stage2`).
 - `main_frame` GET이 403이나 412면 확장이 그 페이지의 제목과 본문 앞 4,000자를 읽어, 지역 제한 문구가 있으면 451과 같은 절차로 서버를 거쳐 다시 엽니다. 읽은 내용은 저장하거나 보내지 않습니다. `.jp` 사이트는 이유를 밝히지 않는 CloudFront 차단 페이지도 지역 제한으로 봅니다.
-- radiko의 해외 안내 화면(`#!/out`)에 있는 탭은 서버가 켜져 있으면 첫 화면으로 다시 엽니다.
+- radiko의 해외 안내 화면(`#!/out`)에 있는 탭은 서버가 켜져 있으면 첫 화면으로 다시 엽니다. 이미 일본 지역으로 인식된 탭은 쿨다운과 상관없이 바로 엽니다.
+
+뒤의 두 경우는 VPN Gate가 아직 서버를 찾는 중이면 최대 1분 동안 5초마다 다시 확인하고, 연결되면 탭이 그대로일 때만 다시 엽니다.
 
 VPN Gate는 일본 서버만 쓰므로 일본에서 열리는 사이트만 풀립니다. VPN을 따로 막는 서비스(예: ABEMA)는 열리지 않습니다.
 
