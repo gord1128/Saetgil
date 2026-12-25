@@ -363,4 +363,73 @@ fi
 wait "$APP7_PID" 2>/dev/null || true
 [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS7/Saetgil.app/Contents/Info.plist")" == "2.0.0" ]] || fail "case 7 bundle not updated"
 
+# ---- Case 8: agents loaded at login are pinned to the old binary's code hash ----
+# launchd kills a replaced ad-hoc binary until the agent is loaded again, so a kickstart alone never
+# brings the daemon up. The rollback must load the old binary's agents again for the same reason.
+STUB_BIN_8="$ROOT/bin8"
+mkdir -p "$STUB_BIN_8"
+cat > "$STUB_BIN_8/launchctl" <<'EOF'
+#!/usr/bin/env bash
+# up-<label> holds the version of the installed binary the agent runs; loaded.txt lists agents.
+version() { /usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$CASE8_APP/Contents/Info.plist"; }
+"$STUB_STATE_DIR/../bin/launchctl" "$@" || exit $?
+case "$1" in
+  bootout) rm -f "$STUB_STATE_DIR/up-${2##*/}" "$STUB_STATE_DIR/pin-${2##*/}" ;;
+  bootstrap) label="$(basename "$3" .plist)"; version > "$STUB_STATE_DIR/up-$label"; version > "$STUB_STATE_DIR/pin-$label" ;;
+  kickstart)
+    label="${3##*/}"
+    rm -f "$STUB_STATE_DIR/up-$label"
+    [[ "$(cat "$STUB_STATE_DIR/pin-$label")" != "$(version)" ]] || version > "$STUB_STATE_DIR/up-$label"
+    ;;
+esac
+EOF
+cat > "$STUB_BIN_8/pgrep" <<'EOF'
+#!/usr/bin/env bash
+[[ "$*" == *"saetgild daemon"* && ! -f "$STUB_STATE_DIR/case8_stopped" ]]
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB_BIN_8/pkill"
+chmod +x "$STUB_BIN_8"/*
+
+# $1: version whose daemon never answers ("" for none). Leaves the outcome in $APPS8 and up-*.
+run_case8() {
+  local broken="$1" label
+  H8="$ROOT/home8${broken:+-broken}"
+  APPS8="$ROOT/apps8${broken:+-broken}"
+  mkdir -p "$H8/Library/LaunchAgents" "$APPS8"
+  rm -f "$STUB_STATE_DIR/case8_stopped"
+  : > "$STUB_STATE_DIR/loaded.txt"
+  make_bundle "$APPS8/Saetgil.app" "1.0.0" "ext-v1" 0
+  make_bundle "$ROOT/src8/Saetgil.app" "2.0.0" "ext-v2" 0
+  for bundle in "$APPS8/Saetgil.app" "$ROOT/src8/Saetgil.app"; do
+    cat > "$bundle/Contents/MacOS/saetgild" <<EOF
+#!/usr/bin/env bash
+case "\$*" in
+  "ctl quit") touch "$STUB_STATE_DIR/case8_stopped" ;;
+  "ctl status") v="\$(cat "$STUB_STATE_DIR/up-dev.hyeonm9.saetgil.daemon")" && [[ "\$v" != "$broken" ]] ;;
+esac
+EOF
+  done
+  for label in dev.hyeonm9.saetgil.daemon dev.hyeonm9.saetgil.watchdog; do
+    cp "$ROOT_DIR/macos/$label.plist" "$H8/Library/LaunchAgents/"
+    printf '%s\n' "$label" >> "$STUB_STATE_DIR/loaded.txt"
+    echo "1.0.0" | tee "$STUB_STATE_DIR/up-$label" > "$STUB_STATE_DIR/pin-$label"
+  done
+  PATH="$STUB_BIN_8:$PATH" CASE8_APP="$APPS8/Saetgil.app" HOME="$H8" SAETGIL_INSTALL_FULL=1 \
+    bash "$ROOT/src8/Saetgil.app/Contents/Resources/install-app.sh" --dest "$APPS8/Saetgil.app" \
+    "$ROOT/src8/Saetgil.app" > "$ROOT/case8.log" 2>&1
+}
+expect_case8() {
+  local version="$1" label
+  [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$APPS8/Saetgil.app/Contents/Info.plist")" == "$version" ]] || fail "case 8 expected $version installed"
+  for label in dev.hyeonm9.saetgil.daemon dev.hyeonm9.saetgil.watchdog; do
+    [[ "$(cat "$STUB_STATE_DIR/up-$label" 2>/dev/null)" == "$version" ]] || fail "case 8 $label is not running $version"
+  done
+}
+run_case8 "" || { cat "$ROOT/case8.log" >&2; fail "case 8 update over pinned agents failed"; }
+expect_case8 "2.0.0"
+if run_case8 "2.0.0"; then
+  fail "case 8 expected a silent daemon to roll back"
+fi
+expect_case8 "1.0.0"
+
 echo "All install-app tests passed."

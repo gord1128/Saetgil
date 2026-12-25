@@ -146,6 +146,25 @@ stop_daemon_at() {
 
 stop_daemon() { stop_daemon_at "$DAEMON_BIN"; }
 
+# Starts a loaded LaunchAgent on the binary now installed. A kickstart is not enough: macOS pins
+# an ad-hoc signed agent it loaded at login to that binary's cdhash and kills the replacement
+# ("Launch Constraint Violation"). Loading the agent again drops the pin.
+reload_agent() {
+  local label="$1" plist="$HOME/Library/LaunchAgents/$1.plist"
+  if [[ ! -f "$plist" ]]; then
+    launchctl kickstart -k "gui/$uid/$label" || true
+    return 0
+  fi
+  launchctl bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+  # bootstrap can fail for a moment while launchd finishes unloading the old job.
+  for _ in $(seq 1 25); do
+    launchctl bootstrap "gui/$uid" "$plist" >/dev/null 2>&1 && return 0
+    sleep 0.2
+  done
+  echo "Could not load $plist" >&2
+  return 0
+}
+
 # Brings back whatever was running before the stop, on whatever bundle is now installed.
 restart_previous() {
   local d_loaded=0 target_app="$APP_PATH"
@@ -159,11 +178,11 @@ restart_previous() {
       fi
     fi
     if (( d_loaded )) && launchctl print "gui/$uid/$DAEMON_LABEL" >/dev/null 2>&1 && (( DAEMON_WAS_RUNNING )); then
-      launchctl kickstart -k "gui/$uid/$DAEMON_LABEL" || true
+      reload_agent "$DAEMON_LABEL"
     fi
 
     if launchctl print "gui/$uid/$WATCHDOG_LABEL" >/dev/null 2>&1; then
-      launchctl kickstart -k "gui/$uid/$WATCHDOG_LABEL" || true
+      reload_agent "$WATCHDOG_LABEL"
     elif launchctl print "gui/$uid/$LEGACY_WATCHDOG_LABEL" >/dev/null 2>&1; then
       launchctl kickstart -k "gui/$uid/$LEGACY_WATCHDOG_LABEL" || true
     fi
@@ -390,10 +409,10 @@ fi
 # starts with the app), so that is the case that must answer before we commit to the new build.
 if (( DAEMON_WAS_RUNNING && LAUNCHAGENT_LOADED )); then
   echo "Restarting LaunchAgent daemon and watchdog on the new binaries..."
-  launchctl kickstart -k "gui/$uid/$DAEMON_LABEL" || true
+  reload_agent "$DAEMON_LABEL"
   # The watchdog is restarted too, or it keeps watching the deleted old binary's process.
   if (( WATCHDOG_LOADED )); then
-    launchctl kickstart -k "gui/$uid/$WATCHDOG_LABEL" || true
+    reload_agent "$WATCHDOG_LABEL"
   fi
   # Let the daemon answer before the app starts, or the app's reconnect would kickstart it again.
   STATUS_OK=0
